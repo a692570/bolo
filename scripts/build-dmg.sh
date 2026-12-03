@@ -382,7 +382,7 @@ lipo -archs "$APP/Contents/MacOS/bolo" | grep -q arm64 \
 lipo -archs "$APP/Contents/MacOS/bolo" | grep -q x86_64 \
     || fail "native launcher is missing x86_64"
 
-for helper in hotkey.py accessibility_daemon.py overlay.py insert_text.py \
+for helper in hotkey.py accessibility_daemon.py overlay.py insert_text.py audio_duck.py \
     accessibility_context.py accessibility_trusted.py app_window.py \
     dashboard_window.py onboarding.py bolo_env.py bolo_brand.py \
     transcript_popup.py parakeet_sidecar.py qwen_sidecar.py \

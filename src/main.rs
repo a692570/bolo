@@ -1947,7 +1947,14 @@ fn main() -> Result<(), AppError> {
     // the grant is picked up without a restart.
     start_trust_watcher(&app.config.root_dir);
     check_accessibility_at_startup(&app.config.root_dir);
-    quiet_audio::start(load_bool_env("BOLO_QUIET_AUDIO", false));
+    quiet_audio::start(
+        load_bool_env("BOLO_QUIET_AUDIO", false),
+        quiet_audio::backend_from_env(
+            load_env_value("BOLO_QUIET_AUDIO_METHOD").as_deref(),
+            python_helper_executable(),
+            app.config.root_dir.join("audio_duck.py"),
+        ),
+    );
     let _insert_method = insert_method();
     spawn_release_check(Arc::clone(&app));
     let daemon_root_dir = app.config.root_dir.clone();

@@ -13,7 +13,9 @@
 //! the press-time context read it serves.
 
 use std::collections::VecDeque;
-use std::process::Command;
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
@@ -234,8 +236,226 @@ impl<V: VolumeControl> Worker<V> {
     }
 }
 
+/// What the request loop needs from a backend: lower other audio when a
+/// recording starts and put it back when it ends.
+trait Ducking {
+    fn engage(&mut self);
+    fn release(&mut self);
+}
+
+impl<V: VolumeControl> Ducking for Worker<V> {
+    fn engage(&mut self) {
+        self.duck();
+    }
+
+    fn release(&mut self) {
+        self.restore();
+    }
+}
+
+/// The ducked output level for the `CoreAudio` backend, as a fraction of the
+/// device's level. It matches the 2% Willow Voice uses: quiet enough that
+/// music no longer reaches the microphone.
+const DEVICE_DUCK_LEVEL: f32 = 0.02;
+/// How long one helper round trip may take before the worker gives up on it.
+const HELPER_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The helper's answer to one request line (`audio_duck.py` protocol).
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum HelperReply {
+    /// The request took effect on this output device.
+    Done(String),
+    /// The helper declined for a stated reason; nothing changed.
+    Skipped(String),
+    /// `CoreAudio` or the request failed; nothing changed.
+    Failed(String),
+}
+
+/// Parse one reply line: `ok <device>`, `skip <reason>`, `err <reason> <status>`.
+fn parse_helper_reply(line: &str) -> Option<HelperReply> {
+    let line = line.trim();
+    let (kind, rest) = line.split_once(' ').unwrap_or((line, ""));
+    let rest = rest.trim().to_owned();
+    match kind {
+        "ok" => Some(HelperReply::Done(rest)),
+        "skip" => Some(HelperReply::Skipped(rest)),
+        "err" => Some(HelperReply::Failed(rest)),
+        _ => None,
+    }
+}
+
+/// The request line that ducks to `level`.
+fn duck_request(level: f32) -> String {
+    format!("duck {level}")
+}
+
+/// A way to send the helper one request line and read its reply, split out so
+/// the duck bookkeeping is testable without a real process or device.
+trait DuckHelper {
+    fn request(&mut self, line: &str) -> Option<HelperReply>;
+}
+
+/// The `CoreAudio` backend: asks the helper to duck and unduck the default
+/// output device. Unlike the volume backend it never reads or sets the user's
+/// volume, so there is no level to compare on restore.
+#[derive(Debug)]
+struct DeviceDuck<H> {
+    helper: H,
+    ducked: bool,
+}
+
+impl<H: DuckHelper> DeviceDuck<H> {
+    const fn new(helper: H) -> Self {
+        Self {
+            helper,
+            ducked: false,
+        }
+    }
+}
+
+impl<H: DuckHelper> Ducking for DeviceDuck<H> {
+    fn engage(&mut self) {
+        if self.ducked {
+            return;
+        }
+        match self.helper.request(&duck_request(DEVICE_DUCK_LEVEL)) {
+            Some(HelperReply::Done(device)) => {
+                self.ducked = true;
+                info!(
+                    "[quiet_audio] ducked {}",
+                    serde_json::json!({"device": device, "level": DEVICE_DUCK_LEVEL})
+                );
+            }
+            Some(HelperReply::Skipped(reason)) => {
+                info!("[quiet_audio] skipped reason={reason}");
+            }
+            Some(HelperReply::Failed(reason)) => {
+                warn!("[quiet_audio] duck failed reason={reason}");
+            }
+            None => warn!("[quiet_audio] duck helper did not answer"),
+        }
+    }
+
+    fn release(&mut self) {
+        if !self.ducked {
+            return;
+        }
+        self.ducked = false;
+        match self.helper.request("unduck") {
+            Some(HelperReply::Done(device)) => {
+                info!(
+                    "[quiet_audio] restored {}",
+                    serde_json::json!({"device": device})
+                );
+            }
+            Some(HelperReply::Skipped(reason)) => {
+                info!("[quiet_audio] restore skipped reason={reason}");
+            }
+            Some(HelperReply::Failed(reason)) => {
+                warn!("[quiet_audio] restore failed reason={reason}");
+            }
+            None => warn!("[quiet_audio] duck helper did not confirm the restore"),
+        }
+    }
+}
+
+/// The real helper process (`audio_duck.py`), started lazily and restarted
+/// when a request finds it dead. A reader thread forwards reply lines so a
+/// hung helper costs one bounded wait, never a blocked worker.
+#[derive(Debug)]
+struct ChildHelper {
+    python: PathBuf,
+    script: PathBuf,
+    running: Option<RunningHelper>,
+}
+
+#[derive(Debug)]
+struct RunningHelper {
+    child: Child,
+    stdin: ChildStdin,
+    replies: Receiver<String>,
+}
+
+impl ChildHelper {
+    const fn new(python: PathBuf, script: PathBuf) -> Self {
+        Self {
+            python,
+            script,
+            running: None,
+        }
+    }
+
+    fn spawn(&self) -> Option<RunningHelper> {
+        let mut child = match Command::new(&self.python)
+            .arg(&self.script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(error) => {
+                warn!("[quiet_audio] duck helper failed to start: {error}");
+                return None;
+            }
+        };
+        let stdin = child.stdin.take()?;
+        let stdout = child.stdout.take()?;
+        let (sender, replies) = mpsc::channel();
+        let reader = std::thread::Builder::new()
+            .name(String::from("bolo-quiet-audio-reader"))
+            .spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if sender.send(line).is_err() {
+                        return;
+                    }
+                }
+            });
+        if let Err(error) = reader {
+            warn!("[quiet_audio] duck helper reader failed to start: {error}");
+            return None;
+        }
+        Some(RunningHelper {
+            child,
+            stdin,
+            replies,
+        })
+    }
+
+    /// Drop the current helper, killing it so a hung one cannot linger.
+    fn discard(&mut self) {
+        if let Some(mut running) = self.running.take() {
+            drop(running.child.kill());
+            drop(running.child.wait());
+        }
+    }
+}
+
+impl DuckHelper for ChildHelper {
+    fn request(&mut self, line: &str) -> Option<HelperReply> {
+        let alive = match self.running.as_mut() {
+            Some(running) => matches!(running.child.try_wait(), Ok(None)),
+            None => false,
+        };
+        if !alive {
+            self.running = self.spawn();
+        }
+        let running = self.running.as_mut()?;
+        let sent = writeln!(running.stdin, "{line}").and_then(|()| running.stdin.flush());
+        if sent.is_err() {
+            self.discard();
+            return None;
+        }
+        let reply = running.replies.recv_timeout(HELPER_REPLY_TIMEOUT).ok();
+        if reply.is_none() {
+            self.discard();
+        }
+        parse_helper_reply(&reply?)
+    }
+}
+
 /// Apply requests in arrival order until every sender is gone.
-fn run_worker<V: VolumeControl>(receiver: &Receiver<Request>, worker: &mut Worker<V>) {
+fn run_worker<W: Ducking>(receiver: &Receiver<Request>, worker: &mut W) {
     let mut backlog = VecDeque::new();
     loop {
         let request = match backlog.pop_front() {
@@ -256,11 +476,11 @@ fn run_worker<V: VolumeControl>(receiver: &Receiver<Request>, worker: &mut Worke
                     info!("[quiet_audio] skipped reason=released_before_duck");
                     continue;
                 }
-                worker.duck();
+                worker.engage();
             }
-            Request::Restore => worker.restore(),
+            Request::Restore => worker.release(),
             Request::Flush(ack) => {
-                worker.restore();
+                worker.release();
                 let _sent = ack.send(());
             }
         }
@@ -269,16 +489,45 @@ fn run_worker<V: VolumeControl>(receiver: &Receiver<Request>, worker: &mut Worke
 
 static WORKER: OnceLock<Sender<Request>> = OnceLock::new();
 
-/// Start the volume worker when the feature is on. Called once at startup,
+/// How other audio is lowered while dictating.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Backend {
+    /// Lower the system output volume through `osascript` (the default).
+    Volume,
+    /// Duck the default output device through `CoreAudio`, using the
+    /// `audio_duck.py` helper run by `python`.
+    Duck { python: PathBuf, script: PathBuf },
+}
+
+/// Pick the backend from `BOLO_QUIET_AUDIO_METHOD`: `duck` selects the
+/// `CoreAudio` helper, anything else (or unset) keeps the volume backend.
+pub(crate) fn backend_from_env(method: Option<&str>, python: PathBuf, script: PathBuf) -> Backend {
+    match method.map(str::trim) {
+        Some(value) if value.eq_ignore_ascii_case("duck") => Backend::Duck { python, script },
+        _ => Backend::Volume,
+    }
+}
+
+/// Start the worker thread when the feature is on. Called once at startup,
 /// so the press path never pays for a thread spawn or an env-file read.
-pub(crate) fn start(enabled: bool) {
+pub(crate) fn start(enabled: bool, backend: Backend) {
     if !enabled {
         return;
     }
     let (sender, receiver) = mpsc::channel();
+    let label = match &backend {
+        Backend::Volume => "volume",
+        Backend::Duck { .. } => "duck",
+    };
     let spawned = std::thread::Builder::new()
         .name(String::from("bolo-quiet-audio"))
-        .spawn(move || run_worker(&receiver, &mut Worker::new(OsascriptVolume)));
+        .spawn(move || match backend {
+            Backend::Volume => run_worker(&receiver, &mut Worker::new(OsascriptVolume)),
+            Backend::Duck { python, script } => run_worker(
+                &receiver,
+                &mut DeviceDuck::new(ChildHelper::new(python, script)),
+            ),
+        });
     match spawned {
         Ok(handle) => {
             drop(handle);
@@ -286,7 +535,7 @@ pub(crate) fn start(enabled: bool) {
                 warn!("[quiet_audio] worker already running; ignoring a second start");
                 return;
             }
-            info!("[quiet_audio] enabled: other audio is lowered while dictating");
+            info!("[quiet_audio] enabled: other audio is lowered while dictating method={label}");
         }
         Err(error) => warn!("[quiet_audio] worker failed to start: {error}"),
     }
@@ -336,10 +585,13 @@ pub(crate) fn restore_before_exit() {
 
 #[cfg(test)]
 mod tests {
+    use super::ChildHelper;
     use super::{
-        Ducked, Request, VolumeControl, VolumeSettings, Worker, duck_target, parse_volume_settings,
-        run_worker, should_restore,
+        Backend, DeviceDuck, DuckHelper, Ducked, HelperReply, Request, VolumeControl,
+        VolumeSettings, Worker, backend_from_env, duck_request, duck_target, parse_helper_reply,
+        parse_volume_settings, run_worker, should_restore,
     };
+    use std::path::PathBuf;
     use std::sync::mpsc;
 
     const fn settings(volume: u8, muted: bool) -> VolumeSettings {
@@ -526,5 +778,193 @@ mod tests {
         run_worker(&receiver, &mut worker);
         assert_eq!(worker.control.sets, vec![18, 60]);
         assert!(done.try_recv().is_ok());
+    }
+
+    /// A helper in memory: records every request line and answers from a
+    /// script, or never answers once the script runs out.
+    #[derive(Debug, Default)]
+    struct FakeHelper {
+        requests: Vec<String>,
+        replies: Vec<Option<HelperReply>>,
+    }
+
+    impl DuckHelper for FakeHelper {
+        fn request(&mut self, line: &str) -> Option<HelperReply> {
+            self.requests.push(line.to_owned());
+            if self.replies.is_empty() {
+                None
+            } else {
+                self.replies.remove(0)
+            }
+        }
+    }
+
+    fn done(device: &str) -> Option<HelperReply> {
+        Some(HelperReply::Done(device.to_owned()))
+    }
+
+    fn device_duck(replies: Vec<Option<HelperReply>>) -> DeviceDuck<FakeHelper> {
+        DeviceDuck::new(FakeHelper {
+            requests: Vec::new(),
+            replies,
+        })
+    }
+
+    #[test]
+    fn helper_replies_parse_into_done_skipped_and_failed() {
+        assert_eq!(
+            parse_helper_reply("ok 118\n"),
+            Some(HelperReply::Done(String::from("118")))
+        );
+        assert_eq!(
+            parse_helper_reply("skip no_output_device"),
+            Some(HelperReply::Skipped(String::from("no_output_device")))
+        );
+        assert_eq!(
+            parse_helper_reply("err duck -50"),
+            Some(HelperReply::Failed(String::from("duck -50")))
+        );
+        assert_eq!(parse_helper_reply("garbage"), None);
+        assert_eq!(parse_helper_reply(""), None);
+    }
+
+    #[test]
+    fn the_duck_request_carries_the_level() {
+        assert_eq!(duck_request(0.02), "duck 0.02");
+    }
+
+    #[test]
+    fn a_duck_then_release_sends_duck_then_unduck() {
+        let mut backend = device_duck(vec![done("118"), done("118")]);
+        super::Ducking::engage(&mut backend);
+        assert!(backend.ducked);
+        super::Ducking::release(&mut backend);
+        assert!(!backend.ducked);
+        assert_eq!(backend.helper.requests, vec!["duck 0.02", "unduck"]);
+    }
+
+    #[test]
+    fn a_tap_released_before_the_device_duck_sends_nothing() {
+        let (sender, receiver) = mpsc::channel();
+        for request in [Request::Duck, Request::Restore] {
+            assert!(sender.send(request).is_ok());
+        }
+        drop(sender);
+        let mut backend = device_duck(vec![done("118"), done("118")]);
+        run_worker(&receiver, &mut backend);
+        assert!(backend.helper.requests.is_empty());
+    }
+
+    #[test]
+    fn a_skipped_or_unanswered_duck_leaves_nothing_to_restore() {
+        let mut skipped = device_duck(vec![Some(HelperReply::Skipped(String::from(
+            "no_output_device",
+        )))]);
+        super::Ducking::engage(&mut skipped);
+        super::Ducking::release(&mut skipped);
+        assert_eq!(skipped.helper.requests, vec!["duck 0.02"]);
+
+        let mut silent = device_duck(vec![None]);
+        super::Ducking::engage(&mut silent);
+        super::Ducking::release(&mut silent);
+        assert_eq!(silent.helper.requests, vec!["duck 0.02"]);
+    }
+
+    #[test]
+    fn a_second_engage_while_ducked_sends_nothing() {
+        let mut backend = device_duck(vec![done("118"), done("118")]);
+        super::Ducking::engage(&mut backend);
+        super::Ducking::engage(&mut backend);
+        assert_eq!(backend.helper.requests, vec!["duck 0.02"]);
+    }
+
+    #[test]
+    fn exit_flush_unducks_a_recording_still_in_flight() {
+        let (sender, receiver) = mpsc::channel();
+        let (ack, done_rx) = mpsc::channel();
+        // Ducked directly, so the queued flush finds a duck to undo.
+        let mut backend = device_duck(vec![done("118"), done("118")]);
+        super::Ducking::engage(&mut backend);
+        assert!(sender.send(Request::Flush(ack)).is_ok());
+        assert!(sender.send(Request::Restore).is_ok());
+        drop(sender);
+        run_worker(&receiver, &mut backend);
+        assert_eq!(backend.helper.requests, vec!["duck 0.02", "unduck"]);
+        assert!(done_rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn only_the_duck_method_selects_the_coreaudio_backend() {
+        let python = PathBuf::from("python3");
+        let script = PathBuf::from("audio_duck.py");
+        assert_eq!(
+            backend_from_env(Some(" DUCK "), python.clone(), script.clone()),
+            Backend::Duck {
+                python: python.clone(),
+                script: script.clone()
+            }
+        );
+        for method in [None, Some(""), Some("volume"), Some("ducks")] {
+            assert_eq!(
+                backend_from_env(method, python.clone(), script.clone()),
+                Backend::Volume
+            );
+        }
+    }
+
+    /// Write a throwaway helper script and return its path.
+    fn stub_script(name: &str, body: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("bolo-quiet-audio-{}-{name}.py", std::process::id()));
+        assert!(std::fs::write(&path, body).is_ok());
+        path
+    }
+
+    #[test]
+    fn the_real_pipe_round_trips_a_request_and_a_reply() {
+        let script = stub_script(
+            "echo",
+            "import sys\nfor line in sys.stdin:\n    print('ok 42', flush=True)\n",
+        );
+        let mut helper = ChildHelper::new(PathBuf::from("python3"), script.clone());
+        assert_eq!(
+            helper.request("duck 0.02"),
+            Some(HelperReply::Done(String::from("42")))
+        );
+        assert_eq!(
+            helper.request("unduck"),
+            Some(HelperReply::Done(String::from("42")))
+        );
+        drop(std::fs::remove_file(script));
+    }
+
+    #[test]
+    fn a_silent_helper_times_out_and_is_restarted_for_the_next_request() {
+        let marker =
+            std::env::temp_dir().join(format!("bolo-quiet-audio-{}-ran", std::process::id()));
+        let _removed = std::fs::remove_file(&marker);
+        let body = format!(
+            "import os, sys, time\nif os.path.exists({marker:?}):\n    for line in sys.stdin:\n        print('ok 7', flush=True)\nelse:\n    open({marker:?}, 'w').close()\n    for line in sys.stdin:\n        time.sleep(30)\n"
+        );
+        let script = stub_script("silent", &body);
+        let mut helper = ChildHelper::new(PathBuf::from("python3"), script.clone());
+        // First run never answers: the worker gets None after the bounded wait.
+        assert_eq!(helper.request("duck 0.02"), None);
+        // The dead-weight process is dropped; the next request starts a fresh one.
+        assert_eq!(
+            helper.request("duck 0.02"),
+            Some(HelperReply::Done(String::from("7")))
+        );
+        drop(std::fs::remove_file(script));
+        drop(std::fs::remove_file(marker));
+    }
+
+    #[test]
+    fn a_missing_interpreter_answers_none_instead_of_panicking() {
+        let mut helper = ChildHelper::new(
+            PathBuf::from("/nonexistent/python3"),
+            PathBuf::from("audio_duck.py"),
+        );
+        assert_eq!(helper.request("duck 0.02"), None);
     }
 }
