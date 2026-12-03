@@ -1794,6 +1794,15 @@ impl OverlayPhase {
     }
 }
 
+/// Live text previews only belong on an overlay that is still in a recording
+/// phase; after release (Thinking and later) or a hide (`None`) they are stale.
+const fn overlay_accepts_preview(phase: Option<OverlayPhase>) -> bool {
+    matches!(
+        phase,
+        Some(OverlayPhase::Connecting | OverlayPhase::Dictating)
+    )
+}
+
 struct TrayUi {
     tray_icon: TrayIcon,
     microphone_menu: Submenu,
@@ -2599,16 +2608,21 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                 }
             }
             TaoEvent::UserEvent(UserEvent::OverlayPreview(preview)) => {
-                overlay_hide_at = None;
-                *control_flow = ControlFlow::Wait;
-                native_overlay_phase = Some(OverlayPhase::Dictating);
-                if let Err(error) = show_native_overlay(
-                    &mut native_overlay,
-                    &app.config.root_dir,
-                    OverlayPhase::Dictating,
-                    Some(&preview),
-                ) {
-                    error!("{error}");
+                // A preview that lands after release or a hide belongs to a
+                // finished session: showing it respawned an overlay nobody
+                // hid, stuck on "Dictating" until the stall timeout.
+                if overlay_accepts_preview(native_overlay_phase) {
+                    overlay_hide_at = None;
+                    *control_flow = ControlFlow::Wait;
+                    native_overlay_phase = Some(OverlayPhase::Dictating);
+                    if let Err(error) = show_native_overlay(
+                        &mut native_overlay,
+                        &app.config.root_dir,
+                        OverlayPhase::Dictating,
+                        Some(&preview),
+                    ) {
+                        error!("{error}");
+                    }
                 }
             }
             TaoEvent::UserEvent(UserEvent::OverlayRecovery(note)) => {
@@ -3146,7 +3160,10 @@ impl App {
                     "peak_rms": speech.peak_rms,
                 })
             );
-            self.send_user_event(UserEvent::HideOverlay);
+            // Quiet audio is discarded, so say so: a silent hide reads as a
+            // hang. The Error phase blocks late stream previews too.
+            self.send_user_event(UserEvent::Overlay(OverlayPhase::Error));
+            self.send_user_event(UserEvent::HideOverlayAfter(Duration::from_millis(1_200)));
             return Ok(());
         }
         self.send_user_event(UserEvent::Overlay(OverlayPhase::Thinking));
@@ -15557,7 +15574,7 @@ mod tests {
         EchoVerdict, EditLearningClaim, InsertMethod, KeyEntrySpec, LEARNING_UNREADABLE_LINE,
         LEARNING_WINDOW_ROWS, LaunchRequestAction, LearnedPair, LearnedVocabulary, LocalSttMode,
         LocalWhisperHandle, LockMeta, MicrophoneDescriptor, MicrophoneSelection,
-        ONBOARDING_MARKER_VERSION, OnboardingStatus, PreparedText, PromptBinding,
+        ONBOARDING_MARKER_VERSION, OnboardingStatus, OverlayPhase, PreparedText, PromptBinding,
         STREAMING_DRAIN_MIN, STT_RETRY_SAMPLE_RATE, StreamingConnectionState, StreamingProvider,
         StreamingRecording, StreamingTranscript, SttFallback, SttResult, TRANSCRIPT_HISTORY_LIMIT,
         TextReplacement, TranscriptHistoryEntry, UpdateNotice, UpdateOutcome, UsageCounters,
@@ -15580,10 +15597,10 @@ mod tests {
         load_vocabulary_usage, load_vocabulary_with_learned, mark_stream_died_mid_session,
         microphone_labels, non_empty_transcript, normalize_microphone_value,
         offline_preview_enabled, onboarding_status_at, onboarding_trust_reply,
-        override_or_builtin_prompt_from, parse_accessibility_trust, parse_command,
-        parse_daemon_context_reply, parse_daemon_paste_reply, parse_daemon_select_reply,
-        parse_daemon_trust_reply, parse_daemon_type_reply, parse_insert_method,
-        parse_latest_release, parse_popup_copy_text, parse_release_version,
+        overlay_accepts_preview, override_or_builtin_prompt_from, parse_accessibility_trust,
+        parse_command, parse_daemon_context_reply, parse_daemon_paste_reply,
+        parse_daemon_select_reply, parse_daemon_trust_reply, parse_daemon_type_reply,
+        parse_insert_method, parse_latest_release, parse_popup_copy_text, parse_release_version,
         parse_replacements_json, parse_stt_fallbacks, parse_u64_env_value, parse_update_outcome,
         paste_intact_in_context, preview_text_is_new, preview_trailing_window,
         preview_trailing_window_samples, prompts_window_payload_at, read_vocabulary_file,
@@ -19463,6 +19480,16 @@ mod tests {
             "line one line two"
         );
         assert!(transcript_menu_preview(&"a".repeat(80)).ends_with("..."));
+    }
+
+    #[test]
+    fn stale_previews_do_not_respawn_the_overlay() {
+        assert!(overlay_accepts_preview(Some(OverlayPhase::Connecting)));
+        assert!(overlay_accepts_preview(Some(OverlayPhase::Dictating)));
+        assert!(!overlay_accepts_preview(None));
+        assert!(!overlay_accepts_preview(Some(OverlayPhase::Thinking)));
+        assert!(!overlay_accepts_preview(Some(OverlayPhase::Error)));
+        assert!(!overlay_accepts_preview(Some(OverlayPhase::Copied)));
     }
 
     #[test]
