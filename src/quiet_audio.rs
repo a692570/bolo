@@ -492,19 +492,20 @@ static WORKER: OnceLock<Sender<Request>> = OnceLock::new();
 /// How other audio is lowered while dictating.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Backend {
-    /// Lower the system output volume through `osascript` (the default).
+    /// Lower the system output volume through `osascript`.
     Volume,
     /// Duck the default output device through `CoreAudio`, using the
-    /// `audio_duck.py` helper run by `python`.
+    /// `audio_duck.py` helper run by `python` (the default).
     Duck { python: PathBuf, script: PathBuf },
 }
 
-/// Pick the backend from `BOLO_QUIET_AUDIO_METHOD`: `duck` selects the
-/// `CoreAudio` helper, anything else (or unset) keeps the volume backend.
+/// Pick the backend from `BOLO_QUIET_AUDIO_METHOD`: `volume` selects the
+/// `osascript` volume backend, anything else (or unset) uses the `CoreAudio`
+/// duck helper.
 pub(crate) fn backend_from_env(method: Option<&str>, python: PathBuf, script: PathBuf) -> Backend {
     match method.map(str::trim) {
-        Some(value) if value.eq_ignore_ascii_case("duck") => Backend::Duck { python, script },
-        _ => Backend::Volume,
+        Some(value) if value.eq_ignore_ascii_case("volume") => Backend::Volume,
+        _ => Backend::Duck { python, script },
     }
 }
 
@@ -894,20 +895,22 @@ mod tests {
     }
 
     #[test]
-    fn only_the_duck_method_selects_the_coreaudio_backend() {
+    fn only_the_volume_method_selects_the_osascript_backend() {
         let python = PathBuf::from("python3");
         let script = PathBuf::from("audio_duck.py");
-        assert_eq!(
-            backend_from_env(Some(" DUCK "), python.clone(), script.clone()),
-            Backend::Duck {
-                python: python.clone(),
-                script: script.clone()
-            }
-        );
-        for method in [None, Some(""), Some("volume"), Some("ducks")] {
+        for method in [Some("volume"), Some(" VOLUME ")] {
             assert_eq!(
                 backend_from_env(method, python.clone(), script.clone()),
                 Backend::Volume
+            );
+        }
+        for method in [None, Some(""), Some("duck"), Some(" DUCK "), Some("ducks")] {
+            assert_eq!(
+                backend_from_env(method, python.clone(), script.clone()),
+                Backend::Duck {
+                    python: python.clone(),
+                    script: script.clone()
+                }
             );
         }
     }
