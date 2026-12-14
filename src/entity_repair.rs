@@ -60,7 +60,7 @@ pub(crate) fn parse_fixes(output: &str) -> Vec<Fix> {
 }
 
 /// Names on screen a swap may target: tokens that carry a capital letter
-/// ("Hermes", "OpenChamber") and are not ordinary words, so a capitalized
+/// ("Hermes", "`OpenChamber`") and are not ordinary words, so a capitalized
 /// sentence opener like "The" never becomes a swap target.
 pub(crate) fn screen_terms(screen: &str, is_common_word: impl Fn(&str) -> bool) -> Vec<String> {
     let mut terms = Vec::new();
@@ -186,24 +186,24 @@ fn spoken_letters(text: &str) -> Vec<char> {
     ];
     let mut letters = Vec::new();
     let mut digits = String::new();
-    let flush = |digits: &mut String, letters: &mut Vec<char>| {
-        if digits.is_empty() {
+    let flush = |pending: &mut String, output: &mut Vec<char>| {
+        if pending.is_empty() {
             return;
         }
-        match digits
+        match pending
             .parse::<usize>()
             .ok()
             .and_then(|number| WORDS.get(number))
         {
-            Some(word) => letters.extend(word.chars()),
+            Some(word) => output.extend(word.chars()),
             None => {
-                for digit in digits.chars() {
+                for digit in pending.chars() {
                     let index = digit.to_digit(10).unwrap_or_default() as usize;
-                    letters.extend(WORDS[index].chars());
+                    output.extend(WORDS[index].chars());
                 }
             }
         }
-        digits.clear();
+        pending.clear();
     };
     for character in text.chars() {
         if character.is_ascii_digit() {

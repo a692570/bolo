@@ -1,4 +1,4 @@
-//! The qwen rung: a managed Python sidecar (qwen_sidecar.py) that keeps
+//! The qwen rung: a managed Python sidecar (`qwen_sidecar.py`) that keeps
 //! `mlx-community/Qwen3-ASR-0.6B-bf16` resident in a child process via
 //! qwen3-asr-mlx on Apple Silicon Metal. It is the offline ladder's
 //! accuracy-and-multilingual rung: where parakeet is English-only (a
@@ -17,7 +17,7 @@
 //! line. A sidecar that dies or stalls past the per-request budget is
 //! dropped from its slot; the next request spawns a fresh child, so
 //! recovery costs at most one attempt. The weights download on first
-//! use through huggingface_hub inside the sidecar (the same HF cache
+//! use through `huggingface_hub` inside the sidecar (the same HF cache
 //! parakeet rides), so `rung_available` checks the interpreter and
 //! script only, matching parakeet.
 //!
@@ -80,15 +80,14 @@ pub(crate) const QWEN_LEADS_CLIP_THRESHOLD: Duration = Duration::from_secs(6);
 /// everything else (including the absent value) keeps it active, so
 /// the default matches `BOLO_LOCAL_STT=auto` behavior.
 pub(crate) fn parse_qwen_enabled(value: Option<&str>) -> bool {
-    match value
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "off" | "false" | "0" | "no" => false,
-        _ => true,
-    }
+    !matches!(
+        value
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "off" | "false" | "0" | "no"
+    )
 }
 
 /// Whether the qwen rung may serve a language hint. qwen3-asr covers 30
@@ -175,7 +174,7 @@ pub(crate) fn temp_recording_path() -> Option<PathBuf> {
 /// The local HF cache directory holding weights snapshots:
 /// `HF_HUB_CACHE`, else `HF_HOME/hub`, else the default
 /// `~/.cache/huggingface/hub`. The same resolution order
-/// huggingface_hub itself applies.
+/// `huggingface_hub` itself applies.
 fn hf_hub_cache_dir() -> PathBuf {
     if let Some(value) = crate::load_env_value("HF_HUB_CACHE") {
         let path = PathBuf::from(value);
@@ -225,7 +224,7 @@ fn model_present_in(cache_dir: &Path, model_id: &str) -> bool {
         let Ok(weights_meta) = std::fs::metadata(&weights) else {
             continue;
         };
-        if config.is_file() && weights_meta.len() > 1_048_576 {
+        if config.is_file() && weights_meta.len() > 1024 * 1024 {
             return true;
         }
     }
@@ -329,12 +328,12 @@ impl QwenSidecar {
 
     /// Wait for the `{"type":"ready"}` handshake, bounded by the startup
     /// constant. Built on the deadline form so tests bound it tightly.
-    fn wait_ready(&mut self) -> Result<(), SidecarFailure> {
+    fn wait_ready(&self) -> Result<(), SidecarFailure> {
         self.wait_ready_bounded(QWEN_STARTUP_TIMEOUT)
     }
 
     /// [`QwenSidecar::wait_ready`] with an explicit budget.
-    fn wait_ready_bounded(&mut self, budget: Duration) -> Result<(), SidecarFailure> {
+    fn wait_ready_bounded(&self, budget: Duration) -> Result<(), SidecarFailure> {
         let deadline = Instant::now() + budget;
         loop {
             let spare = deadline.saturating_duration_since(Instant::now());
@@ -438,10 +437,8 @@ fn wait_for_sidecar_reply(
 
 /// `true` when the line is the ready handshake.
 fn parse_ready_line(line: &str) -> bool {
-    match serde_json::from_str::<serde_json::Value>(line) {
-        Ok(reply) => reply.get("type").and_then(serde_json::Value::as_str) == Some("ready"),
-        Err(_) => false,
-    }
+    serde_json::from_str::<serde_json::Value>(line)
+        .is_ok_and(|reply| reply.get("type").and_then(serde_json::Value::as_str) == Some("ready"))
 }
 
 /// Parse one reply to a transcribe request. `Some(Ok(text))` for a result
@@ -468,8 +465,7 @@ fn parse_transcribe_reply(line: &str, id: u64) -> Option<Result<String, String>>
             let message = reply
                 .get("message")
                 .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| String::from("unspecified sidecar error"));
+                .map_or_else(|| String::from("unspecified sidecar error"), str::to_owned);
             Some(Err(message))
         }
         _ => None,
@@ -515,10 +511,7 @@ fn sidecar_is_running() -> bool {
     let mut cell = qwen_sidecar_cell()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match cell.as_mut() {
-        Some(sidecar) => !sidecar.has_exited(),
-        None => false,
-    }
+    cell.as_mut().is_some_and(|sidecar| !sidecar.has_exited())
 }
 
 /// Store a freshly warmed sidecar when the slot is free; the loser of a
@@ -600,6 +593,7 @@ fn transcribe_with(
     }
     match sidecar.transcribe(id, wav_path, language, context) {
         Ok(text) => {
+            drop(cell);
             info!(
                 "[stt] qwen_sidecar_completed {}",
                 serde_json::json!({
@@ -617,6 +611,7 @@ fn transcribe_with(
             // Kill the child under this lock: a late reply can never be
             // matched to the next request.
             *cell = None;
+            drop(cell);
             Err(AppError::Transcription(failure.reason()))
         }
     }
@@ -677,8 +672,13 @@ pub(crate) fn complete_offline_ladder(
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::panic_in_result_fn,
+        reason = "tests propagate setup errors and assert protocol behavior"
+    )]
+
     use std::fs;
-    use std::io::Write as _;
+    use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
     use std::sync::mpsc;
@@ -733,27 +733,21 @@ elif MODE == "silent":
     /// one; any string exercises the spawn-time env plumbing.
     const STUB_MODEL_ID: &str = "mlx-community/Qwen3-ASR-0.6B-bf16";
 
-    fn write_stub(dir: &Path, mode: &str) -> PathBuf {
+    fn write_stub(dir: &Path, mode: &str) -> io::Result<PathBuf> {
         let path = dir.join(format!("stub_sidecar_{mode}.py"));
-        let mut file = fs::File::create(&path).unwrap();
-        file.write_all(format!("MODE = {mode:?}\n").as_bytes())
-            .unwrap();
-        file.write_all(STUB_SCRIPT.as_bytes()).unwrap();
-        path
+        fs::write(&path, format!("MODE = {mode:?}\n{STUB_SCRIPT}"))?;
+        Ok(path)
     }
 
     /// Name the stub the production script name so `transcribe_with`'s
     /// script check exercises the real resolution path.
-    fn write_named_stub(dir: &Path, mode: &str) -> PathBuf {
+    fn write_named_stub(dir: &Path, mode: &str) -> io::Result<PathBuf> {
         let path = dir.join(QWEN_SIDECAR_SCRIPT);
-        let mut file = fs::File::create(&path).unwrap();
-        file.write_all(format!("MODE = {mode:?}\n").as_bytes())
-            .unwrap();
-        file.write_all(STUB_SCRIPT.as_bytes()).unwrap();
-        path
+        fs::write(&path, format!("MODE = {mode:?}\n{STUB_SCRIPT}"))?;
+        Ok(path)
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    fn temp_dir(tag: &str) -> io::Result<PathBuf> {
         let dir = std::env::temp_dir().join(format!(
             "bolo-qwen-test-{tag}-{}-{}",
             std::process::id(),
@@ -762,14 +756,14 @@ elif MODE == "silent":
                 .map(|since| since.as_nanos())
                 .unwrap_or_default()
         ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
-    fn fake_wav(dir: &Path) -> PathBuf {
+    fn fake_wav(dir: &Path) -> io::Result<PathBuf> {
         let wav = dir.join("clip.wav");
-        fs::write(&wav, b"fake wav bytes for the stub").unwrap();
-        wav
+        fs::write(&wav, b"fake wav bytes for the stub")?;
+        Ok(wav)
     }
 
     #[test]
@@ -833,24 +827,27 @@ elif MODE == "silent":
         // The cloud rung caps its prompt at the first 50 terms; the
         // qwen context keeps the same cap.
         let many: Vec<String> = (0..60).map(|index| format!("term{index}")).collect();
-        let context = vocabulary_context(&many).unwrap();
-        assert!(context.contains("term49."));
-        assert!(!context.contains("term50"));
+        assert!(
+            vocabulary_context(&many)
+                .is_some_and(|context| context.contains("term49.") && !context.contains("term50"))
+        );
     }
 
     #[test]
-    fn script_path_joins_the_app_root() {
-        let dir = temp_dir("script-path");
+    fn script_path_joins_the_app_root() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("script-path")?;
         assert_eq!(qwen_script_path(&dir), dir.join(QWEN_SIDECAR_SCRIPT));
         assert_eq!(QWEN_MODEL_ID, "mlx-community/Qwen3-ASR-0.6B-bf16");
+        Ok(())
     }
 
     /// Live probe against a synthetic cache root: the directory-name
     /// mapping and the file-shape gate, without touching the process
     /// environment or the real HF cache.
     #[test]
-    fn model_present_answer_depends_only_on_the_snapshot_layout() {
-        let cache = temp_dir("presence");
+    fn model_present_answer_depends_only_on_the_snapshot_layout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cache = temp_dir("presence")?;
         // The shipped repo id under an empty cache root is absent, and
         // an unrelated repo never resolves either.
         assert!(!super::model_present_in(&cache, QWEN_MODEL_ID));
@@ -860,16 +857,17 @@ elif MODE == "silent":
             .join(format!("models--{}", QWEN_MODEL_ID.replace('/', "--")))
             .join("snapshots")
             .join("deadbeef");
-        fs::create_dir_all(&revision).unwrap();
+        fs::create_dir_all(&revision)?;
         // config alone is not enough: the weights file must exist.
-        fs::write(revision.join("config.json"), b"{}").unwrap();
+        fs::write(revision.join("config.json"), b"{}")?;
         assert!(!super::model_present_in(&cache, QWEN_MODEL_ID));
         // With real-size weights next to it, the snapshot resolves.
-        fs::write(revision.join("model.safetensors"), [0_u8; 1_048_577]).unwrap();
+        fs::File::create(revision.join("model.safetensors"))?.set_len(1024 * 1024 + 1)?;
         assert!(super::model_present_in(&cache, QWEN_MODEL_ID));
         // A truncated weights file does not count as a usable snapshot.
-        fs::write(revision.join("model.safetensors"), [0_u8; 1024]).unwrap();
+        fs::write(revision.join("model.safetensors"), [0_u8; 1024])?;
         assert!(!super::model_present_in(&cache, QWEN_MODEL_ID));
+        Ok(())
     }
 
     #[test]
@@ -924,49 +922,55 @@ elif MODE == "silent":
     }
 
     #[test]
-    fn child_serves_ready_then_transcribe_round_trips() {
-        let dir = temp_dir("roundtrip");
-        let stub = write_stub(&dir, "echo");
-        let wav = fake_wav(&dir);
-        let mut sidecar = super::QwenSidecar::start(&python3(), &stub, STUB_MODEL_ID).unwrap();
-        sidecar.wait_ready_bounded(Duration::from_secs(20)).unwrap();
+    fn child_serves_ready_then_transcribe_round_trips() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("roundtrip")?;
+        let stub = write_stub(&dir, "echo")?;
+        let wav = fake_wav(&dir)?;
+        let mut sidecar = super::QwenSidecar::start(&python3(), &stub, STUB_MODEL_ID)?;
+        sidecar
+            .wait_ready_bounded(Duration::from_secs(20))
+            .map_err(|failure| failure.reason())?;
         let first = sidecar
             .transcribe(1, &wav, Some("en-IN"), Some("Vocabulary: Bolo."))
-            .unwrap();
-        let second = sidecar.transcribe(2, &wav, None, None).unwrap();
+            .map_err(|failure| failure.reason())?;
+        let second = sidecar
+            .transcribe(2, &wav, None, None)
+            .map_err(|failure| failure.reason())?;
         assert_eq!(first, "stub qwen text");
         assert_eq!(second, "stub qwen text");
         drop(sidecar);
+        Ok(())
     }
 
     #[test]
-    fn missing_script_fails_without_spawning_a_child() {
-        let dir = temp_dir("missing-script");
+    fn missing_script_fails_without_spawning_a_child() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("missing-script")?;
         let outcome = transcribe_with(
             &python3(),
             &dir.join("nope.py"),
             STUB_MODEL_ID,
-            &fake_wav(&dir),
+            &fake_wav(&dir)?,
             None,
             None,
         );
         let message = match outcome {
             Err(AppError::Transcription(message)) => message,
-            other => panic!("expected a transcription error, got {other:?}"),
+            other => return Err(format!("expected a transcription error, got {other:?}").into()),
         };
         assert!(message.contains("missing"), "unexpected error: {message}");
+        Ok(())
     }
 
     /// The ladder-fallback contract at the rung level: a sidecar that dies
     /// mid-request returns `Err` (the ladder then consults whisper), and
     /// the dead child is retired so the next attempt meets a fresh spawn.
     #[test]
-    fn dead_child_falls_back_then_the_slot_respawns() {
-        let _guard = slot_guard().lock().unwrap();
-        let wav = fake_wav(&temp_dir("die-mid.shared-wav"));
+    fn dead_child_falls_back_then_the_slot_respawns() -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = slot_guard().lock().map_err(|error| error.to_string())?;
+        let wav = fake_wav(&temp_dir("die-mid.shared-wav")?)?;
         // Warm the slot with a healthy child.
-        let healthy = temp_dir("die-mid-healthy");
-        let healthy_stub = write_named_stub(&healthy, "echo");
+        let healthy = temp_dir("die-mid-healthy")?;
+        let healthy_stub = write_named_stub(&healthy, "echo")?;
         let warm = transcribe_with(
             &python3(),
             &healthy_stub,
@@ -974,16 +978,15 @@ elif MODE == "silent":
             &wav,
             Some("en-IN"),
             None,
-        )
-        .expect("healthy stub must serve");
+        )?;
         assert_eq!(warm, "stub qwen text");
         // Retire it (test stand-in for a crash between dictations), then
         // point the rung at a stub that dies mid-request: the request
         // must fail through the restart path, ending with the dead child
         // retired, never hanging or answering with stale text.
         super::retire_sidecar("test setup: simulating a crash between dictations");
-        let dying = temp_dir("die-mid-dying");
-        let dying_stub = write_named_stub(&dying, "die_mid_request");
+        let dying = temp_dir("die-mid-dying")?;
+        let dying_stub = write_named_stub(&dying, "die_mid_request")?;
         let died = transcribe_with(
             &python3(),
             &dying_stub,
@@ -997,35 +1000,37 @@ elif MODE == "silent":
             "a sidecar that dies mid-request must fall the ladder back"
         );
         // The restart loop brings a healthy rung back on the next call.
-        let revived = temp_dir("die-mid-revived");
-        let revived_stub = write_named_stub(&revived, "echo");
-        let revived = transcribe_with(&python3(), &revived_stub, STUB_MODEL_ID, &wav, None, None)
-            .expect("restart loop must return a fresh child");
+        let revived_dir = temp_dir("die-mid-revived")?;
+        let revived_stub = write_named_stub(&revived_dir, "echo")?;
+        let revived = transcribe_with(&python3(), &revived_stub, STUB_MODEL_ID, &wav, None, None)?;
         assert_eq!(revived, "stub qwen text");
         super::retire_sidecar("test teardown");
+        Ok(())
     }
 
     #[test]
-    fn silent_child_fails_the_bounded_handshake() {
-        let dir = temp_dir("silent");
-        let stub = write_stub(&dir, "silent");
-        let mut sidecar = super::QwenSidecar::start(&python3(), &stub, STUB_MODEL_ID).unwrap();
+    fn silent_child_fails_the_bounded_handshake() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("silent")?;
+        let stub = write_stub(&dir, "silent")?;
+        let sidecar = super::QwenSidecar::start(&python3(), &stub, STUB_MODEL_ID)?;
         let started = Instant::now();
         let outcome = sidecar.wait_ready_bounded(Duration::from_millis(300));
         assert!(matches!(outcome, Err(SidecarFailure::Timeout)));
         assert!(started.elapsed() < Duration::from_secs(5));
         drop(sidecar);
+        Ok(())
     }
 
     #[test]
-    fn stalled_reply_hits_the_request_deadline_not_forever() {
-        let dir = temp_dir("stalled");
+    fn stalled_reply_hits_the_request_deadline_not_forever()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("stalled")?;
         // The silent stub never answers at all: neither ready nor result.
         // The request exchange must respect one fixed deadline and fail
         // with the timeout instead of blocking, which this bounds at
         // 300 ms even though the production constant is 10 s.
-        let stub = write_stub(&dir, "silent");
-        let mut sidecar = super::QwenSidecar::start(&python3(), &stub, STUB_MODEL_ID).unwrap();
+        let stub = write_stub(&dir, "silent")?;
+        let mut sidecar = super::QwenSidecar::start(&python3(), &stub, STUB_MODEL_ID)?;
         let outcome = sidecar.transcribe_bounded(
             1,
             Path::new("/nowhere.wav"),
@@ -1035,6 +1040,7 @@ elif MODE == "silent":
         );
         assert!(matches!(outcome, Err(SidecarFailure::Timeout)));
         drop(sidecar);
+        Ok(())
     }
 
     #[test]
@@ -1048,26 +1054,26 @@ elif MODE == "silent":
     /// 16 kHz mono clip. Run on a machine with the venv:
     /// `BOLO_QWEN_PYTHON=<venv python> BOLO_QWEN_SMOKE_WAV=<clip> cargo test qwen -- --ignored`.
     /// The expected transcript is the benchmark's archived output
-    /// (results/rows-qwen.json) for the cleanup_prose clip: byte-identical
+    /// (results/rows-qwen.json) for the `cleanup_prose` clip: byte-identical
     /// through this sidecar, so this doubles as a check that the shipped
     /// path reproduces the measured model exactly.
     #[test]
     #[ignore = "needs the real qwen venv, model weights, and a clip"]
-    fn live_venv_transcribes_a_benchmark_clip() {
+    fn live_venv_transcribes_a_benchmark_clip() -> Result<(), Box<dyn std::error::Error>> {
         let clip = std::env::var("BOLO_QWEN_SMOKE_WAV")
-            .expect("set BOLO_QWEN_SMOKE_WAV to a 16 kHz mono wav");
+            .map_err(|error| format!("set BOLO_QWEN_SMOKE_WAV to a 16 kHz mono wav: {error}"))?;
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let expected = "If I'm making typos or mistakes, it cleans it up.";
         let record = {
-            let _guard = slot_guard().lock().unwrap();
+            let _guard = slot_guard().lock().map_err(|error| error.to_string())?;
             super::retire_sidecar("live smoke wants its own child");
             let text =
-                super::transcribe_wav(&root, QWEN_MODEL_ID, Path::new(&clip), Some("en-US"), None)
-                    .expect("the live venv must serve the benchmark clip");
+                super::transcribe_wav(&root, QWEN_MODEL_ID, Path::new(&clip), Some("en-US"), None)?;
             super::retire_sidecar("live smoke teardown");
             text
         };
         assert_eq!(record, expected);
+        Ok(())
     }
 
     /// The ladder contract, short-clip order: a parakeet answer wins

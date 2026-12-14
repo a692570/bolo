@@ -62,6 +62,56 @@ def build(dashboard=None, dark=False):
     )
 
 
+def timing(generation, **overrides):
+    sample = dict(generation=generation, released_ms=1700000000000, recording_ms=13500,
+                  audio_ms=240, stt_ms=422, cleanup_ms=8, insert_ms=80, total_ms=750,
+                  outcome="inserted", route="stream", background="pending", background_ms=None)
+    sample.update(overrides)
+    return sample
+
+
+def test_diagnostics_exclude_non_inserts_and_drop_unexpected_fields():
+    samples = [
+        timing(5, route="local", outcome="inserted_local", stt_ms=222, total_ms=550),
+        timing(4, outcome="stt_failed", stt_ms=4000, cleanup_ms=None, insert_ms=None, total_ms=4240),
+        timing(3, outcome="manual_copy_fallback"),
+        timing(2, outcome="command"),
+        timing(1, background="updated", background_ms=4500, text="private words"),
+    ]
+    rows = dashboard_window.latency_rows(samples)
+    assert len(rows) == 5 and "private words" not in json.dumps(rows)
+    assert dashboard_window.median_insert_ms(rows) == 650
+    assert dashboard_window.median_insert_ms(rows[1:4]) is None
+    assert dashboard_window.latency_rows([timing(0, audio_ms=True), timing(1, total_ms=1)]) == []
+    assert dashboard_window.validate_dashboard({})["diagnostics"] == []
+
+
+def test_diagnostics_native_selection_tracks_late_background_work():
+    from AppKit import NSButton, NSTextField
+
+    ui = build()
+    refs = ui["refs"]
+
+    def labels():
+        return [str(v.stringValue()) for v in refs["body_view"].subviews()
+                if isinstance(v, NSTextField)]
+
+    refs["nav_diagnostics"].performClick_(None)
+    assert "No dictations this session" in labels()
+    samples = [timing(i) for i in range(10, 0, -1)]
+    dashboard_window.apply_dashboard_update(refs, fixture_dashboard(diagnostics=samples))
+    buttons = [v for v in refs["body_view"].subviews() if isinstance(v, NSButton)]
+    assert len(buttons) == 10 and "Running" in labels()
+    buttons[-1].performClick_(None)
+    assert refs["timing_id"] == 1
+    samples[-1].update(background="updated", background_ms=2200)
+    dashboard_window.apply_dashboard_update(refs, fixture_dashboard(diagnostics=samples))
+    assert "History updated  2.20 s" in labels()
+    samples.insert(0, timing(11, background="off"))
+    dashboard_window.apply_dashboard_update(refs, fixture_dashboard(diagnostics=samples))
+    assert refs["timing_id"] is None and "Not run" in labels()
+
+
 class FakePasteboard:
     """A pasteboard stub capturing one plain-text write."""
 
@@ -365,6 +415,18 @@ def test_controller_save_settings_emits_contract_json():
         "microphone": "default",
         "cleanup_mode": "auto",
     }]
+
+
+def test_local_grammar_settings_round_trip():
+    ui = build()
+    refs = ui["refs"]
+    dashboard_window.select_tab(refs, "settings")
+    refs["popup_cleanup"].selectItemWithTitle_("Grammar (local)")
+    emitted = []
+    refs["emitter"] = emitted.append
+    refs["controller"].saveSettings_(None)
+    assert emitted[-1]["cleanup_mode"] == "grammar"
+    assert dashboard_window.validate_dashboard(fixture_dashboard(cleanup_mode="grammar"))["cleanup_mode"] == "grammar"
 
 
 def test_controller_simple_actions_emit_their_requests():

@@ -1,4 +1,4 @@
-//! The parakeet rung: a managed Python sidecar (parakeet_sidecar.py) that
+//! The parakeet rung: a managed Python sidecar (`parakeet_sidecar.py`) that
 //! keeps `mlx-community/parakeet-tdt-0.6b-v3` resident in a child process
 //! via parakeet-mlx on Apple Silicon Metal, so the top of Bolo's offline
 //! STT ladder is a pipe round-trip instead of a cold model load.
@@ -65,15 +65,14 @@ const PARAKEET_VENV_PYTHON: &str = ".bolo/parakeet-venv/bin/python3";
 /// everything else (including the absent value) keeps the ladder's top
 /// rung active, so the default matches `BOLO_LOCAL_STT=auto` behavior.
 pub(crate) fn parse_parakeet_enabled(value: Option<&str>) -> bool {
-    match value
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "off" | "false" | "0" | "no" => false,
-        _ => true,
-    }
+    !matches!(
+        value
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "off" | "false" | "0" | "no"
+    )
 }
 
 /// The parakeet model is English-trained: laneG measured a Devanagari
@@ -222,12 +221,12 @@ impl ParakeetSidecar {
 
     /// Wait for the `{"type":"ready"}` handshake, bounded by the startup
     /// constant. Built on the deadline form so tests bound it tightly.
-    fn wait_ready(&mut self) -> Result<(), SidecarFailure> {
+    fn wait_ready(&self) -> Result<(), SidecarFailure> {
         self.wait_ready_bounded(PARAKEET_STARTUP_TIMEOUT)
     }
 
     /// [`ParakeetSidecar::wait_ready`] with an explicit budget.
-    fn wait_ready_bounded(&mut self, budget: Duration) -> Result<(), SidecarFailure> {
+    fn wait_ready_bounded(&self, budget: Duration) -> Result<(), SidecarFailure> {
         let deadline = Instant::now() + budget;
         loop {
             let spare = deadline.saturating_duration_since(Instant::now());
@@ -314,10 +313,8 @@ fn wait_for_sidecar_reply(
 
 /// `true` when the line is the ready handshake.
 fn parse_ready_line(line: &str) -> bool {
-    match serde_json::from_str::<serde_json::Value>(line) {
-        Ok(reply) => reply.get("type").and_then(serde_json::Value::as_str) == Some("ready"),
-        Err(_) => false,
-    }
+    serde_json::from_str::<serde_json::Value>(line)
+        .is_ok_and(|reply| reply.get("type").and_then(serde_json::Value::as_str) == Some("ready"))
 }
 
 /// Parse one reply to a transcribe request. `Some(Ok(text))` for a result
@@ -342,8 +339,7 @@ fn parse_transcribe_reply(line: &str, id: u64) -> Option<Result<String, String>>
             let message = reply
                 .get("message")
                 .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| String::from("unspecified sidecar error"));
+                .map_or_else(|| String::from("unspecified sidecar error"), str::to_owned);
             Some(Err(message))
         }
         _ => None,
@@ -384,10 +380,7 @@ fn sidecar_is_running() -> bool {
     let mut cell = parakeet_sidecar_cell()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match cell.as_mut() {
-        Some(sidecar) => !sidecar.has_exited(),
-        None => false,
-    }
+    cell.as_mut().is_some_and(|sidecar| !sidecar.has_exited())
 }
 
 /// Store a freshly warmed sidecar when the slot is free; the loser of a
@@ -461,6 +454,7 @@ fn transcribe_with(python: &Path, script: &Path, wav_path: &Path) -> Result<Stri
     }
     match sidecar.transcribe(id, wav_path) {
         Ok(text) => {
+            drop(cell);
             info!(
                 "[stt] parakeet_sidecar_completed {}",
                 serde_json::json!({
@@ -478,6 +472,7 @@ fn transcribe_with(python: &Path, script: &Path, wav_path: &Path) -> Result<Stri
             // Kill the child under this lock: a late reply can never be
             // matched to the next request.
             *cell = None;
+            drop(cell);
             Err(AppError::Transcription(failure.reason()))
         }
     }
@@ -505,8 +500,13 @@ pub(crate) fn rung_available(root_dir: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::panic_in_result_fn,
+        reason = "tests propagate setup errors and assert protocol behavior"
+    )]
+
     use std::fs;
-    use std::io::Write as _;
+    use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
     use std::sync::mpsc;
@@ -555,27 +555,21 @@ elif MODE == "silent":
         PathBuf::from("python3")
     }
 
-    fn write_stub(dir: &Path, mode: &str) -> PathBuf {
+    fn write_stub(dir: &Path, mode: &str) -> io::Result<PathBuf> {
         let path = dir.join(format!("stub_sidecar_{mode}.py"));
-        let mut file = fs::File::create(&path).unwrap();
-        file.write_all(format!("MODE = {mode:?}\n").as_bytes())
-            .unwrap();
-        file.write_all(STUB_SCRIPT.as_bytes()).unwrap();
-        path
+        fs::write(&path, format!("MODE = {mode:?}\n{STUB_SCRIPT}"))?;
+        Ok(path)
     }
 
     /// Name the stub the production script name so `transcribe_with`'s
     /// script check exercises the real resolution path.
-    fn write_named_stub(dir: &Path, mode: &str) -> PathBuf {
+    fn write_named_stub(dir: &Path, mode: &str) -> io::Result<PathBuf> {
         let path = dir.join(PARAKEET_SIDECAR_SCRIPT);
-        let mut file = fs::File::create(&path).unwrap();
-        file.write_all(format!("MODE = {mode:?}\n").as_bytes())
-            .unwrap();
-        file.write_all(STUB_SCRIPT.as_bytes()).unwrap();
-        path
+        fs::write(&path, format!("MODE = {mode:?}\n{STUB_SCRIPT}"))?;
+        Ok(path)
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    fn temp_dir(tag: &str) -> io::Result<PathBuf> {
         let dir = std::env::temp_dir().join(format!(
             "bolo-parakeet-test-{tag}-{}-{}",
             std::process::id(),
@@ -584,14 +578,14 @@ elif MODE == "silent":
                 .map(|since| since.as_nanos())
                 .unwrap_or_default()
         ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
-    fn fake_wav(dir: &Path) -> PathBuf {
+    fn fake_wav(dir: &Path) -> io::Result<PathBuf> {
         let wav = dir.join("clip.wav");
-        fs::write(&wav, b"fake wav bytes for the stub").unwrap();
-        wav
+        fs::write(&wav, b"fake wav bytes for the stub")?;
+        Ok(wav)
     }
 
     #[test]
@@ -624,12 +618,13 @@ elif MODE == "silent":
     }
 
     #[test]
-    fn script_path_joins_the_app_root() {
-        let dir = temp_dir("script-path");
+    fn script_path_joins_the_app_root() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("script-path")?;
         assert_eq!(
             parakeet_script_path(&dir),
             dir.join(PARAKEET_SIDECAR_SCRIPT)
         );
+        Ok(())
     }
 
     #[test]
@@ -684,28 +679,36 @@ elif MODE == "silent":
     }
 
     #[test]
-    fn child_serves_ready_then_transcribe_round_trips() {
-        let dir = temp_dir("roundtrip");
-        let stub = write_stub(&dir, "echo");
-        let wav = fake_wav(&dir);
-        let mut sidecar = super::ParakeetSidecar::start(&python3(), &stub).unwrap();
-        sidecar.wait_ready_bounded(Duration::from_secs(20)).unwrap();
-        let first = sidecar.transcribe(1, &wav).unwrap();
-        let second = sidecar.transcribe(2, &wav).unwrap();
+    fn child_serves_ready_then_transcribe_round_trips() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("roundtrip")?;
+        let stub = write_stub(&dir, "echo")?;
+        let wav = fake_wav(&dir)?;
+        let mut sidecar = super::ParakeetSidecar::start(&python3(), &stub)?;
+        sidecar
+            .wait_ready_bounded(Duration::from_secs(20))
+            .map_err(|failure| failure.reason())?;
+        let first = sidecar
+            .transcribe(1, &wav)
+            .map_err(|failure| failure.reason())?;
+        let second = sidecar
+            .transcribe(2, &wav)
+            .map_err(|failure| failure.reason())?;
         assert_eq!(first, "stub parakeet text");
         assert_eq!(second, "stub parakeet text");
         drop(sidecar);
+        Ok(())
     }
 
     #[test]
-    fn missing_script_fails_without_spawning_a_child() {
-        let dir = temp_dir("missing-script");
-        let outcome = transcribe_with(&python3(), &dir.join("nope.py"), &fake_wav(&dir));
+    fn missing_script_fails_without_spawning_a_child() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("missing-script")?;
+        let outcome = transcribe_with(&python3(), &dir.join("nope.py"), &fake_wav(&dir)?);
         let message = match outcome {
             Err(AppError::Transcription(message)) => message,
-            other => panic!("expected a transcription error, got {other:?}"),
+            other => return Err(format!("expected a transcription error, got {other:?}").into()),
         };
         assert!(message.contains("missing"), "unexpected error: {message}");
+        Ok(())
     }
 
     /// The ladder-fallback contract at the rung level: a sidecar that dies
@@ -713,61 +716,63 @@ elif MODE == "silent":
     /// rung), and the dead child is retired so the next attempt meets a
     /// fresh spawn.
     #[test]
-    fn dead_child_falls_back_then_the_slot_respawns() {
-        let _guard = slot_guard().lock().unwrap();
-        let wav = fake_wav(&temp_dir("die-mid.shared-wav"));
+    fn dead_child_falls_back_then_the_slot_respawns() -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = slot_guard().lock().map_err(|error| error.to_string())?;
+        let wav = fake_wav(&temp_dir("die-mid.shared-wav")?)?;
         // Warm the slot with a healthy child.
-        let healthy = temp_dir("die-mid-healthy");
-        let healthy_stub = write_named_stub(&healthy, "echo");
-        let warm =
-            transcribe_with(&python3(), &healthy_stub, &wav).expect("healthy stub must serve");
+        let healthy = temp_dir("die-mid-healthy")?;
+        let healthy_stub = write_named_stub(&healthy, "echo")?;
+        let warm = transcribe_with(&python3(), &healthy_stub, &wav)?;
         assert_eq!(warm, "stub parakeet text");
         // Retire it (test stand-in for a crash between dictations), then
         // point the rung at a stub that dies mid-request: the request
         // must fail through the restart path, ending with the dead child
         // retired, never hanging or answering with stale text.
         super::retire_sidecar("test setup: simulating a crash between dictations");
-        let dying = temp_dir("die-mid-dying");
-        let dying_stub = write_named_stub(&dying, "die_mid_request");
+        let dying = temp_dir("die-mid-dying")?;
+        let dying_stub = write_named_stub(&dying, "die_mid_request")?;
         let died = transcribe_with(&python3(), &dying_stub, &wav);
         assert!(
             died.is_err(),
             "a sidecar that dies mid-request must fall the ladder back"
         );
         // The restart loop brings a healthy rung back on the next call.
-        let revived = temp_dir("die-mid-revived");
-        let revived_stub = write_named_stub(&revived, "echo");
-        let revived = transcribe_with(&python3(), &revived_stub, &wav)
-            .expect("restart loop must return a fresh child");
+        let revived_dir = temp_dir("die-mid-revived")?;
+        let revived_stub = write_named_stub(&revived_dir, "echo")?;
+        let revived = transcribe_with(&python3(), &revived_stub, &wav)?;
         assert_eq!(revived, "stub parakeet text");
         super::retire_sidecar("test teardown");
+        Ok(())
     }
 
     #[test]
-    fn silent_child_fails_the_bounded_handshake() {
-        let dir = temp_dir("silent");
-        let stub = write_stub(&dir, "silent");
-        let mut sidecar = super::ParakeetSidecar::start(&python3(), &stub).unwrap();
+    fn silent_child_fails_the_bounded_handshake() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("silent")?;
+        let stub = write_stub(&dir, "silent")?;
+        let sidecar = super::ParakeetSidecar::start(&python3(), &stub)?;
         let started = Instant::now();
         let outcome = sidecar.wait_ready_bounded(Duration::from_millis(300));
         assert!(matches!(outcome, Err(SidecarFailure::Timeout)));
         assert!(started.elapsed() < Duration::from_secs(5));
         drop(sidecar);
+        Ok(())
     }
 
     #[test]
-    fn stalled_reply_hits_the_request_deadline_not_forever() {
-        let dir = temp_dir("stalled");
+    fn stalled_reply_hits_the_request_deadline_not_forever()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("stalled")?;
         // The silent stub never answers at all: neither ready nor result.
         // The request exchange must respect one fixed deadline and fail
         // with the timeout instead of blocking, which this bounds at
         // 300 ms even though the production constant is 10 s.
-        let stub = write_stub(&dir, "silent");
-        let mut sidecar = super::ParakeetSidecar::start(&python3(), &stub).unwrap();
+        let stub = write_stub(&dir, "silent")?;
+        let mut sidecar = super::ParakeetSidecar::start(&python3(), &stub)?;
         let outcome =
             sidecar.transcribe_bounded(1, Path::new("/nowhere.wav"), Duration::from_millis(300));
         assert!(matches!(outcome, Err(SidecarFailure::Timeout)));
         drop(sidecar);
+        Ok(())
     }
 
     #[test]
@@ -786,19 +791,20 @@ elif MODE == "silent":
     /// the shipped path reproduces the measured model exactly.
     #[test]
     #[ignore = "needs the real parakeet venv, model weights, and a clip"]
-    fn live_venv_transcribes_a_benchmark_clip() {
-        let clip = std::env::var("BOLO_PARAKEET_SMOKE_WAV")
-            .expect("set BOLO_PARAKEET_SMOKE_WAV to a 16 kHz mono wav");
+    fn live_venv_transcribes_a_benchmark_clip() -> Result<(), Box<dyn std::error::Error>> {
+        let clip = std::env::var("BOLO_PARAKEET_SMOKE_WAV").map_err(|error| {
+            format!("set BOLO_PARAKEET_SMOKE_WAV to a 16 kHz mono wav: {error}")
+        })?;
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let expected = "No, from my end I think everything was completed so free to do whenever.";
         let record = {
-            let _guard = slot_guard().lock().unwrap();
+            let _guard = slot_guard().lock().map_err(|error| error.to_string())?;
             super::retire_sidecar("live smoke wants its own child");
-            let text = super::transcribe_wav(&root, Path::new(&clip))
-                .expect("the live venv must serve the benchmark clip");
+            let text = super::transcribe_wav(&root, Path::new(&clip))?;
             super::retire_sidecar("live smoke teardown");
             text
         };
         assert_eq!(record, expected);
+        Ok(())
     }
 }

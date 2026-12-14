@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native AppKit dashboard: Home, Dictations, and Settings in one window.
+"""Native AppKit dashboard: Home, Dictations, Diagnostics, and Settings.
 
 The Rust runtime spawns this helper with a mode "dashboard" payload and
 keeps talking over stdin: `dashboard_update` lines refresh facts and
@@ -22,6 +22,7 @@ stats use monospaced tabular digits; body stays 13pt; metadata 11/12.
 """
 
 import json
+import statistics
 import sys
 import time
 
@@ -51,10 +52,10 @@ RECENT_MAX = 8  # recent dictations shown on Home before "View all"
 CHART_W = 260
 CHART_H = 64
 
-TABS = ("home", "dictations", "settings")
-TAB_TITLES = {"home": "Home", "dictations": "Dictations", "settings": "Settings"}
-CLEANUP_MODES = ("auto", "on", "off")
-CLEANUP_TITLES = {"auto": "Auto", "on": "On", "off": "Off"}
+TABS = ("home", "dictations", "diagnostics", "settings")
+TAB_TITLES = {tab: tab.title() for tab in TABS}
+CLEANUP_MODES = ("auto", "on", "off", "grammar")
+CLEANUP_TITLES = {"auto": "Auto", "on": "On", "off": "Off", "grammar": "Grammar (local)"}
 KNOWN_HOTKEYS = (
     "left_option",
     "right_option",
@@ -160,15 +161,74 @@ def validate_dashboard(value):
             }
         )
     out["history"] = history
+    out["diagnostics"] = latency_rows(value.get("diagnostics"))
     out["saved_dictations"] = count("saved_dictations")
     out["saved_words"] = count("saved_words")
     out["learned_words_count"] = count("learned_words_count")
+    out["suggested_words_count"] = count("suggested_words_count")
     # Optional cumulative usage from the runtime: dictations, words,
     # recording time, and when the counters started. Absent usage falls
     # back to the retained history (see usage_summary).
     usage = value.get("usage")
     out["usage"] = usage if isinstance(usage, dict) else None
     return out
+
+
+STAGES = (("audio_ms", "Finish audio"), ("stt_ms", "Transcribe"),
+          ("cleanup_ms", "Clean up"), ("insert_ms", "Delivery"))
+ROUTES = {"stream": "Streaming", "verified": "Stream + check", "batch": "Batch",
+          "local": "On-device", "local_fallback": "Local fallback",
+          "recovery": "Stream recovery", "none": "No request"}
+OUTCOMES = {"inserted": "Inserted", "inserted_local": "Inserted",
+            "command": "Command", "manual_copy_fallback": "Manual copy",
+            "target_changed": "App changed", "superseded": "Superseded",
+            "no_speech": "No speech", "no_samples": "No audio", "too_short": "Too short",
+            "empty_text": "Empty text", "stt_failed": "STT failed",
+            "audio_finalize_failed": "Audio failed", "cleanup_failed": "Cleanup failed",
+            "insert_failed": "Insert failed"}
+BACKGROUND = {"off": "Not run", "pending": "Running", "updated": "History updated",
+              "unchanged": "Unchanged", "rejected": "Edit rejected",
+              "failed": "Failed", "unavailable": "Unavailable", "superseded": "History changed"}
+
+
+def latency_rows(raw):
+    """Accept only content-free timings and known labels from the runtime."""
+    rows = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        row = {}
+        for field in ("generation", "released_ms", "recording_ms", "total_ms",
+                      "audio_ms", "stt_ms", "cleanup_ms", "insert_ms", "background_ms"):
+            value = item.get(field)
+            row[field] = value if type(value) is int and 0 <= value < 10**14 else None
+        if any(row[k] is None for k in ("generation", "released_ms", "recording_ms", "total_ms", "audio_ms")):
+            continue
+        if sum(row[k] or 0 for k, _ in STAGES) != row["total_ms"]:
+            continue
+        for field, options in (("route", ROUTES), ("outcome", OUTCOMES), ("background", BACKGROUND)):
+            value = item.get(field)
+            row[field] = value if isinstance(value, str) and value in options else None
+        rows.append(row)
+        if len(rows) == 10:
+            break
+    return rows
+
+
+def median_insert_ms(rows):
+    values = [row["total_ms"] for row in rows
+              if row["outcome"] in ("inserted", "inserted_local") and row["insert_ms"] is not None]
+    return statistics.median(values) if values else None
+
+
+def latency_label(ms):
+    if ms is None:
+        return "-"
+    if ms < 1000:
+        return f"{ms:g} ms"
+    if ms >= 60000:
+        return f"{ms / 60000:.1f} min"
+    return f"{ms / 1000:.2f} s"
 
 
 def _local_date_ms(now_ms=None):
@@ -655,6 +715,14 @@ def _controller_class_cached(NSObject):
             restyle_nav(refs)
             render_body(refs)
 
+        def diagnosticsNav_(self, sender):
+            select_tab(self._refs(), "diagnostics")
+
+        def selectTiming_(self, sender):
+            refs = self._refs()
+            refs["timing_id"] = int(sender.tag())
+            render_body(refs)
+
         def _simple_action(self, action):
             request = build_action(action)
             if request is not None:
@@ -1019,11 +1087,13 @@ def _nav_button(controller, refs, tab, x, y, parent):
     selectors = {
         "home": "homeNav:",
         "dictations": "dictationsNav:",
+        "diagnostics": "diagnosticsNav:",
         "settings": "settingsNav:",
     }
     symbols = {
         "home": "house",
         "dictations": "text.alignleft",
+        "diagnostics": "stopwatch",
         "settings": "slider.horizontal.3",
     }
     button = NSButton.buttonWithTitle_target_action_(
@@ -1673,8 +1743,10 @@ def _render_home(refs, body, controller):
         body, "Learned words", (x, footer_y + 11, 140, 14), pal["muted"],
     )
     _label(
-        body, "{:,}".format(dashboard["learned_words_count"]),
-        (x + w - 72, footer_y + 10, 40, 15),
+        body, "{:,} active, {:,} suggested".format(
+            dashboard["learned_words_count"], dashboard["suggested_words_count"]
+        ),
+        (x + w - 244, footer_y + 10, 212, 15),
         _mono_font(META_SIZE + 1), pal["muted"], align="right",
     )
     _chevron(body, x + w - 26, footer_y + 12, pal["muted"])
@@ -1844,6 +1916,74 @@ def _render_dictations(refs, body, controller):
         doc.scrollPoint_((0.0, max(0.0, row_top - 8)))
 
 
+def _render_diagnostics(refs, body, controller):
+    pal = refs["palette"]()
+    muted, ink = pal["muted"], pal["text"]
+    rows = refs["dashboard"]["diagnostics"]
+    _small_caps(body, "Diagnostics", (MARGIN, 26, 190, 16), muted)
+    _label(body, "Current session", (MARGIN + 440, 24, 260, 18),
+           _body_font(12), muted, align="right")
+    if not rows:
+        _label(body, "No dictations this session", (MARGIN, 76, INNER_W, 24),
+               _body_font(STAT_SIZE, medium=True), ink)
+        return
+
+    selected = next((r for r in rows if r["generation"] == refs.get("timing_id")), None)
+    if selected is None:
+        refs["timing_id"] = None
+        selected = rows[0]
+    bg = BACKGROUND.get(selected["background"], "Unknown")
+    if selected["background_ms"] is not None:
+        bg += "  " + latency_label(selected["background_ms"])
+    for offset, width, title, value in (
+        (0, 180, "After release", latency_label(selected["total_ms"])),
+        (190, 186, "Median insert", latency_label(median_insert_ms(rows))),
+        (384, 316, "Background LLM cleanup", bg),
+    ):
+        _small_caps(body, title, (MARGIN + offset, 63, width, 16), muted)
+        _label(body, value, (MARGIN + offset, 85, width, 30),
+               _mono_font(17 if offset == 384 else 22, medium=True), ink, truncate=True)
+
+    colors = [muted, pal["accent"], pal["success"], (0.34, 0.58, 0.78)]
+    cursor = MARGIN
+    for i, (key, title) in enumerate(STAGES):
+        ms = selected[key]
+        width = INNER_W * (ms or 0) / max(1, selected["total_ms"])
+        if width:
+            _accent_bar(body, (cursor, 132, width, 9), colors[i])
+        cursor += width
+        x = MARGIN + i * 178
+        _accent_bar(body, (x, 159, 8, 8), colors[i])
+        _label(body, title, (x + 12, 153, 150, 18), _body_font(12), muted)
+        _label(body, latency_label(ms), (x + 12, 174, 150, 21), _mono_font(15, True), ink)
+
+    columns = (("Released", 0, 90), ("Recorded", 94, 88), ("Route", 184, 140),
+               ("Result", 330, 126), ("Slowest stage", 460, 130), ("Total", 592, 108))
+    for label, offset, width in columns:
+        _small_caps(body, label, (MARGIN + offset, 224, width, 16), muted,
+                    align="right" if label == "Total" else "left")
+    for index, row in enumerate(rows):
+        y = 248 + 37 * index
+        active = row is selected
+        _hairline(body, (MARGIN, y, INNER_W, 1), refs["dark"])
+        if active:
+            _accent_bar(body, (MARGIN - 9, y + 7, 3, 23), pal["accent"])
+        clock = time.strftime("%H:%M:%S", time.localtime(row["released_ms"] / 1000))
+        slowest = max(STAGES, key=lambda stage: row[stage[0]] or 0)[1] if row["total_ms"] else "-"
+        values = (clock, latency_label(row["recording_ms"]), ROUTES.get(row["route"], "Unknown"),
+                  OUTCOMES.get(row["outcome"], "Unknown"), slowest, latency_label(row["total_ms"]))
+        for (name, offset, width), value in zip(columns, values):
+            color = pal["accent"] if active and name == "Total" else ink
+            if name == "Result" and value.endswith("failed"):
+                color = pal["error"]
+            _label(body, value, (MARGIN + offset, y + 9, width, 20),
+                   _mono_font(13, active), color, truncate=True,
+                   align="right" if name == "Total" else "left")
+        button = _overlay_button(controller, refs, body, "selectTiming:", MARGIN, y,
+                                 INNER_W, 37, row["generation"])
+        button.setAccessibilityLabel_(", ".join(values))
+
+
 def _render_settings(refs, body, controller):
     """De-boxed settings: hairline selector rows straight on the canvas,
     the one primary Save, and disclosure rows for setup and vocabulary."""
@@ -1905,7 +2045,7 @@ def _render_settings(refs, body, controller):
     )
     _hairline(body, (x, 214, w, 1), dark)
     popup_row(
-        "Cleanup", "Punctuation and formatting.",
+        "Cleanup", "Local grammar or background formatting.",
         220, options["cleanup"], "popup_cleanup", "cleanup_values",
     )
     # A closing hairline ends the selector group before the save cluster.
@@ -1978,9 +2118,10 @@ def _render_settings(refs, body, controller):
     _hairline(body, (x, setup_y + 50, w, 1), dark)
     link_row(
         "Learned words",
-        "Vocabulary learned from your corrections.",
+        "{:,} active, {:,} suggested".format(
+            dashboard["learned_words_count"], dashboard["suggested_words_count"]
+        ),
         setup_y + 56, "openLearned:",
-        trailing="{0}".format(dashboard["learned_words_count"]),
     )
     _hairline(body, (x, setup_y + 106, w, 1), dark)
     link_row(
@@ -2033,6 +2174,8 @@ def render_body(refs):
         _render_home(refs, body, refs["controller"])
     elif tab == "dictations":
         _render_dictations(refs, body, refs["controller"])
+    elif tab == "diagnostics":
+        _render_diagnostics(refs, body, refs["controller"])
     else:
         _render_settings(refs, body, refs["controller"])
         refresh_popups(refs)

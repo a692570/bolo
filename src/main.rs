@@ -3,6 +3,7 @@
 mod accessibility_recovery;
 mod audio_conditioning;
 mod entity_repair;
+mod grammar;
 mod local_whisper;
 mod parakeet_sidecar;
 mod quiet_audio;
@@ -17,7 +18,7 @@ use std::fs::{self, File};
 use std::future::Future;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -266,6 +267,10 @@ enum AppError {
 }
 
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent flags mirror separately configurable environment variables"
+)]
 struct Config {
     telnyx_api_key: Option<String>,
     llm_cleanup: CleanupMode,
@@ -307,7 +312,7 @@ struct Config {
     /// defaulting to the benchmark model `mlx-community/Qwen3-ASR-0.6B-bf16`.
     qwen_model_id: String,
     /// Final-refine policy from `BOLO_FINAL_REFINE` (off by default since the
-    /// AssemblyAI stream outscored the nova-3 refine, 11.1% vs 14.3% median
+    /// `AssemblyAI` stream outscored the nova-3 refine, 11.1% vs 14.3% median
     /// WER): after a healthy streaming result, re-run the batch endpoint and
     /// prefer its transcript when it returns words inside the bounded window.
     /// The streaming text ships unchanged when refine is off, times out, or
@@ -369,6 +374,7 @@ enum CleanupMode {
     Auto,
     On,
     Off,
+    Grammar,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -505,13 +511,16 @@ struct EditLearningClaim {
 
 #[derive(Debug, Default)]
 struct AppState {
+    // A new accepted press supersedes older pipeline and repair jobs.
+    generation: u64,
     active: Option<ActiveRecording>,
     recording_fsm: RecordingFsm,
     last_result: Option<String>,
     correction_until: Option<Instant>,
     history: VecDeque<TranscriptHistoryEntry>,
+    diagnostics: VecDeque<LatencySample>,
     selected_microphone: Option<String>,
-    /// Stable CoreAudio device UID (cpal `DeviceId` string form) the
+    /// Stable `CoreAudio` device UID (cpal `DeviceId` string form) the
     /// next recording must honor. Authoritative over the display name
     /// in `selected_microphone`: a reconnected or same-named different
     /// device must never silently bind.
@@ -528,14 +537,48 @@ struct AppState {
 }
 
 impl AppState {
+    fn add_sample(&mut self, sample: LatencySample) {
+        let index = self
+            .diagnostics
+            .partition_point(|row| row.generation > sample.generation);
+        self.diagnostics.insert(index, sample);
+        self.diagnostics.truncate(TRANSCRIPT_HISTORY_LIMIT);
+    }
+
+    fn finish_background(&mut self, generation: u64, status: &'static str, duration: Duration) {
+        if let Some(row) = self
+            .diagnostics
+            .iter_mut()
+            .find(|row| row.generation == generation)
+        {
+            row.background = status;
+            row.background_ms = Some(duration.as_millis());
+        }
+    }
+
+    // Serialize the small bounded history under the same lock as its mutations.
+    // Older snapshots must never overwrite newer ones on disk.
+    fn persist_history(&self) {
+        #[cfg(test)]
+        assert!(self.history.len() <= TRANSCRIPT_HISTORY_LIMIT);
+        #[cfg(not(test))]
+        if let Err(error) =
+            save_transcript_history(&self.history.iter().cloned().collect::<Vec<_>>())
+        {
+            warn!("transcript history save failed: {error}");
+        }
+    }
+
     #[cfg(test)]
     fn default_test_state() -> Self {
         Self {
+            generation: 0,
             active: None,
             recording_fsm: RecordingFsm::default(),
             last_result: None,
             correction_until: None,
             history: VecDeque::new(),
+            diagnostics: VecDeque::new(),
             selected_microphone: None,
             selected_microphone_id: None,
             selected_language: None,
@@ -557,7 +600,7 @@ impl AppState {
     }
 
     #[cfg(test)]
-    fn with_processing_jobs(mut self, jobs: u32) -> Self {
+    const fn with_processing_jobs(mut self, jobs: u32) -> Self {
         self.processing_jobs = jobs;
         self
     }
@@ -650,8 +693,7 @@ struct StreamingTranscript {
     /// Set the moment a stream that had completed its handshake fails
     /// before release: the read loop errors, the server closes, or the
     /// socket hits EOF while capture still feeds audio. Release checks
-    /// it once and routes the dictation straight to the offline ladder
-    /// instead of betting on the network a second time. Handshake
+    /// it once and tries local recovery before batch transcription. Handshake
     /// failures never set it: a stream that never connected keeps its
     /// existing batch fallback.
     stream_died_mid_session: bool,
@@ -676,15 +718,11 @@ impl SpeechStats {
     }
 }
 
-/// Resolved LLM target: the OpenAI-shaped endpoint to call, its credential,
-/// the auth style the endpoint expects, and whether it understands the
-/// Telnyx-only `enable_thinking` request field.
+/// Both the public Telnyx API and the optional proxy use bearer auth.
 #[derive(Clone, Debug)]
 struct LlmEndpoint {
     url: String,
     key: Option<String>,
-    bearer: bool,
-    legacy_qwen: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -777,7 +815,7 @@ impl SttRequestParts {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct PreparedText {
     text: String,
     llm_cleanup_ran: bool,
@@ -791,48 +829,125 @@ enum DeferredCleanupOutcome {
     Skipped(&'static str),
 }
 
-#[derive(Debug)]
-struct DictationLatencyMetrics {
+// Session-only, content-free timings. Stage boundaries use one monotonic
+// clock so rounded millisecond columns add up to the reported total.
+#[derive(Clone, Copy, Debug, Serialize)]
+struct LatencySample {
+    generation: u64,
+    released_ms: u64,
+    recording_ms: u128,
+    audio_ms: u128,
+    stt_ms: Option<u128>,
+    cleanup_ms: Option<u128>,
+    insert_ms: Option<u128>,
+    total_ms: u128,
+    route: &'static str,
+    outcome: &'static str,
+    background: &'static str,
+    background_ms: Option<u128>,
+}
+
+struct DictationLatencyMetrics<'a> {
+    app: &'a App,
+    generation: u64,
+    released_ms: u64,
+    route: &'static str,
+    published: bool,
+    audio_duration: Option<Duration>,
     recording_duration: Duration,
     stt_duration: Option<Duration>,
     cleanup_duration: Option<Duration>,
-    insert_duration: Option<Duration>,
     llm_cleanup_ran: bool,
     llm_cleanup_deferred: bool,
     outcome: &'static str,
     released_at: Instant,
 }
 
-impl DictationLatencyMetrics {
-    const fn new(recording_duration: Duration, released_at: Instant) -> Self {
+impl<'a> DictationLatencyMetrics<'a> {
+    const fn new(
+        app: &'a App,
+        generation: u64,
+        released_ms: u64,
+        recording_duration: Duration,
+        released_at: Instant,
+    ) -> Self {
         Self {
+            app,
+            generation,
+            released_ms,
+            route: "none",
+            published: false,
+            audio_duration: None,
             recording_duration,
             stt_duration: None,
             cleanup_duration: None,
-            insert_duration: None,
             llm_cleanup_ran: false,
             llm_cleanup_deferred: false,
-            outcome: "started",
+            outcome: "audio_finalize_failed",
             released_at,
         }
     }
-}
 
-impl Drop for DictationLatencyMetrics {
-    fn drop(&mut self) {
+    fn sample(&self, elapsed: Duration, background: &'static str) -> LatencySample {
+        let total_ms = elapsed.as_millis();
+        let audio = self.audio_duration.unwrap_or(elapsed);
+        let audio_ms = audio.as_millis();
+        let stt_end = self.stt_duration.map(|d| audio + d);
+        let cleanup_end = stt_end.zip(self.cleanup_duration).map(|(end, d)| end + d);
+        LatencySample {
+            generation: self.generation,
+            released_ms: self.released_ms,
+            recording_ms: self.recording_duration.as_millis(),
+            audio_ms,
+            stt_ms: self
+                .audio_duration
+                .map(|_| stt_end.unwrap_or(elapsed).as_millis() - audio_ms),
+            cleanup_ms: stt_end
+                .map(|end| cleanup_end.unwrap_or(elapsed).as_millis() - end.as_millis()),
+            insert_ms: cleanup_end.map(|end| total_ms - end.as_millis()),
+            total_ms,
+            route: self.route,
+            outcome: self.outcome,
+            background,
+            background_ms: None,
+        }
+    }
+
+    fn publish(&mut self, outcome: &'static str, background: &'static str) {
+        self.outcome = outcome;
+        let sample = self.sample(self.released_at.elapsed(), background);
+        self.published = true;
+        if let Ok(mut state) = self.app.lock_state() {
+            state.add_sample(sample);
+        }
+        // Successful inserts immediately publish HistoryChanged as well.
+        // Avoid a second dashboard rebuild and Accessibility probe there.
+        if !matches!(outcome, "inserted" | "inserted_local") {
+            self.app.send_user_event(UserEvent::DiagnosticsChanged);
+        }
         info!(
             "[metrics] dictation_latency {}",
             serde_json::json!({
                 "recording_duration_ms": self.recording_duration.as_millis(),
-                "stt_duration_ms": self.stt_duration.map(|duration| duration.as_millis()),
-                "cleanup_duration_ms": self.cleanup_duration.map(|duration| duration.as_millis()),
-                "insert_duration_ms": self.insert_duration.map(|duration| duration.as_millis()),
-                "total_post_release_latency_ms": self.released_at.elapsed().as_millis(),
+                "audio_duration_ms": sample.audio_ms,
+                "stt_duration_ms": sample.stt_ms,
+                "cleanup_duration_ms": sample.cleanup_ms,
+                "insert_duration_ms": sample.insert_ms,
+                "total_post_release_latency_ms": sample.total_ms,
+                "route": sample.route,
                 "llm_cleanup_ran": self.llm_cleanup_ran,
                 "llm_cleanup_deferred": self.llm_cleanup_deferred,
                 "outcome": self.outcome,
             })
         );
+    }
+}
+
+impl Drop for DictationLatencyMetrics<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            self.publish(self.outcome, "off");
+        }
     }
 }
 
@@ -913,7 +1028,12 @@ impl StreamingRecording {
         }
     }
 
-    fn finish(mut self) -> Option<StreamingText> {
+    #[cfg(test)]
+    fn finish(self) -> Option<StreamingText> {
+        self.finish_with_backstop(|| {})
+    }
+
+    fn finish_with_backstop(mut self, on_slow: impl FnOnce()) -> Option<StreamingText> {
         drop(self.sender.take());
         // A session whose handshake never completed has no transcript to
         // drain, so release goes straight to batch instead of burning the
@@ -930,11 +1050,18 @@ impl StreamingRecording {
         let deadline = started + STREAMING_DRAIN_MAX;
         let mut best = String::new();
         let mut last_best_change = started;
+        let mut backstop = Some(on_slow);
         while Instant::now() < deadline {
+            if started.elapsed() >= Duration::from_millis(900)
+                && let Some(start) = backstop.take()
+            {
+                start();
+            }
             match self.result.lock() {
                 Ok(result) => {
                     if let Some(text) = best_streaming_text(&result) {
-                        if text.chars().count() > best.chars().count() {
+                        // A final can correct a longer partial or change just one word.
+                        if text != best {
                             best = text;
                             last_best_change = Instant::now();
                         }
@@ -1008,15 +1135,12 @@ impl StreamingRecording {
     }
 
     /// Whether the streaming session died after its handshake completed
-    /// and before release: the release routing reads this once, the
-    /// moment the pipeline starts, and skips every network path for the
-    /// offline ladder. An unreadable result reports no death, so a
+    /// and before release. An unreadable result reports no death, so a
     /// poisoned mutex keeps the existing release behavior.
     fn stream_died_mid_session(&self) -> bool {
         self.result
             .lock()
-            .map(|result| result.stream_died_mid_session)
-            .unwrap_or(false)
+            .is_ok_and(|result| result.stream_died_mid_session)
     }
 }
 
@@ -1041,11 +1165,11 @@ fn set_streaming_error(result: &Arc<Mutex<StreamingTranscript>>, error: String) 
 /// stay unmarked: their release already skips the drain and falls back
 /// to batch today.
 fn mark_stream_died_mid_session(result: &Arc<Mutex<StreamingTranscript>>, reason: &str) {
-    if let Ok(mut result) = result.lock() {
-        if result.connection == StreamingConnectionState::Connected {
-            result.stream_died_mid_session = true;
-            result.error = Some(reason.to_owned());
-        }
+    if let Ok(mut result) = result.lock()
+        && result.connection == StreamingConnectionState::Connected
+    {
+        result.stream_died_mid_session = true;
+        result.error = Some(reason.to_owned());
     }
 }
 
@@ -1147,9 +1271,7 @@ fn stable_streaming_best_is_ready_elapsed(
 /// carry recoverable speech gets one offline `auto` attempt before the
 /// shared failure handling gives up on the dictation. A session whose
 /// stream died mid-session is excluded: release already routed it to
-/// the offline ladder once, and with the wire dead nothing remains
-/// worth a second try of either kind. Pure so the route it decides is
-/// pinned by tests.
+/// the offline ladder once.
 fn empty_retry_engages(
     stream_died_mid_session: bool,
     transcript_is_empty: bool,
@@ -1190,10 +1312,10 @@ fn final_refine_choice(
     streaming_text: &str,
     batch: Result<String, AppError>,
 ) -> (&'static str, String) {
-    match batch {
-        Ok(batch) => ("final_refine_selected", batch),
-        Err(_) => ("final_refine_kept_streaming", streaming_text.to_owned()),
-    }
+    batch.map_or_else(
+        |_| ("final_refine_kept_streaming", streaming_text.to_owned()),
+        |batch| ("final_refine_selected", batch),
+    )
 }
 
 fn best_streaming_text(result: &StreamingTranscript) -> Option<String> {
@@ -1201,12 +1323,11 @@ fn best_streaming_text(result: &StreamingTranscript) -> Option<String> {
     let partial_text = result.latest_partial.as_deref().unwrap_or_default().trim();
     match (final_text.is_empty(), partial_text.is_empty()) {
         (true, true) => None,
-        (false, true) => Some(final_text.to_owned()),
         (true, false) => Some(partial_text.to_owned()),
         (false, false) if partial_text.chars().count() > final_text.chars().count() => {
             Some(partial_text.to_owned())
         }
-        (false, false) => Some(final_text.to_owned()),
+        (false, _) => Some(final_text.to_owned()),
     }
 }
 
@@ -1228,15 +1349,15 @@ async fn run_stt_stream(
     result: Arc<Mutex<StreamingTranscript>>,
     preview_proxy: Option<EventLoopProxy<UserEvent>>,
 ) -> Result<(), String> {
+    let (engine, model) = telnyx_stream_engine_model(provider);
     let (url, auth) = {
         // Every provider is Telnyx-hosted, so one endpoint serves both and
         // the engine/model pair in the query string selects the engine.
-        let (engine, model) = telnyx_stream_engine_model(provider);
         info!("[stt] streaming_connect telnyx engine={engine} model={model}");
         (
             format!(
                 "{TELNYX_STT_STREAMING_ENDPOINT}?{}",
-                telnyx_stream_query(provider, &language, &vocabulary)
+                telnyx_stream_query_with(&engine, &model, &language, &vocabulary)
             ),
             format!("Bearer {api_key}"),
         )
@@ -1255,7 +1376,7 @@ async fn run_stt_stream(
     });
     let (socket, _response) =
         handshake_with_deadline(connect, STREAMING_HANDSHAKE_DEADLINE, &result).await?;
-    info!("[stt] streaming_connected {}", provider.label());
+    info!("[stt] streaming_connected telnyx engine={engine} model={model}");
     // The overlay leaves its connecting phase once transcripts can
     // actually flow; failure paths promote from the thread wrapper so the
     // cue never hangs on a session that died before or during the
@@ -1265,10 +1386,9 @@ async fn run_stt_stream(
     }
     let (mut write, mut read) = socket.split();
     let mut input_closed = false;
-    let mut close_sent = false;
     let mut close_deadline = None;
     loop {
-        loop {
+        while !input_closed {
             match receiver.try_recv() {
                 Ok(samples) => {
                     write
@@ -1279,17 +1399,13 @@ async fn run_stt_stream(
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     input_closed = true;
-                    close_deadline = Some(Instant::now() + Duration::from_millis(1_500));
-                    // Send the close exactly once: the outer loop revisits this
-                    // arm on every read iteration until the deadline, and
-                    // re-sending the close frame each time spams the server.
-                    if !close_sent {
-                        close_sent = true;
-                        if let Some(frame) = stream_close_frame(provider)
-                            && let Err(error) = write.send(Message::Text(frame.into())).await
-                        {
-                            warn!("streaming close failed: {error}");
-                        }
+                    // Arm once. Re-reading the disconnected channel used to
+                    // move the deadline forward forever on a silent socket.
+                    close_deadline = Some(Instant::now() + STREAMING_DRAIN_MAX);
+                    if let Some(frame) = stream_close_frame(provider)
+                        && let Err(error) = write.send(Message::Text(frame.into())).await
+                    {
+                        warn!("streaming close failed: {error}");
                     }
                     break;
                 }
@@ -1341,7 +1457,7 @@ async fn run_stt_stream(
     }
 }
 
-/// Default engine and model for the Telnyx-routed stream: AssemblyAI
+/// Default engine and model for the Telnyx-routed stream: `AssemblyAI`
 /// Universal-3.6 Pro, the most accurate of 10 Telnyx streaming configs in
 /// the 2026-10-30 bake-off: 11.1% median WER on 134 real dictations and 91%
 /// recall on a 43-clip name set, against 16.7% and 79% for Deepgram
@@ -1352,7 +1468,7 @@ const DEFAULT_STREAMING_MODEL: &str = "assemblyai/universal-3-6-pro";
 /// Resolve the engine and model for the Telnyx-routed stream.
 /// `BOLO_TELNYX_STREAMING_ENGINE` and `BOLO_TELNYX_STREAMING_MODEL` select
 /// any engine the Telnyx websocket documents (Deepgram, Soniox,
-/// Speechmatics, AssemblyAI, ...). The AssemblyAI route keeps its own
+/// Speechmatics, `AssemblyAI`, ...). The `AssemblyAI` route keeps its own
 /// engine and model.
 fn telnyx_stream_engine_model(provider: StreamingProvider) -> (String, String) {
     let engine = load_env_value("BOLO_TELNYX_STREAMING_ENGINE")
@@ -1393,6 +1509,7 @@ fn telnyx_stream_engine_model_with(
     (normalized_engine, model.trim().to_string())
 }
 
+#[cfg(test)]
 fn telnyx_stream_query(
     provider: StreamingProvider,
     language: &str,
@@ -1465,12 +1582,13 @@ fn benign_stream_close_error(error: &str) -> bool {
 }
 
 fn query_escape(value: &str) -> String {
+    use std::fmt::Write as _;
     let mut escaped = String::new();
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
             escaped.push(char::from(byte));
         } else {
-            escaped.push_str(&format!("%{byte:02X}"));
+            let _ = write!(escaped, "%{byte:02X}");
         }
     }
     escaped
@@ -1720,6 +1838,7 @@ enum UserEvent {
     HideOverlay,
     HideOverlayAfter(Duration),
     HistoryChanged,
+    DiagnosticsChanged,
     CleanupStatusChanged,
     /// The offline model's on-disk state changed (a menu-triggered
     /// download finished), so the tray item label needs rebuilding.
@@ -1886,6 +2005,7 @@ struct ChatRequest<'a> {
     messages: Vec<ChatMessageRequest<'a>>,
     max_tokens: u16,
     temperature: u8,
+    // ChatCompletionRequest: https://raw.githubusercontent.com/team-telnyx/openapi/master/openapi/spec3.json
     enable_thinking: bool,
 }
 
@@ -1924,7 +2044,7 @@ fn main() -> Result<(), AppError> {
     let lock_watch_path = PathBuf::from(LOCK_DIR);
     if let Err(error) = std::thread::Builder::new()
         .name(String::from("bolo-lock-watch"))
-        .spawn(move || run_lock_watch(lock_watch_path))
+        .spawn(move || run_lock_watch(&lock_watch_path))
     {
         warn!("lock watcher failed to start: {error}");
     }
@@ -2002,7 +2122,7 @@ fn consume_open_dashboard_request_at(path: &Path) -> bool {
 /// The policy the event loop applies to a launch/reopen request: onboarding
 /// wins while it is still needed (it opens on the same Init pass), and a
 /// completed setup opens the dashboard instead.
-fn handle_launch_request_for_state(marker: OnboardingStatus) -> LaunchRequestAction {
+const fn handle_launch_request_for_state(marker: OnboardingStatus) -> LaunchRequestAction {
     match marker {
         OnboardingStatus::Complete => LaunchRequestAction::OpenDashboard,
         OnboardingStatus::Needed | OnboardingStatus::Corrupt => {
@@ -2133,8 +2253,7 @@ impl AppLock {
                 pid,
             } => {
                 terminate_holder(pid);
-                let holder_version = Some(version);
-                Self::take_over(path, my_version, holder_version, Some(binary))
+                Self::take_over(path, my_version, Some(&version), Some(&binary))
             }
             Arbitration::TakeOverLegacy { pid } => {
                 terminate_holder(pid);
@@ -2146,25 +2265,21 @@ impl AppLock {
     fn take_over(
         path: PathBuf,
         my_version: &str,
-        holder_version: Option<String>,
-        holder_binary: Option<String>,
+        holder_version: Option<&str>,
+        holder_binary: Option<&str>,
     ) -> Result<Self, AppError> {
         #[cfg(not(test))]
         show_notification(
             "Bolo",
-            &match &holder_version {
-                Some(version) => {
-                    format!("Upgraded Bolo (v{my_version}) took over from v{version}.")
-                }
-                None => {
-                    format!("Upgraded Bolo (v{my_version}) took over from an older running copy.")
-                }
-            },
+            &holder_version.map_or_else(
+                || format!("Upgraded Bolo (v{my_version}) took over from an older running copy."),
+                |version| format!("Upgraded Bolo (v{my_version}) took over from v{version}."),
+            ),
         );
         info!(
             "[arbitration] v{my_version} took over from {} at {}",
-            holder_version.as_deref().unwrap_or("an unknown version"),
-            holder_binary.as_deref().unwrap_or("an unknown path"),
+            holder_version.unwrap_or("an unknown version"),
+            holder_binary.unwrap_or("an unknown path"),
         );
         if let Err(error) = fs::remove_dir_all(&path) {
             warn!("arbitration lock cleanup failed: {error}");
@@ -2275,9 +2390,7 @@ fn arbitrate(my_version: &str, holder: Option<LockMeta>, holder_alive: bool) -> 
 /// `None` when the lock is still ours, missing (the caller retakes it), or
 /// held by a dead pid (the caller retakes it too).
 fn lock_taken_by_other(path: &Path, my_pid: u32) -> Option<u32> {
-    let Some(meta) = LockMeta::read(path) else {
-        return None;
-    };
+    let meta = LockMeta::read(path)?;
     if meta.pid == my_pid {
         return None;
     }
@@ -2291,11 +2404,11 @@ fn lock_taken_by_other(path: &Path, my_pid: u32) -> Option<u32> {
 /// held by a dead pid, this instance reclaims it. The 2026-10-19 live
 /// verification left exactly this gap: a lockless orphan survived when the
 /// lock directory was replaced underneath it.
-fn run_lock_watch(path: PathBuf) {
+fn run_lock_watch(path: &Path) {
     let my_pid = std::process::id();
     loop {
         std::thread::sleep(Duration::from_secs(2));
-        if let Some(winner) = lock_taken_by_other(&path, my_pid) {
+        if let Some(winner) = lock_taken_by_other(path, my_pid) {
             info!(
                 "[arbitration] the lock moved to live pid {winner}; this instance ends so exactly one Bolo runs"
             );
@@ -2304,21 +2417,20 @@ fn run_lock_watch(path: PathBuf) {
                 "Bolo",
                 "Another Bolo instance took over; this copy is shutting down.",
             );
-            quiet_audio::restore_before_exit();
-            std::process::exit(1);
+            exit_runtime(1);
         }
-        let need_retake = match LockMeta::read(&path) {
+        let need_retake = match LockMeta::read(path) {
             Some(meta) => meta.pid != my_pid && !process_is_running(meta.pid),
             None => true,
         };
         if need_retake {
             if path.exists()
-                && let Err(error) = fs::remove_dir_all(&path)
+                && let Err(error) = fs::remove_dir_all(path)
             {
                 warn!("[arbitration] reclaiming the lock failed: {error}");
                 continue;
             }
-            if let Err(error) = AppLock::fresh_lock(path.clone()) {
+            if let Err(error) = AppLock::fresh_lock(path.to_owned()) {
                 warn!("[arbitration] reclaiming the lock failed: {error}");
             }
         }
@@ -2459,8 +2571,8 @@ fn run_hotkey_helper(
                 }
             }
             Some("post_insert_edit") => {
-                if let Some(action) = message.get("action").and_then(serde_json::Value::as_str)
-                    && let Err(error) = app.handle_post_insert_edit(action)
+                if let Some(edit_action) = message.get("action").and_then(serde_json::Value::as_str)
+                    && let Err(error) = app.handle_post_insert_edit(edit_action)
                 {
                     error!("{error}");
                 }
@@ -2475,12 +2587,21 @@ fn run_hotkey_helper(
     Ok(())
 }
 
-// This function owns the deliberate supervisor restart protocol: the
-// dashboard-restart and post-onboarding key-reload paths drop every window
-// slot and exit with the supervisor restart code, so the only way to hand
-// control back is a process exit. Returning instead would change the
-// existing restart behavior.
-#[allow(clippy::exit)]
+// A worker cannot end the runtime by returning. On takeover, unwinding the
+// old AppLock would also remove the new owner's lock directory.
+#[expect(
+    clippy::exit,
+    reason = "hand the runtime exit code to the launcher from any thread"
+)]
+fn exit_runtime(code: i32) -> ! {
+    quiet_audio::restore_before_exit();
+    std::process::exit(code);
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one event dispatcher owns the live window handles"
+)]
 fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
     let mut event_loop_builder = EventLoopBuilder::<UserEvent>::with_user_event();
     let event_loop = event_loop_builder.build();
@@ -2542,11 +2663,9 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
             request_poll_at = Some(next);
             next
         });
-        let next_deadline = match deadline {
-            Some(a) => Some(a.min(next_request_poll_at)),
-            None => Some(next_request_poll_at),
-        };
-        *control_flow = next_deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
+        *control_flow = ControlFlow::WaitUntil(
+            deadline.map_or(next_request_poll_at, |at| at.min(next_request_poll_at)),
+        );
         match event {
             TaoEvent::NewEvents(StartCause::Init) => {
                 let next_recording_check = Instant::now() + RECORDING_WATCHDOG_INTERVAL;
@@ -2665,9 +2784,9 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                 info!("recording overlay hidden");
             }
             TaoEvent::UserEvent(UserEvent::HideOverlayAfter(duration)) => {
-                let deadline = Instant::now() + duration;
-                overlay_hide_at = Some(deadline);
-                *control_flow = ControlFlow::WaitUntil(deadline);
+                let hide_at = Instant::now() + duration;
+                overlay_hide_at = Some(hide_at);
+                *control_flow = ControlFlow::WaitUntil(hide_at);
             }
             TaoEvent::UserEvent(UserEvent::CopyPromptCopy(text)) => {
                 // The popup's Copy button: the text arrives from the
@@ -2750,8 +2869,7 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                     drop(prompts_window.take());
                     drop(dashboard_window.take());
                     info!("dashboard requested restart; exiting for the supervisor");
-                    quiet_audio::restore_before_exit();
-                    std::process::exit(UPDATE_RESTART_EXIT_CODE);
+                    exit_runtime(UPDATE_RESTART_EXIT_CODE);
                 } else {
                     let reply = serde_json::json!({
                         "type": "dashboard_action_reply",
@@ -2767,7 +2885,7 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                 }
             }
             TaoEvent::UserEvent(UserEvent::WindowRequest(request)) => {
-                answer_window_request(&app, &mut onboarding_window, &request);
+                answer_window_request(&app, &mut onboarding_window, request);
             }
             TaoEvent::UserEvent(UserEvent::HistoryChanged) => {
                 if let Some(ui) = tray_ui.as_mut()
@@ -2782,6 +2900,9 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                     &mut onboarding_try_it_complete,
                     onboarding_try_it_snapshot,
                 );
+            }
+            TaoEvent::UserEvent(UserEvent::DiagnosticsChanged) => {
+                refresh_dashboard_window(&app, &mut dashboard_window);
             }
             TaoEvent::UserEvent(UserEvent::CleanupStatusChanged) => {
                 if let Some(ui) = tray_ui.as_ref() {
@@ -2817,10 +2938,8 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                     refresh_microphone_menu(app.as_ref(), ui);
                 }
                 refresh_dashboard_window(&app, &mut dashboard_window);
-                // The runtime reads the speech key freshly on every
-                // request (see the STT request builders), so a key
-                // entered mid-session works without a restart. This
-                // reload exists only to clean up the gateway/config
+                // A first key saved during setup is usable immediately.
+                // Reload the startup configuration
                 // surface once the onboarding window has closed, and
                 // it never interrupts live work: an active recording, a
                 // post-insert watch, or an in-flight pipeline job keeps
@@ -2831,20 +2950,16 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                 // reaped through normal teardown.
                 let window_running = onboarding_window
                     .as_mut()
-                    .map(|window| window.is_running())
                     // An absent window means not running: the reload
                     // gate is free. A probe error reads as running so a
                     // flaky check can never restart Bolo in a loop.
-                    .unwrap_or(Ok(false))
+                    .map_or(Ok(false), AppWindow::is_running)
                     .unwrap_or(true);
                 let reload_allowed = {
                     let Ok(app_state) = app.state.lock() else {
                         return;
                     };
-                    // Restart exactly when the key that was missing at
-                    // open time has landed on disk: the onboarding picker
-                    // may save either provider's key, and the saved
-                    // BOLO_STT_MODEL follows that choice at restart.
+                    // Wait until the missing key has landed on disk.
                     let missing_key_saved =
                         onboarding_missing_key.and_then(load_env_value).is_some();
                     should_exit_for_key_reload(
@@ -2863,8 +2978,7 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                     drop(status_window.take());
                     drop(learning_window.take());
                     drop(dashboard_window.take());
-                    quiet_audio::restore_before_exit();
-                    std::process::exit(UPDATE_RESTART_EXIT_CODE);
+                    exit_runtime(UPDATE_RESTART_EXIT_CODE);
                 }
             }
             TaoEvent::NewEvents(StartCause::ResumeTimeReached { .. }) => {
@@ -2893,7 +3007,7 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                         }
                     }
                 }
-                if overlay_hide_at.is_some_and(|deadline| now >= deadline) {
+                if overlay_hide_at.is_some_and(|at| now >= at) {
                     overlay_hide_at = None;
                     *control_flow = ControlFlow::Wait;
                     hide_native_overlay(&mut native_overlay);
@@ -2902,7 +3016,7 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                     }
                     info!("recording overlay hidden after delay");
                 }
-                if recording_check_at.is_some_and(|deadline| now >= deadline) {
+                if recording_check_at.is_some_and(|at| now >= at) {
                     recording_check_at = Some(now + RECORDING_WATCHDOG_INTERVAL);
                     app.send_user_event(UserEvent::RecordingWatchdog);
                 }
@@ -2976,6 +3090,7 @@ impl App {
             {
                 return Ok(());
             }
+            state.generation = state.generation.wrapping_add(1);
             (
                 state.selected_microphone_id.clone(),
                 state.selected_microphone.clone(),
@@ -3070,21 +3185,31 @@ impl App {
                 // check can never miss the in-flight window.
                 state.processing_jobs = state.processing_jobs.saturating_add(1);
             }
-            taken
+            let generation = state.generation;
+            drop(state);
+            taken.map(|recording| (recording, generation))
         };
-        if let Some(recording) = recording {
+        if let Some((recording, generation)) = recording {
             let app = Arc::clone(self);
             let released_at = Instant::now();
+            let released_ms = unix_time_ms();
             let spawn_result = std::thread::Builder::new()
                 .name(String::from("bolo-pipeline"))
                 .spawn(move || {
-                    if let Err(error) = app.finish_recording(recording, released_at) {
+                    if let Err(error) =
+                        app.finish_recording(recording, released_at, generation, released_ms)
+                    {
                         error!("{error}");
-                        app.send_user_event(UserEvent::Overlay(OverlayPhase::Error));
-                        app.send_user_event(UserEvent::HideOverlayAfter(Duration::from_millis(
-                            1_200,
-                        )));
-                        play_sound("Basso");
+                        if app
+                            .lock_state()
+                            .is_ok_and(|state| state.generation == generation)
+                        {
+                            app.send_user_event(UserEvent::Overlay(OverlayPhase::Error));
+                            app.send_user_event(UserEvent::HideOverlayAfter(
+                                Duration::from_millis(1_200),
+                            ));
+                            play_sound("Basso");
+                        }
                     }
                     // Decrement on every pipeline exit: success and
                     // error paths both land here after the work is done.
@@ -3106,11 +3231,24 @@ impl App {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the release path coordinates capture, fallback and insertion in order"
+    )]
     fn finish_recording(
         self: &Arc<Self>,
         mut recording: ActiveRecording,
         released_at: Instant,
+        generation: u64,
+        released_ms: u64,
     ) -> Result<(), AppError> {
+        let mut metrics = DictationLatencyMetrics::new(
+            self,
+            generation,
+            released_ms,
+            released_at.saturating_duration_since(recording.started_at),
+            released_at,
+        );
         let trailing = capture_trailing_audio(&recording)?;
         let elapsed = recording.started_at.elapsed();
         // Drain the conditioner's sub-10 ms tail into both consumers while
@@ -3137,7 +3275,6 @@ impl App {
                 "floor_rms": trailing.floor_rms,
             })
         );
-        let mut metrics = DictationLatencyMetrics::new(elapsed, released_at);
         if elapsed < MIN_RECORDING {
             metrics.outcome = "too_short";
             info!("recording ignored because it was too short");
@@ -3201,14 +3338,12 @@ impl App {
         let stream_died_mid_session = recording
             .streaming
             .as_ref()
-            .is_some_and(|streaming| streaming.stream_died_mid_session());
+            .is_some_and(StreamingRecording::stream_died_mid_session);
         let stt_started = Instant::now();
-        // BOLO_LOCAL_STT=on dictates offline dictation: cloud transcription
-        // is skipped entirely and the insert path proceeds from the local
-        // model (the already-running streaming thread unwinds on its own
-        // when this capture drops). A missing model leaves the
-        // empty result to the unchanged failure handling below.
+        metrics.audio_duration = Some(stt_started.duration_since(released_at));
+        // Offline mode never attaches a cloud sink at press time.
         let stt = if matches!(self.config.local_stt, LocalSttMode::On) {
+            metrics.route = "local";
             info!(
                 "[stt] local_only_mode_active {}",
                 serde_json::json!({
@@ -3219,98 +3354,61 @@ impl App {
             self.local_stt_attempt(&samples, recording.sample_rate, elapsed)
                 .map_or_else(SttResult::default, SttResult::verbatim_local)
         } else if let Some(streaming) = recording.streaming {
+            metrics.route = "stream";
             if stream_died_mid_session {
-                // The live stream died mid-recording, so every network
-                // path is a bet on the broken side: no refine call and
-                // no batch attempt, just the offline ladder over the
-                // whole clip. The overlay says what release is doing
-                // instead of sitting silent through a call that cannot
-                // answer.
-                info!(
-                    "[stt] stream_died_mid_session {}",
-                    serde_json::json!({
-                        "route": "offline_ladder",
-                        "refine_skipped": true,
-                        "batch_skipped": true,
-                        "recording_duration_ms": elapsed.as_millis(),
-                    })
-                );
-                self.send_user_event(UserEvent::OverlayRecovery(String::from(
-                    "Recovered offline",
-                )));
-                self.local_stt_auto_attempt(&samples, recording.sample_rate, elapsed)
-                    .map_or_else(SttResult::default, SttResult::verbatim_local)
+                metrics.route = "recovery";
+                // A dropped socket does not imply that the REST API is down.
+                // New installs usually have no local weights to fall back to.
+                info!("[stt] stream_died_mid_session");
+                self.send_user_event(UserEvent::OverlayRecovery(String::from("Recovering")));
+                if let Some(text) =
+                    self.local_stt_auto_attempt(&samples, recording.sample_rate, elapsed)
+                {
+                    SttResult::verbatim_local(text)
+                } else {
+                    let payload = downsample_wav_16k_mono(&wav);
+                    self.recover_stream(
+                        self.verify_streaming_transcript(payload.as_deref().unwrap_or(&wav)),
+                        &wav,
+                        &recording.warmup,
+                    )
+                }
             } else {
-                // The refine batch call fires now, not after the drain: the
-                // audio is complete at release, so the upload and the
-                // provider-side processing overlap the streaming drain instead
-                // of waiting for it. The payload is the 16 kHz re-encode:
-                // whisper models resample to 16 kHz internally, so quality is
-                // unchanged while the upload shrinks roughly threefold.
-                let refine_wav = downsample_wav_16k_mono(&wav).unwrap_or_else(|| wav.clone());
-                let refine_app = Arc::clone(self);
-                let refine_handle = std::thread::Builder::new()
-                    .name(String::from("bolo-final-refine"))
-                    .spawn(move || refine_app.verify_streaming_transcript(&refine_wav))
-                    .ok();
-                let joined = |handle: Option<JoinHandle<Result<String, AppError>>>| {
-                    handle
-                        .map(|thread| {
-                            thread.join().unwrap_or_else(|_| {
-                                Err(AppError::Transcription(String::from(
-                                    "final refine thread panicked",
-                                )))
-                            })
-                        })
-                        .unwrap_or_else(|| {
+                // Overlap verification only for explicit refinement or a slow stream.
+                // A healthy final should never require a second audio upload.
+                let start_batch = || {
+                    let payload = downsample_wav_16k_mono(&wav).unwrap_or_else(|| wav.clone());
+                    let app = Arc::clone(self);
+                    std::thread::Builder::new()
+                        .name(String::from("bolo-final-refine"))
+                        .spawn(move || app.verify_streaming_transcript(&payload))
+                };
+                let mut batch = self.config.final_refine.then(start_batch);
+                let result = streaming.finish_with_backstop(|| {
+                    let _ = batch.get_or_insert_with(start_batch);
+                });
+                let verify = || {
+                    metrics.route = "verified";
+                    batch
+                        .unwrap_or_else(start_batch)?
+                        .join()
+                        .unwrap_or_else(|_| {
                             Err(AppError::Transcription(String::from(
-                                "final refine thread spawn failed",
+                                "final refine thread panicked",
                             )))
                         })
                 };
-                match streaming.finish() {
-                    Some(streaming_text) => {
-                        // With refine off, a healthy stream never reads the
-                        // batch result, so release must not wait on it
-                        // (live 2026-11-01: a 0.46 s drain still pasted at
-                        // 1.73 s because the join waited for nova-3). The
-                        // batch thread keeps running only as the backstop
-                        // for suspicious streams.
-                        let needs_batch = self.config.final_refine
-                            || streaming_batch_fallback_reason(
-                                &streaming_text.text,
-                                streaming_text.source,
-                                elapsed,
-                            )
-                            .is_some();
-                        let batch = if needs_batch {
-                            joined(refine_handle)
-                        } else {
-                            Err(AppError::Transcription(String::from(
-                                "final refine off; batch not awaited",
-                            )))
-                        };
-                        SttResult::verbatim(self.select_streaming_outcome(
-                            streaming_text,
-                            elapsed,
-                            batch,
-                        ))
-                    }
-                    None => {
-                        warn!("[stt] streaming_empty_fallback");
-                        match joined(refine_handle) {
-                            Ok(text) if !text.trim().is_empty() => SttResult::verbatim(text),
-                            _ => self
-                                .transcribe(&wav, &recording.warmup)
-                                .unwrap_or_else(|error| {
-                                    warn!("batch fallback after streaming failed: {error}");
-                                    SttResult::verbatim(String::new())
-                                }),
-                        }
-                    }
+                if let Some(text) = result {
+                    SttResult::verbatim(self.select_streaming_outcome(text, elapsed, verify))
+                } else {
+                    warn!("[stt] streaming_empty_fallback");
+                    let verified = verify();
+                    metrics.route = "recovery";
+                    self.recover_stream(verified, &wav, &recording.warmup)
                 }
             }
         } else {
+            metrics.route = "batch";
             let batch = self.transcribe(&wav, &recording.warmup);
             match batch {
                 Ok(result) => result,
@@ -3338,8 +3436,7 @@ impl App {
         // sub-second clip cannot prove the speaker said anything, local
         // or cloud. A session the stream-death flag already rescued is
         // excluded: its offline ladder answered once above, and with the
-        // wire dead there is nothing left for a retry of either kind to
-        // reach.
+        // same local ladder should not run twice.
         let stt =
             if empty_retry_engages(stream_died_mid_session, stt.text.trim().is_empty(), elapsed) {
                 self.local_stt_auto_attempt(&samples, recording.sample_rate, elapsed)
@@ -3353,7 +3450,11 @@ impl App {
                 "STT returned empty transcript",
             )));
         }
-        metrics.stt_duration = Some(stt_started.elapsed());
+        if stt.from_local && metrics.route != "local" {
+            metrics.route = "local_fallback";
+        }
+        let cleanup_started = Instant::now();
+        metrics.stt_duration = Some(cleanup_started.duration_since(stt_started));
         self.check_stt_language_latency(metrics.stt_duration);
         info!(
             "[pipeline] stt_understanding {}",
@@ -3364,7 +3465,6 @@ impl App {
             })
         );
         metrics.outcome = "cleanup_failed";
-        let cleanup_started = Instant::now();
         let prepared = self.prepare_text(&stt.text, &recording.warmup, None)?;
         metrics.cleanup_duration = Some(cleanup_started.elapsed());
         metrics.llm_cleanup_ran = prepared.llm_cleanup_ran;
@@ -3375,13 +3475,34 @@ impl App {
             self.send_user_event(UserEvent::HideOverlay);
             return Ok(());
         }
+        let press_context = match recording.warmup.accessibility_context() {
+            WarmupValue::Ready(context) => context,
+            WarmupValue::Pending => None,
+        };
+        let current = read_accessibility_context(&self.config.root_dir);
+        let moved = target_changed(press_context.as_ref(), current.as_ref());
         let command = {
             let state = self.lock_state()?;
+            let superseded = state.generation != generation;
+            if superseded || moved {
+                drop(state);
+                self.retain_uninserted(&stt.text, &prepared.text, released_ms)?;
+                let reason = if superseded {
+                    "superseded"
+                } else {
+                    "target_changed"
+                };
+                metrics.publish(reason, "off");
+                if !superseded {
+                    self.send_user_event(UserEvent::HideOverlay);
+                }
+                show_notification("Bolo", "Dictation saved in Dictations. Nothing pasted.");
+                return Ok(());
+            }
             parse_command(&prepared.text, correction_active(&state))
         };
         self.send_user_event(UserEvent::Overlay(OverlayPhase::Inserting));
         metrics.outcome = "insert_failed";
-        let insert_started = Instant::now();
         // Set when the dictation took the Willow-style manual-copy fallback
         // instead of a live insert ("not_writable" or "paste_failed"), so
         // the tail of the pipeline can keep its metrics and overlay
@@ -3396,7 +3517,8 @@ impl App {
                     "display": self.log_text(&command.display),
                 })
             );
-            self.apply_command(command)?;
+            self.apply_command(&command, generation)?;
+            metrics.publish("command", "off");
         } else {
             info!(
                 "[pipeline] injecting_text {}",
@@ -3406,6 +3528,11 @@ impl App {
                 })
             );
             let pasted_text = prepared.text.clone();
+            let background = if prepared.cleanup_input.is_some() {
+                "pending"
+            } else {
+                "off"
+            };
             // Count the successful dictation before the insert path fires
             // HistoryChanged, so a live dashboard refresh cannot land between
             // the history update and the usage update and render one stale
@@ -3414,18 +3541,8 @@ impl App {
                 &stt.text,
                 elapsed.as_millis().try_into().unwrap_or(u64::MAX),
             );
-            // Press-time paste target: an editable focus means the normal
-            // Cmd+V insert below; a confirmed non-writable focus routes to
-            // the manual-copy popup first. Only the warmup context decides
-            // (it was read at press time and stored in DictationWarmup), so
-            // a missing or stale reading always keeps the insert behavior.
-            let (fallback_reason, warmup_context) = press_time_insert_verdict(
-                &self.config.root_dir,
-                match recording.warmup.accessibility_context() {
-                    WarmupValue::Ready(Some(context)) => Some(context),
-                    WarmupValue::Pending | WarmupValue::Ready(None) => None,
-                },
-            );
+            let (fallback_reason, warmup_context) =
+                press_time_insert_verdict(&self.config.root_dir, press_context.or(current));
             // The press-time read must also positively identify its target
             // (present, with a writable verdict either way) before the
             // fallback dares to arm its edit-learning observation: an
@@ -3441,6 +3558,12 @@ impl App {
                 }
                 None => match insert_into_focused_app(&self.config.root_dir, &prepared.text) {
                     Ok(inserted_by) => {
+                        let outcome = if stt.from_local {
+                            "inserted_local"
+                        } else {
+                            "inserted"
+                        };
+                        metrics.publish(outcome, background);
                         self.remember_result(&stt.text, &prepared.text, Some(&prepared))?;
                         // Name repair swaps text with select-then-Cmd+V,
                         // the very mechanism a typed insert routed around,
@@ -3454,14 +3577,18 @@ impl App {
                             // Context-aware name repair runs after paste so
                             // it never adds paste latency; a validated fix
                             // swaps the text in place about a second later.
-                            let app = Arc::clone(self);
+                            let repair_app = Arc::clone(self);
                             let repair_text = prepared.text.clone();
                             let repair_context = warmup_context;
                             if run_repair
                                 && let Err(error) = std::thread::Builder::new()
                                     .name(String::from("bolo-entity-repair"))
                                     .spawn(move || {
-                                        app.run_entity_repair(&repair_text, repair_context);
+                                        repair_app.run_entity_repair(
+                                            &repair_text,
+                                            repair_context.as_ref(),
+                                            generation,
+                                        );
                                     })
                             {
                                 warn!("[repair] thread failed to start: {error}");
@@ -3500,26 +3627,23 @@ impl App {
                     }
                 },
             }
+            if manual_copy_outcome.is_some() {
+                metrics.publish("manual_copy_fallback", background);
+            }
             // The usage counters were recorded above, before
             // remember_result fired HistoryChanged, so the first live
             // dashboard refresh after this dictation sees the usage block
             // already updated. Deferred cleanup never adds to the counters.
             if let Some(cleanup_input) = prepared.cleanup_input {
-                self.start_deferred_cleanup(cleanup_input, pasted_text, &recording.warmup)?;
+                self.start_deferred_cleanup(
+                    cleanup_input,
+                    pasted_text,
+                    &recording.warmup,
+                    generation,
+                )?;
             }
             play_sound("Pop");
         }
-        metrics.insert_duration = Some(insert_started.elapsed());
-        // The offline tier earned the transcript, so the latency log keeps
-        // the attribution clean: `inserted_local` marks dictations the
-        // on-device rung rescued while `inserted` stays cloud-sourced, and
-        // the manual-copy fallback keeps its own outcome so quality
-        // dashboards never read it as a normal insert.
-        metrics.outcome = match manual_copy_outcome {
-            Some(_) => "manual_copy_fallback",
-            None if stt.from_local => "inserted_local",
-            None => "inserted",
-        };
         if manual_copy_outcome.is_some() {
             // The popup is the visual here; clear the Inserting pill and
             // let the popup's Copy button bring the Copied cue back.
@@ -3595,12 +3719,11 @@ impl App {
             // user-paced dictations never interleave here.
             (true, Some(pid)) => {
                 self.remember_result(raw, transcript, prepared.as_ref())?;
-                if let Ok(mut state) = self.lock_state() {
-                    if let Some(learning) = state.edit_learning.as_mut()
-                        && learning.popup_pid.is_none()
-                    {
-                        learning.popup_pid = Some(pid);
-                    }
+                if let Ok(mut state) = self.lock_state()
+                    && let Some(learning) = state.edit_learning.as_mut()
+                    && learning.popup_pid.is_none()
+                {
+                    learning.popup_pid = Some(pid);
                 }
             }
             // Armed but the popup refused to launch (missing helper, dead
@@ -3845,30 +3968,12 @@ impl App {
             });
             return None;
         }
-        let Some(samples_16k) =
-            resample::resample_i16(samples, sample_rate, local_whisper::WHISPER_SAMPLE_RATE)
-        else {
-            warn!(
-                "[stt] local_parakeet_resample_unavailable {}",
-                serde_json::json!({"sample_rate": sample_rate})
-            );
-            return None;
-        };
-        let Ok(wav) = wav_bytes(&samples_16k, local_whisper::WHISPER_SAMPLE_RATE) else {
-            warn!("[stt] local_parakeet_wav_encode_failed");
-            return None;
-        };
-        let Some(wav_path) = parakeet_sidecar::temp_recording_path() else {
-            warn!("[stt] local_parakeet_temp_path_unavailable");
-            return None;
-        };
-        if let Err(error) = fs::write(&wav_path, &wav) {
-            warn!(
-                "[stt] local_parakeet_temp_write_failed {}",
-                serde_json::json!({"error": error.to_string()})
-            );
-            return None;
-        }
+        let wav_path = sidecar_clip(
+            samples,
+            sample_rate,
+            "parakeet",
+            parakeet_sidecar::temp_recording_path,
+        )?;
         let budget = local_whisper::local_stt_budget(recording_duration);
         info!(
             "[stt] local_parakeet_started {}",
@@ -3882,7 +3987,7 @@ impl App {
         );
         let started = Instant::now();
         let root_dir = self.config.root_dir.clone();
-        let request_path = wav_path.clone();
+        let request_path = wav_path;
         let result = local_whisper::call_with_budget("local_parakeet", budget, move || {
             let outcome = parakeet_sidecar::transcribe_wav(&root_dir, &request_path);
             // Remove the clip inside the worker so an abandoned attempt
@@ -3965,30 +4070,12 @@ impl App {
             });
             return None;
         }
-        let Some(samples_16k) =
-            resample::resample_i16(samples, sample_rate, local_whisper::WHISPER_SAMPLE_RATE)
-        else {
-            warn!(
-                "[stt] local_qwen_resample_unavailable {}",
-                serde_json::json!({"sample_rate": sample_rate})
-            );
-            return None;
-        };
-        let Ok(wav) = wav_bytes(&samples_16k, local_whisper::WHISPER_SAMPLE_RATE) else {
-            warn!("[stt] local_qwen_wav_encode_failed");
-            return None;
-        };
-        let Some(wav_path) = qwen_sidecar::temp_recording_path() else {
-            warn!("[stt] local_qwen_temp_path_unavailable");
-            return None;
-        };
-        if let Err(error) = fs::write(&wav_path, &wav) {
-            warn!(
-                "[stt] local_qwen_temp_write_failed {}",
-                serde_json::json!({"error": error.to_string()})
-            );
-            return None;
-        }
+        let wav_path = sidecar_clip(
+            samples,
+            sample_rate,
+            "qwen",
+            qwen_sidecar::temp_recording_path,
+        )?;
         // The vocabulary rides as qwen's context prompt, the same
         // first-50-terms cap the cloud rung's prompt uses.
         let context =
@@ -4008,9 +4095,9 @@ impl App {
         let started = Instant::now();
         let root_dir = self.config.root_dir.clone();
         let model_id = self.config.qwen_model_id.clone();
-        let language_for_worker = language.clone();
-        let request_path = wav_path.clone();
-        let context_for_worker = context.clone();
+        let language_for_worker = language;
+        let request_path = wav_path;
+        let context_for_worker = context;
         let result = local_whisper::call_with_budget("local_qwen", budget, move || {
             let outcome = qwen_sidecar::transcribe_wav(
                 &root_dir,
@@ -4180,20 +4267,12 @@ impl App {
         )
     }
 
-    /// Choose the final transcript once both sources have answered. The
-    /// batch call is spawned at release and overlaps the streaming drain,
-    /// so by the time the stream produces its final text the batch result
-    /// is usually ready. The suspicious branch keeps its exact pre-#35
-    /// semantics (batch wins only with strictly more words); the healthy
-    /// branch prefers the batch result whenever refine is enabled and it
-    /// returned words, because the 2026-10-17 measurement (laneE) showed
-    /// whisper-large-v3-turbo ahead of the stream even when it returns
-    /// fewer words (17 clips vs 8). Logging keeps the dashboard labels.
+    /// Avoid invoking the verifier on a healthy stream unless explicitly enabled.
     fn select_streaming_outcome(
         &self,
         streaming: StreamingText,
         recording_duration: Duration,
-        batch: Result<String, AppError>,
+        verify: impl FnOnce() -> Result<String, AppError>,
     ) -> String {
         let reason =
             streaming_batch_fallback_reason(&streaming.text, streaming.source, recording_duration);
@@ -4208,7 +4287,7 @@ impl App {
                     "recording_duration_ms": recording_duration.as_millis(),
                 })
             );
-            match batch {
+            match verify() {
                 Ok(batch)
                     if batch.split_whitespace().count()
                         > streaming.text.split_whitespace().count() =>
@@ -4245,7 +4324,7 @@ impl App {
         if !self.config.final_refine {
             return streaming.text;
         }
-        let (label, text) = final_refine_choice(&streaming.text, batch);
+        let (label, text) = final_refine_choice(&streaming.text, verify());
         info!(
             "[stt] {} {}",
             label,
@@ -4315,8 +4394,8 @@ impl App {
         hub: &AudioHub,
         sample_rate: u32,
     ) -> Option<StreamingRecording> {
-        let provider = self.config.streaming_stt?;
-        let Some(api_key) = self.config.telnyx_api_key.clone() else {
+        let provider = self.config.active_streaming_provider()?;
+        let Some(api_key) = self.config.resolved_telnyx_key() else {
             warn!(
                 "[stt] streaming skipped: {} is not configured",
                 provider.required_key_name()
@@ -4337,7 +4416,7 @@ impl App {
         // The preview opens after capture is already live; the hub replays
         // everything captured so far so the stream starts with the user's
         // first word, not mid-sentence.
-        if let Some(sender) = recording.sender.as_ref().cloned() {
+        if let Some(sender) = recording.sender.clone() {
             hub.attach(
                 "streaming_preview",
                 sender,
@@ -4376,20 +4455,13 @@ impl App {
             info!("[stt] offline_preview_skipped_rung_unavailable");
             return None;
         }
-        let Some(proxy) = self
-            .event_proxy
-            .lock()
-            .ok()
-            .and_then(|proxy| proxy.as_ref().cloned())
-        else {
-            return None;
-        };
+        let proxy = self.event_proxy.lock().ok()?.as_ref()?.clone();
         let (sender, receiver) = mpsc::channel::<Vec<i16>>();
         hub.attach("offline_preview", sender, sample_rate, sample_rate);
         let root_dir = self.config.root_dir.clone();
         let thread = std::thread::Builder::new()
             .name(String::from("bolo-offline-preview"))
-            .spawn(move || run_offline_preview_worker(root_dir, sample_rate, receiver, proxy))
+            .spawn(move || run_offline_preview_worker(&root_dir, sample_rate, &receiver, &proxy))
             .map_err(|error| {
                 warn!("offline preview thread failed to start: {error}");
                 error
@@ -4450,6 +4522,23 @@ impl App {
             }
             Err(error) => retry_failed_primary(&mut attempt, wav, error, attempt_started),
         }
+    }
+
+    fn recover_stream(
+        &self,
+        verified: Result<String, AppError>,
+        wav: &[u8],
+        warmup: &DictationWarmup,
+    ) -> SttResult {
+        if let Ok(text) = verified
+            && !text.trim().is_empty()
+        {
+            return SttResult::verbatim(text);
+        }
+        self.transcribe(wav, warmup).unwrap_or_else(|error| {
+            warn!("batch recovery after streaming failed: {error}");
+            SttResult::default()
+        })
     }
 
     fn verify_streaming_transcript(&self, wav: &[u8]) -> Result<String, AppError> {
@@ -4544,14 +4633,12 @@ impl App {
                 "language": language,
                 "audio_mime": "audio/wav",
                 "audio_bytes": wav.len(),
-                "model_config": model_config,
-                "prompt": &prompt,
+                "prompt_terms": prompt_terms.map_or(0, <[String]>::len),
             })
         );
         let api_key = self
             .config
-            .telnyx_api_key
-            .as_deref()
+            .resolved_telnyx_key()
             .ok_or(AppError::MissingConfig("TELNYX_API_KEY"))?;
         let part = multipart::Part::bytes(wav.to_vec())
             .file_name(String::from("audio.wav"))
@@ -4745,7 +4832,7 @@ impl App {
     fn prepare_text(
         &self,
         raw: &str,
-        _warmup: &DictationWarmup,
+        warmup: &DictationWarmup,
         provider_cleaned: Option<&str>,
     ) -> Result<PreparedText, AppError> {
         // `provider_cleaned`, when present, is a provider-side cleaned
@@ -4764,28 +4851,20 @@ impl App {
         let whitespace_normalized = normalize_transcript(source);
         if is_known_no_speech_transcript(&whitespace_normalized) {
             info!("[cleanup] dropped_known_no_speech_transcript");
-            return Ok(PreparedText {
-                text: String::new(),
-                llm_cleanup_ran: false,
-                llm_cleanup_deferred: false,
-                cleanup_input: None,
-            });
+            return Ok(PreparedText::default());
         }
         let stripped = self.local_cleanup_chain(source, raw)?;
         if is_known_no_speech_transcript(&stripped) {
             info!("[cleanup] dropped_known_no_speech_transcript");
-            return Ok(PreparedText {
-                text: String::new(),
-                llm_cleanup_ran: false,
-                llm_cleanup_deferred: false,
-                cleanup_input: None,
-            });
+            return Ok(PreparedText::default());
         }
         // Formatting polish runs on the verbatim local text before the
         // cleanup decision: the paste never waits on it, and the deferred
         // LLM pass starts from an already-formatted base.
         let stripped = format_transcript_style(&stripped);
-        if provider_cleaned.is_some() && !matches!(self.config.llm_cleanup, CleanupMode::Off) {
+        if provider_cleaned.is_some()
+            && matches!(self.config.llm_cleanup, CleanupMode::Auto | CleanupMode::On)
+        {
             // The provider's cleaned text already did the LLM cleanup work, so
             // there is nothing to defer; only Bolo's local replacements run.
             let replacements = self.replacements_snapshot();
@@ -4816,7 +4895,19 @@ impl App {
         );
         if !should_cleanup {
             let replacements = self.replacements_snapshot();
-            let final_text = apply_text_replacements(&stripped, &replacements);
+            let mut final_text = apply_text_replacements(&stripped, &replacements);
+            // Keep explicit replacements and command arguments intact. Only
+            // consult the cached target, never wait for an accessibility read.
+            if self.config.llm_cleanup == CleanupMode::Grammar
+                && final_text == stripped
+                && grammar::is_english(&self.stt_language()?)
+                && !matches!(warmup.accessibility_context(), WarmupValue::Ready(Some(ctx))
+                    if is_terminal_app(&ctx.bundle_id))
+                && parse_command(&final_text, true).is_none()
+            {
+                let edits = grammar::correct(&mut final_text);
+                info!("[cleanup] local_grammar edits={edits}");
+            }
             info!(
                 "[cleanup] final_without_llm {}",
                 serde_json::json!({
@@ -4878,7 +4969,7 @@ impl App {
             ],
             max_tokens: cleanup_max_tokens(transcript),
             temperature: 0,
-            enable_thinking: endpoint.legacy_qwen,
+            enable_thinking: false,
         };
         let context_app = accessibility_context
             .as_ref()
@@ -4892,7 +4983,7 @@ impl App {
             serde_json::json!({
                 "endpoint": &endpoint.url,
                 "model": &model,
-                "system_prompt": system_prompt,
+                "system_prompt_chars": system_prompt.chars().count(),
                 "user_transcript": self.log_text(transcript),
                 "context_app": context_app,
                 "cleanup_profile": format!("{:?}", cleanup_profile),
@@ -4908,11 +4999,7 @@ impl App {
             .timeout(Duration::from_secs(30))
             .json(&request);
         if let Some(key) = endpoint.key.as_deref() {
-            builder = if endpoint.bearer {
-                builder.bearer_auth(key)
-            } else {
-                builder.header(AUTHORIZATION, key)
-            };
+            builder = builder.bearer_auth(key);
         }
         let response = builder.send()?;
         let status = response.status();
@@ -4924,10 +5011,7 @@ impl App {
                 "status": status.as_u16(),
             })
         );
-        if !status.is_success() {
-            return Ok(String::new());
-        }
-        let parsed: ChatResponse = response.json()?;
+        let parsed: ChatResponse = response.error_for_status()?.json()?;
         let output = parsed.choices.first().map_or_else(String::new, |choice| {
             choice.message.content.clone().unwrap_or_default()
         });
@@ -4955,8 +5039,20 @@ impl App {
     /// model (the 2026-11-01 eval ran Qwen3.8-27B-nothink, DeepSeek-V4.1-Flash,
     /// and MiniMax-M3 at 0.6-0.8 s p50, with zero wrong swaps past the gate).
     #[cfg_attr(test, allow(dead_code))]
-    fn run_entity_repair(&self, pasted: &str, context: Option<AccessibilityContext>) {
-        if !load_bool_env("BOLO_ENTITY_REPAIR", true) || pasted.split_whitespace().count() < 2 {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the guarded update must retain the same generation and caret checks"
+    )]
+    fn run_entity_repair(
+        &self,
+        pasted: &str,
+        context: Option<&AccessibilityContext>,
+        generation: u64,
+    ) {
+        if self.config.llm_cleanup == CleanupMode::Grammar
+            || !load_bool_env("BOLO_ENTITY_REPAIR", true)
+            || pasted.split_whitespace().count() < 2
+        {
             return;
         }
         let Some(endpoint) = self.config.llm_endpoint() else {
@@ -4998,7 +5094,7 @@ impl App {
             ],
             max_tokens: 300,
             temperature: 0,
-            enable_thinking: endpoint.legacy_qwen,
+            enable_thinking: false,
         };
         let mut builder = self
             .http
@@ -5006,11 +5102,7 @@ impl App {
             .timeout(Duration::from_secs(4))
             .json(&request);
         if let Some(key) = endpoint.key.as_deref() {
-            builder = if endpoint.bearer {
-                builder.bearer_auth(key)
-            } else {
-                builder.header(AUTHORIZATION, key)
-            };
+            builder = builder.bearer_auth(key);
         }
         let output = match builder.send() {
             Ok(response) if response.status().is_success() => response
@@ -5041,29 +5133,50 @@ impl App {
         let repaired = entity_repair::apply(pasted, &accepted);
         let fixes = accepted
             .iter()
-            .map(|fix| format!("{} -> {}", self.log_text(&fix.span), fix.term))
+            .map(|fix| {
+                format!(
+                    "{} -> {}",
+                    self.log_text(&fix.span),
+                    self.log_text(&fix.term)
+                )
+            })
             .collect::<Vec<_>>();
+        let current = read_accessibility_context(&self.config.root_dir);
+        let can_swap = context.is_some()
+            && current.is_some()
+            && !target_changed(context, current.as_ref())
+            && self.lock_state().is_ok_and(|state| {
+                state.generation == generation && state.last_result.as_deref() == Some(pasted)
+            });
         // Re-aim learning before the swap; restore it if the swap fails.
         let aim_learning = |text: &str| {
             if let Ok(mut state) = self.lock_state()
+                && state.generation == generation
                 && let Some(learning) = state.edit_learning.as_mut()
                 && !learning.captured
             {
-                learning.pasted_text = text.to_owned();
+                text.clone_into(&mut learning.pasted_text);
             }
         };
-        aim_learning(&repaired);
-        let swapped = matches!(
-            select_text_before_caret(&self.config.root_dir, pasted),
-            Ok(true)
-        ) && paste_text(&self.config.root_dir, &repaired).is_ok();
-        if !swapped {
+        if can_swap {
+            aim_learning(&repaired);
+        }
+        let swapped = can_swap
+            && matches!(
+                select_text_before_caret(&self.config.root_dir, pasted),
+                Ok(true)
+            )
+            && paste_text(&self.config.root_dir, &repaired).is_ok();
+        if can_swap && !swapped {
             aim_learning(pasted);
         }
         let history_updated = self
-            .replace_latest_history_entry(pasted, repaired.clone())
+            .replace_latest_history_entry(pasted, repaired.clone(), generation)
             .unwrap_or(false);
-        if swapped && let Ok(mut state) = self.lock_state() {
+        if swapped
+            && let Ok(mut state) = self.lock_state()
+            && state.generation == generation
+        {
             state.last_result = Some(repaired);
         }
         info!(
@@ -5084,6 +5197,7 @@ impl App {
         cleanup_input: String,
         pasted_text: String,
         warmup: &DictationWarmup,
+        generation: u64,
     ) -> Result<(), AppError> {
         self.set_cleanup_status(String::from("Cleanup: running in background"));
         let app = Arc::clone(self);
@@ -5092,7 +5206,20 @@ impl App {
             .name(String::from("bolo-deferred-cleanup"))
             .spawn(move || {
                 let started = Instant::now();
-                match app.deferred_cleanup(cleanup_input, pasted_text, &warmup) {
+                let outcome =
+                    app.deferred_cleanup(&cleanup_input, &pasted_text, &warmup, generation);
+                let status = match &outcome {
+                    Ok(DeferredCleanupOutcome::Updated) => "updated",
+                    Ok(DeferredCleanupOutcome::Skipped("unchanged")) => "unchanged",
+                    Ok(DeferredCleanupOutcome::Skipped("llm_not_configured")) => "unavailable",
+                    Ok(DeferredCleanupOutcome::Skipped("history_changed")) => "superseded",
+                    Ok(DeferredCleanupOutcome::Skipped(_)) => "rejected",
+                    Err(_) => "failed",
+                };
+                if let Ok(mut state) = app.lock_state() {
+                    state.finish_background(generation, status, started.elapsed());
+                }
+                match outcome {
                     Ok(DeferredCleanupOutcome::Updated) => {
                         app.set_cleanup_status(format!(
                             "Cleanup: updated history in {}ms",
@@ -5126,6 +5253,12 @@ impl App {
                         warn!("deferred cleanup failed: {error}");
                     }
                 }
+            })
+            .inspect_err(|_| {
+                if let Ok(mut state) = self.lock_state() {
+                    state.finish_background(generation, "failed", Duration::ZERO);
+                }
+                self.set_cleanup_status(String::from("Cleanup: could not start"));
             })?;
         drop(join_handle);
         Ok(())
@@ -5133,14 +5266,15 @@ impl App {
 
     fn deferred_cleanup(
         &self,
-        cleanup_input: String,
-        pasted_text: String,
+        cleanup_input: &str,
+        pasted_text: &str,
         warmup: &DictationWarmup,
+        generation: u64,
     ) -> Result<DeferredCleanupOutcome, AppError> {
         if self.config.llm_endpoint().is_none() {
             return Ok(DeferredCleanupOutcome::Skipped("llm_not_configured"));
         }
-        let cleaned = self.cleanup_transcript(&cleanup_input, warmup)?;
+        let cleaned = self.cleanup_transcript(cleanup_input, warmup)?;
         let cleaned = strip_cleanup_artifacts(&cleaned);
         if cleaned.is_empty() {
             return Ok(DeferredCleanupOutcome::Skipped("empty_llm_output"));
@@ -5149,11 +5283,7 @@ impl App {
         // The formatting-only gate comes before anything mutates the text:
         // a word-level rewrite never reaches the history copy, and
         // Devanagari dictations bypass it for the Hinglish transliteration.
-        if verbatim_word_mismatch(
-            self.config.cleanup_gate,
-            &cleanup_input,
-            &normalized_cleaned,
-        ) {
+        if verbatim_word_mismatch(self.config.cleanup_gate, cleanup_input, &normalized_cleaned) {
             info!(
                 "[cleanup] verbatim_gate_rejected {}",
                 serde_json::json!({
@@ -5172,7 +5302,7 @@ impl App {
         if final_text.is_empty() || is_known_no_speech_transcript(&final_text) {
             return Ok(DeferredCleanupOutcome::Skipped("empty_final_text"));
         }
-        if let Some(reason) = cleanup_rejection_reason(&cleanup_input, &final_text) {
+        if let Some(reason) = cleanup_rejection_reason(cleanup_input, &final_text) {
             info!(
                 "[cleanup] validation_rejected {}",
                 serde_json::json!({
@@ -5186,14 +5316,14 @@ impl App {
         if final_text == pasted_text {
             return Ok(DeferredCleanupOutcome::Skipped("unchanged"));
         }
-        if self.replace_latest_history_entry(&pasted_text, final_text)? {
+        if self.replace_latest_history_entry(pasted_text, final_text, generation)? {
             Ok(DeferredCleanupOutcome::Updated)
         } else {
             Ok(DeferredCleanupOutcome::Skipped("history_changed"))
         }
     }
 
-    fn apply_command(&self, command: DictationCommand) -> Result<(), AppError> {
+    fn apply_command(&self, command: &DictationCommand, generation: u64) -> Result<(), AppError> {
         match command.kind {
             DictationCommandKind::Scratch => {
                 let last = {
@@ -5207,6 +5337,7 @@ impl App {
                     let mut state = self.lock_state()?;
                     state.last_result = None;
                     state.correction_until = None;
+                    drop(state);
                     info!("applied scratch command");
                 } else {
                     info!("scratch command skipped because target text moved or changed");
@@ -5253,10 +5384,10 @@ impl App {
                 play_sound("Pop");
             }
             DictationCommandKind::Polish | DictationCommandKind::Prompt => {
-                self.apply_voice_transform(command.kind)?;
+                self.apply_voice_transform(command.kind, generation)?;
             }
             DictationCommandKind::Rewrite => {
-                self.rewrite_selected_text(command.rewrite_instruction.as_deref())?;
+                self.rewrite_selected_text(command.rewrite_instruction.as_deref(), generation)?;
             }
             DictationCommandKind::AddCorrection => {
                 let Some(replacement) = command.replacement.as_ref() else {
@@ -5274,7 +5405,11 @@ impl App {
         Ok(())
     }
 
-    fn apply_voice_transform(&self, kind: DictationCommandKind) -> Result<(), AppError> {
+    fn apply_voice_transform(
+        &self,
+        kind: DictationCommandKind,
+        generation: u64,
+    ) -> Result<(), AppError> {
         let previous = {
             let state = self.lock_state()?;
             state.last_result.clone()
@@ -5312,7 +5447,11 @@ impl App {
             show_notification("Bolo", "Transform returned empty text.");
             return Ok(());
         }
-        if !select_text_before_caret(&self.config.root_dir, &previous)? {
+        let current = read_accessibility_context(&self.config.root_dir);
+        if self.lock_state()?.generation != generation
+            || target_changed(Some(&context), current.as_ref())
+            || !select_text_before_caret(&self.config.root_dir, &previous)?
+        {
             self.set_cleanup_status(format!("{name}: target moved"));
             show_notification(
                 "Bolo",
@@ -5325,6 +5464,26 @@ impl App {
         self.set_cleanup_status(format!("{name}: inserted"));
         show_notification("Bolo", &format!("{name} applied."));
         play_sound("Pop");
+        Ok(())
+    }
+
+    fn retain_uninserted(&self, raw: &str, text: &str, released_ms: u64) -> Result<(), AppError> {
+        let mut entry = TranscriptHistoryEntry::new(raw, text);
+        entry.created_at_ms = released_ms;
+        {
+            let mut state = self.lock_state()?;
+            let index = state
+                .history
+                .partition_point(|item| item.created_at_ms >= released_ms);
+            state.history.insert(index, entry);
+            state.history.truncate(TRANSCRIPT_HISTORY_LIMIT);
+            if index == 0 {
+                state.post_insert_watch = None;
+                state.edit_learning = None;
+            }
+            state.persist_history();
+        }
+        self.send_user_event(UserEvent::HistoryChanged);
         Ok(())
     }
 
@@ -5349,7 +5508,7 @@ impl App {
         // it aimed at an entry that is no longer current, mirroring how
         // the quality watch above is replaced.
         let edit_learning = prepared.map(|_| EditLearningWatch::new(&entry.text));
-        let history = {
+        {
             let mut state = self.lock_state()?;
             state.last_result = Some(entry.text.clone());
             state.correction_until = Some(Instant::now() + CORRECTION_WINDOW);
@@ -5357,16 +5516,8 @@ impl App {
             state.edit_learning = edit_learning;
             state.history.push_front(entry.clone());
             state.history.truncate(TRANSCRIPT_HISTORY_LIMIT);
-            state.history.iter().cloned().collect::<Vec<_>>()
-        };
-        #[cfg(not(test))]
-        {
-            if let Err(error) = save_transcript_history(&history) {
-                warn!("transcript history save failed: {error}");
-            }
+            state.persist_history();
         }
-        #[cfg(test)]
-        drop(history);
         self.send_user_event(UserEvent::HistoryChanged);
         if !self.config.preserve_clipboard
             && let Err(error) = copy_to_clipboard(&entry.text)
@@ -5385,7 +5536,6 @@ impl App {
     /// whole-selection retype is too noisy to learn from.
     fn handle_post_insert_edit(self: &Arc<Self>, action: &str) -> Result<(), AppError> {
         let mut capture_deadline: Option<Instant> = None;
-        let mut history = Vec::new();
         {
             let mut state = self.lock_state()?;
             // Taking the quality watch out covers every original path: an
@@ -5406,7 +5556,7 @@ impl App {
                             "cleanup_status": watch.cleanup_status,
                         })
                     );
-                    history = state.history.iter().cloned().collect::<Vec<_>>();
+                    state.persist_history();
                 }
             }
             let mut clear_learning = false;
@@ -5427,16 +5577,6 @@ impl App {
                 state.edit_learning = None;
             }
         }
-        #[cfg(not(test))]
-        {
-            if !history.is_empty()
-                && let Err(error) = save_transcript_history(&history)
-            {
-                warn!("transcript history save failed: {error}");
-            }
-        }
-        #[cfg(test)]
-        drop(history);
         if let Some(deadline) = capture_deadline {
             #[cfg(not(test))]
             {
@@ -5466,6 +5606,10 @@ impl App {
     /// learning works on machines without the Input Monitoring grant. Both
     /// end when the observation expires at `POST_INSERT_EDIT_MAX`; the
     /// `captured` handshake keeps the two paths from double-learning.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one polling loop owns the claim and timeout transitions"
+    )]
     fn run_edit_learning_capture(self: &Arc<Self>, mut deadline: Instant) {
         enum Tick {
             Capture(EditLearningClaim),
@@ -5508,10 +5652,8 @@ impl App {
                     },
                 }
             };
-            if clear_watch {
-                if let Ok(mut state) = self.lock_state() {
-                    state.edit_learning = None;
-                }
+            if clear_watch && let Ok(mut state) = self.lock_state() {
+                state.edit_learning = None;
             }
             match tick {
                 Tick::Done => return,
@@ -5540,7 +5682,7 @@ impl App {
                     };
                     let diverged =
                         edit_learning_context_diverged(&pasted_text, popup_pid, &context);
-                    let (claimed, clear_watch) = {
+                    let (claimed, clear_after_probe) = {
                         let Ok(mut state) = self.lock_state() else {
                             return;
                         };
@@ -5564,10 +5706,8 @@ impl App {
                             _ => (None, false),
                         }
                     };
-                    if clear_watch {
-                        if let Ok(mut state) = self.lock_state() {
-                            state.edit_learning = None;
-                        }
+                    if clear_after_probe && let Ok(mut state) = self.lock_state() {
+                        state.edit_learning = None;
                     }
                     if let Some(claim) = claimed {
                         self.finish_edit_learning_capture(&claim);
@@ -5632,9 +5772,13 @@ impl App {
         &self,
         original: &str,
         replacement: String,
+        generation: u64,
     ) -> Result<bool, AppError> {
-        let history = {
+        {
             let mut state = self.lock_state()?;
+            if state.generation != generation {
+                return Ok(false);
+            }
             let Some(first) = state.history.front_mut() else {
                 return Ok(false);
             };
@@ -5642,16 +5786,8 @@ impl App {
                 return Ok(false);
             }
             first.text = replacement;
-            state.history.iter().cloned().collect::<Vec<_>>()
-        };
-        #[cfg(not(test))]
-        {
-            if let Err(error) = save_transcript_history(&history) {
-                warn!("transcript history save failed: {error}");
-            }
+            state.persist_history();
         }
-        #[cfg(test)]
-        drop(history);
         self.send_user_event(UserEvent::HistoryChanged);
         Ok(true)
     }
@@ -5750,7 +5886,11 @@ impl App {
         Ok(())
     }
 
-    fn rewrite_selected_text(&self, voiced_instruction: Option<&str>) -> Result<(), AppError> {
+    fn rewrite_selected_text(
+        &self,
+        voiced_instruction: Option<&str>,
+        generation: u64,
+    ) -> Result<(), AppError> {
         let Some(context) = read_accessibility_context(&self.config.root_dir) else {
             show_notification("Bolo", "Select text in another app first.");
             return Ok(());
@@ -5783,8 +5923,17 @@ impl App {
             show_notification("Bolo", "Rewrite returned empty text.");
             return Ok(());
         }
-        activate_app_by_bundle_id(&context.bundle_id);
-        std::thread::sleep(Duration::from_millis(150));
+        let current = read_accessibility_context(&self.config.root_dir);
+        if self.lock_state()?.generation != generation
+            || target_changed(Some(&context), current.as_ref())
+            || current
+                .as_ref()
+                .is_none_or(|now| now.selected_text != context.selected_text)
+        {
+            self.set_cleanup_status(String::from("Rewrite: selection changed"));
+            show_notification("Bolo", "Selection changed. Nothing replaced.");
+            return Ok(());
+        }
         paste_text(&self.config.root_dir, rewritten)?;
         self.remember_result(selected_text, rewritten, None)?;
         self.set_cleanup_status(format!(
@@ -5803,7 +5952,11 @@ impl App {
         context: &AccessibilityContext,
     ) -> Result<String, AppError> {
         let Some(endpoint) = self.config.llm_endpoint() else {
-            return Err(AppError::MissingConfig("LITELLM_BASE"));
+            return Err(if self.config.local_stt == LocalSttMode::On {
+                AppError::Transcription(String::from("Cloud rewrites are disabled in offline mode"))
+            } else {
+                AppError::MissingConfig("TELNYX_API_KEY")
+            });
         };
         let model = self.config.llm_model();
         let user_content = build_rewrite_user_content(selected_text, instruction, context);
@@ -5821,7 +5974,7 @@ impl App {
             ],
             max_tokens: cleanup_max_tokens(selected_text),
             temperature: 0,
-            enable_thinking: endpoint.legacy_qwen,
+            enable_thinking: false,
         };
         info!(
             "[rewrite] llm_request {}",
@@ -5842,11 +5995,7 @@ impl App {
             .timeout(Duration::from_secs(30))
             .json(&request);
         if let Some(key) = endpoint.key.as_deref() {
-            builder = if endpoint.bearer {
-                builder.bearer_auth(key)
-            } else {
-                builder.header(AUTHORIZATION, key)
-            };
+            builder = builder.bearer_auth(key);
         }
         let response = builder.send()?;
         let status = response.status();
@@ -5858,10 +6007,7 @@ impl App {
                 "status": status.as_u16(),
             })
         );
-        if !status.is_success() {
-            return Ok(String::new());
-        }
-        let parsed: ChatResponse = response.json()?;
+        let parsed: ChatResponse = response.error_for_status()?.json()?;
         let output = parsed.choices.first().map_or_else(String::new, |choice| {
             choice.message.content.clone().unwrap_or_default()
         });
@@ -5882,11 +6028,14 @@ impl App {
         {
             let mut state = self.lock_state()?;
             state.history.clear();
+            state.diagnostics.clear();
             state.last_result = None;
+            #[cfg(not(test))]
+            save_transcript_history(&[])?;
+            drop(state);
         }
-        #[cfg(not(test))]
-        save_transcript_history(&[])?;
         self.send_user_event(UserEvent::HistoryChanged);
+        #[cfg(not(test))]
         show_notification("Bolo", "Transcript history cleared.");
         Ok(())
     }
@@ -5902,7 +6051,7 @@ impl App {
             .stt_language()
             .unwrap_or_else(|_| self.config.stt_language.clone());
         let history_count = self.history_entries().map_or(0, |history| history.len());
-        let streaming_status = streaming_status_label(self.config.streaming_stt);
+        let streaming_status = streaming_status_label(&self.config);
         let message = format!(
             "{microphone_status}. Language: {language}. STT: {streaming_status}. History: {history_count}."
         );
@@ -6014,10 +6163,7 @@ impl App {
     /// bumps stay silent.
     fn learn_correction(&self, path: &Path, misheard: &str, corrected: &str) -> bool {
         if !is_valid_learned_pair(misheard, corrected) {
-            warn!(
-                "[learning] rejected pair {:?}->{:?}: common word or fragment",
-                misheard, corrected
-            );
+            warn!("[learning] rejected pair: common word or fragment");
             return false;
         }
         // A pair applies only once confirmed: the first sighting is stored
@@ -6362,19 +6508,16 @@ impl App {
         microphone: Option<&str>,
         cleanup_mode: Option<&str>,
     ) -> Result<bool, AppError> {
-        let mut restart_needed = false;
-        if let Some(hotkey) = hotkey
-            && hotkey != self.config.hotkey
-        {
-            write_bolo_env_value("BOLO_HOTKEY", hotkey)?;
-            restart_needed = true;
+        let new_key = hotkey.filter(|key| *key != self.config.hotkey);
+        let new_mode =
+            cleanup_mode.filter(|mode| *mode != dashboard_cleanup_mode(self.config.llm_cleanup));
+        if let Some(key) = new_key {
+            write_bolo_env_value("BOLO_HOTKEY", key)?;
         }
-        if let Some(mode) = cleanup_mode
-            && mode != dashboard_cleanup_mode(self.config.llm_cleanup)
-        {
+        if let Some(mode) = new_mode {
             write_bolo_env_value("BOLO_LLM_CLEANUP", mode)?;
-            restart_needed = true;
         }
+        let restart_needed = new_key.is_some() || new_mode.is_some();
         if let Some(microphone) = microphone {
             let descriptors = cached_microphone_snapshot().descriptors;
             match normalize_microphone_value(microphone, &descriptors) {
@@ -6435,6 +6578,7 @@ impl Config {
         {
             "off" => CleanupMode::Off,
             "on" => CleanupMode::On,
+            "grammar" => CleanupMode::Grammar,
             _ => CleanupMode::Auto,
         };
         let hotkey = load_env_value("BOLO_HOTKEY").unwrap_or_else(|| String::from("right_option"));
@@ -6510,20 +6654,36 @@ impl Config {
         Ok(config)
     }
 
-    /// First API key the resolved pipeline requires but cannot find. Every
-    /// cloud path Bolo can reach (batch, streaming, fallback) is
-    /// Telnyx-hosted, so `TELNYX_API_KEY` is the only key the pipeline
-    /// itself requires; the xAI key is reported only while an `SttFallback::Xai`
-    /// rung is configured.
+    // The setup window saves the first key after Config::load. Practice
+    // dictation runs before that window closes and the supervisor restarts.
+    fn resolved_telnyx_key(&self) -> Option<String> {
+        if self.local_stt == LocalSttMode::On {
+            return None;
+        }
+        self.telnyx_api_key
+            .clone()
+            .or_else(|| read_key_value_file(&home_path(".bolo/env"), "TELNYX_API_KEY"))
+    }
+
     fn missing_required_key(&self) -> Option<&'static str> {
-        self.missing_required_key_with(load_env_value("XAI_API_KEY").as_deref())
+        self.missing_required_key_with(
+            self.resolved_telnyx_key().as_deref(),
+            load_env_value("XAI_API_KEY").as_deref(),
+        )
     }
 
     /// Core of `missing_required_key` with the resolved provider keys passed
     /// in, so key-presence logic can be tested without touching the
     /// environment.
-    fn missing_required_key_with(&self, xai_key: Option<&str>) -> Option<&'static str> {
-        if self.telnyx_api_key.is_none() {
+    fn missing_required_key_with(
+        &self,
+        telnyx_key: Option<&str>,
+        xai_key: Option<&str>,
+    ) -> Option<&'static str> {
+        if self.local_stt == LocalSttMode::On {
+            return None;
+        }
+        if telnyx_key.is_none() {
             return Some("TELNYX_API_KEY");
         }
         if self
@@ -6537,12 +6697,19 @@ impl Config {
         None
     }
 
-    /// Resolved LLM target for cleanup and rewrite calls: which OpenAI-shaped
-    /// endpoint to hit, which key authenticates it, whether the key needs a
-    /// Bearer prefix, and whether the endpoint understands the Telnyx-only
-    /// `enable_thinking` flag. Precedence: `LITELLM_BASE` override, then the
-    /// legacy Telnyx inference endpoint while a Telnyx key exists.
+    fn active_streaming_provider(&self) -> Option<StreamingProvider> {
+        if self.local_stt == LocalSttMode::On {
+            None
+        } else {
+            self.streaming_stt
+        }
+    }
+
+    /// All three text operations share the same offline boundary.
     fn llm_endpoint(&self) -> Option<LlmEndpoint> {
+        if self.local_stt == LocalSttMode::On {
+            return None;
+        }
         if let Some(base) = self.litellm_base.as_ref() {
             let trimmed = base.trim_end_matches('/');
             let url = if trimmed.ends_with("/v1") {
@@ -6553,17 +6720,11 @@ impl Config {
             return Some(LlmEndpoint {
                 url,
                 key: self.litellm_key.clone().filter(|key| !key.is_empty()),
-                bearer: true,
-                legacy_qwen: false,
             });
         }
-        // The Telnyx inference endpoint is only a fallback while a Telnyx key
-        // exists; without any OpenAI-compatible endpoint, LLM cleanup is off.
-        self.telnyx_api_key.as_ref().map(|key| LlmEndpoint {
+        self.resolved_telnyx_key().map(|key| LlmEndpoint {
             url: String::from(TELNYX_LLM_ENDPOINT),
-            key: Some(key.clone()),
-            bearer: true,
-            legacy_qwen: true,
+            key: Some(key),
         })
     }
 
@@ -6574,7 +6735,7 @@ impl Config {
         if self.litellm_base.is_some() {
             String::from("Kimi-K2.5")
         } else {
-            String::from("Qwen/Qwen3-235B-A22B")
+            String::from("Qwen/Qwen3.8-27B")
         }
     }
 }
@@ -6602,13 +6763,6 @@ impl SttFallback {
 }
 
 impl StreamingProvider {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::AssemblyAi => "telnyx_assemblyai",
-            Self::Deepgram => "telnyx_deepgram",
-        }
-    }
-
     const fn required_key_name(self) -> &'static str {
         match self {
             Self::AssemblyAi | Self::Deepgram => "TELNYX_API_KEY",
@@ -6852,29 +7006,29 @@ impl MicrophoneCatalog {
         state.in_flight = true;
         drop(state);
         let discovery = Arc::clone(&self.discovery);
-        let state = Arc::clone(&self.state);
+        let shared = Arc::clone(&self.state);
         match std::thread::Builder::new()
             .name(String::from("bolo-microphone-catalog"))
             .spawn(move || {
                 let discovered = discovery();
-                if let Ok(mut state) = state.lock() {
+                if let Ok(mut catalog) = shared.lock() {
                     match discovered {
                         Ok(mut snapshot) => {
                             snapshot.ready = true;
-                            state.snapshot = snapshot;
+                            catalog.snapshot = snapshot;
                         }
                         Err(error) => {
-                            warn!("microphone scan failed; keeping previous devices: {error}")
+                            warn!("microphone scan failed; keeping previous devices: {error}");
                         }
                     }
-                    state.in_flight = false;
+                    catalog.in_flight = false;
                 }
             }) {
             Ok(handle) => Some(handle),
             Err(error) => {
                 warn!("microphone scan could not start: {error}");
-                if let Ok(mut state) = self.state.lock() {
-                    state.in_flight = false;
+                if let Ok(mut catalog) = self.state.lock() {
+                    catalog.in_flight = false;
                 }
                 None
             }
@@ -6946,7 +7100,7 @@ fn default_input_device_id() -> Option<String> {
 
 /// Decide which enumerated device a saved selection points at.
 ///
-/// Priority order, matching the OpenSuperWhisper reliability model:
+/// Priority order, matching the `OpenSuperWhisper` reliability model:
 /// 1. A saved UID wins when it is present among the devices. The device
 ///    display name is never consulted here, so a re-enumerated or
 ///    same-named different device can never silently bind.
@@ -7128,12 +7282,9 @@ fn descriptor_matches_default_or_legacy(
     _default_id: Option<&str>,
     descriptors: &[MicrophoneDescriptor],
 ) -> bool {
-    match selected_name {
-        Some(name) => {
-            match_legacy_name(name, descriptors).is_some_and(|resolved| resolved == *descriptor)
-        }
-        None => false,
-    }
+    selected_name
+        .and_then(|name| match_legacy_name(name, descriptors))
+        .is_some_and(|resolved| resolved == *descriptor)
 }
 
 fn device_name(device: &cpal::Device) -> String {
@@ -7152,13 +7303,13 @@ fn human_readable_hotkey(hotkey: &str) -> String {
         "fn" => String::from("Fn"),
         _ => {
             let mut chars = hotkey.chars();
-            match chars.next() {
-                Some(first) => {
+            chars.next().map_or_else(
+                || hotkey.to_owned(),
+                |first| {
                     let rest: String = chars.collect();
                     format!("{}{rest}", first.to_ascii_uppercase())
-                }
-                None => hotkey.to_owned(),
-            }
+                },
+            )
         }
     }
 }
@@ -7168,6 +7319,10 @@ fn human_readable_hotkey(hotkey: &str) -> String {
 /// a glance, separators group the menu into: everyday dictation actions,
 /// review surfaces, input choices, app info, and secondary actions nested
 /// under "More..." so the top level stays short.
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep menu construction in display order"
+)]
 fn create_tray_ui(app: &App) -> Result<TrayUi, AppError> {
     let tray_menu = Menu::new();
     let append_separator = |menu: &Menu| -> Result<(), AppError> {
@@ -7374,15 +7529,17 @@ fn create_tray_ui(app: &App) -> Result<TrayUi, AppError> {
         microphone_placeholder = Some(empty_item);
     } else {
         for (index, descriptor) in descriptors.iter().enumerate() {
-            let checked = match selected_microphone_id.as_deref() {
-                Some(id) => descriptor.id.as_deref() == Some(id),
-                None => descriptor_matches_default_or_legacy(
-                    descriptor,
-                    selected_microphone_name.as_deref(),
-                    default_id.as_deref(),
-                    &descriptors,
-                ),
-            };
+            let checked = selected_microphone_id.as_deref().map_or_else(
+                || {
+                    descriptor_matches_default_or_legacy(
+                        descriptor,
+                        selected_microphone_name.as_deref(),
+                        default_id.as_deref(),
+                        &descriptors,
+                    )
+                },
+                |id| descriptor.id.as_deref() == Some(id),
+            );
             let item = CheckMenuItem::with_id(
                 MenuId::new(format!("microphone:{}", mic_choice_value(descriptor))),
                 labels
@@ -7452,9 +7609,13 @@ fn create_tray_ui(app: &App) -> Result<TrayUi, AppError> {
     Ok(ui)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one dispatcher maps menu IDs to actions"
+)]
 fn handle_menu_event(
     app: &Arc<App>,
-    tray_ui: &mut TrayUi,
+    tray_ui: &TrayUi,
     event: &MenuEvent,
     control_flow: &mut ControlFlow,
 ) {
@@ -7670,15 +7831,17 @@ fn refresh_microphone_menu(app: &App, tray_ui: &mut TrayUi) {
     let selected_name = app.selected_microphone().ok().flatten();
     let default_id = snapshot.default_id.as_deref();
     for (index, descriptor) in descriptors.iter().enumerate() {
-        let checked = match selected_id {
-            Some(id) => descriptor.id.as_deref() == Some(id),
-            None => descriptor_matches_default_or_legacy(
-                descriptor,
-                selected_name.as_deref(),
-                default_id,
-                &descriptors,
-            ),
-        };
+        let checked = selected_id.map_or_else(
+            || {
+                descriptor_matches_default_or_legacy(
+                    descriptor,
+                    selected_name.as_deref(),
+                    default_id,
+                    &descriptors,
+                )
+            },
+            |id| descriptor.id.as_deref() == Some(id),
+        );
         let label = labels
             .get(index)
             .cloned()
@@ -7790,7 +7953,10 @@ fn rewrite_selected_from_menu(app: Arc<App>) {
     let join_handle = std::thread::Builder::new()
         .name(String::from("bolo-rewrite-selected"))
         .spawn(move || {
-            if let Err(error) = app.rewrite_selected_text(None) {
+            let Ok(generation) = app.lock_state().map(|s| s.generation) else {
+                return;
+            };
+            if let Err(error) = app.rewrite_selected_text(None, generation) {
                 warn!("rewrite selected text failed: {error}");
                 show_notification(
                     "Bolo Rewrite Failed",
@@ -7803,7 +7969,6 @@ fn rewrite_selected_from_menu(app: Arc<App>) {
     }
 }
 
-#[allow(clippy::exit)]
 fn check_for_updates_from_menu(app: &Arc<App>) {
     if bundle_mode() {
         // The bundle has no git checkout; the GitHub releases check is the
@@ -7841,8 +8006,7 @@ fn check_for_updates_from_menu(app: &Arc<App>) {
                 info!("Bolo update installed, restarting runtime");
                 show_notification("Bolo Updated", "Restarting Bolo now.");
                 std::thread::sleep(Duration::from_millis(300));
-                quiet_audio::restore_before_exit();
-                std::process::exit(UPDATE_RESTART_EXIT_CODE);
+                exit_runtime(UPDATE_RESTART_EXIT_CODE);
             }
             Ok(UpdateOutcome::Current) => {
                 info!("Bolo update check: already current");
@@ -7994,7 +8158,7 @@ enum QwenModelMenuState {
     Ready,
     /// No usable snapshot in the cache.
     Missing,
-    /// A menu-triggered snapshot_download is running right now.
+    /// A menu-triggered `snapshot_download` is running right now.
     Downloading,
 }
 
@@ -8025,7 +8189,7 @@ fn qwen_model_menu_label_for(state: QwenModelMenuState) -> String {
 /// Mirrors [`download_offline_model_from_menu`]: a second click while a
 /// download runs logs and does nothing; a click with the snapshot
 /// already cached logs that instead of re-downloading. The transfer is
-/// the sidecar venv's own huggingface_hub `snapshot_download` (the same
+/// the sidecar venv's own `huggingface_hub` `snapshot_download` (the same
 /// code path the sidecar takes on first use), run on a background
 /// thread because ~1.2 GB does not fit an event-loop click.
 fn download_qwen_model_from_menu(app: &Arc<App>) {
@@ -8442,12 +8606,19 @@ fn onboarding_status_at(path: &Path) -> OnboardingStatus {
 
 /// Resolved streaming mode label, shared by the health notification and the
 /// status window.
-const fn streaming_status_label(streaming: Option<StreamingProvider>) -> &'static str {
-    match streaming {
-        Some(StreamingProvider::AssemblyAi) => "AssemblyAI streaming via Telnyx",
-        Some(StreamingProvider::Deepgram) => "Deepgram streaming via Telnyx",
-        None => "Batch STT",
+fn streaming_status_label(config: &Config) -> String {
+    if config.local_stt == LocalSttMode::On {
+        return String::from("On-device only");
     }
+    config.active_streaming_provider().map_or_else(
+        || String::from("Batch STT"),
+        |provider| {
+            format!(
+                "{} streaming via Telnyx",
+                telnyx_stream_engine_model(provider).0
+            )
+        },
+    )
 }
 
 /// Tappable row action: `kind` drives the window behavior (`open_settings`
@@ -8547,6 +8718,7 @@ struct KeyEntrySpec {
 struct LearnedPairRow {
     misheard: String,
     corrected: String,
+    active: bool,
 }
 
 /// Learning-window spec: the file the window edits (deletions rewrite it),
@@ -8555,6 +8727,7 @@ struct LearnedPairRow {
 #[derive(Debug, Serialize)]
 struct LearningWindowSpec {
     file: String,
+    confirmations: u64,
     hint_welcome: String,
     empty_welcome: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -8608,8 +8781,7 @@ const PROMPT_EDITOR_PROFILES: [(CleanupProfile, &str); 4] = [
 ];
 
 /// Welcome line shown at the top of the learning window when pairs exist.
-const LEARNING_HINT_WELCOME: &str =
-    "Tap a correction to remove it. Bolo stops using it in future dictations.";
+const LEARNING_HINT_WELCOME: &str = "Approve a suggestion or make the same edit twice.";
 
 /// Empty state for the learning window, also used when the file does not
 /// exist yet.
@@ -8619,9 +8791,6 @@ const LEARNING_EMPTY_WELCOME: &str =
 /// Plain line appended to the learning window when the file exists but
 /// cannot be read or parsed.
 const LEARNING_UNREADABLE_LINE: &str = "Could not read the learned-words file.";
-
-/// Row cap for the learning window; the most recent pairs win.
-const LEARNING_WINDOW_ROWS: usize = 20;
 
 /// Whether Bolo is running as the distributed `Bolo.app` bundle. The
 /// launcher inside the bundle sets `BOLO_BUNDLE_MODE=1`; a source checkout
@@ -8925,9 +9094,11 @@ struct DashboardSpec {
     provider: String,
     history_limit: usize,
     history: Vec<DashboardHistoryEntry>,
+    diagnostics: VecDeque<LatencySample>,
     saved_dictations: usize,
     saved_words: usize,
     learned_words_count: usize,
+    suggested_words_count: usize,
     usage: DashboardUsage,
 }
 
@@ -8953,7 +9124,7 @@ struct DashboardUsage {
 }
 
 impl DashboardUsage {
-    fn from_counters(counters: UsageCounters) -> Self {
+    const fn from_counters(counters: UsageCounters) -> Self {
         Self {
             dictations: counters.dictations,
             words: counters.words,
@@ -8990,7 +9161,7 @@ struct DashboardRequestLine {
 }
 
 /// Parse one dashboard stdout line into its raw request. Anything that is not
-/// a well-formed dashboard_action object is rejected; a reply the frontend
+/// a well-formed `dashboard_action` object is rejected; a reply the frontend
 /// cannot parse is better than a half-guessed request.
 fn parse_dashboard_request_line(line: &str) -> Option<DashboardRequestLine> {
     let value: serde_json::Value = serde_json::from_str(line).ok()?;
@@ -9017,7 +9188,7 @@ fn parse_dashboard_request_line(line: &str) -> Option<DashboardRequestLine> {
 /// Turn a raw request into a typed action, validating every settings value
 /// BEFORE any persistence happens. The hotkey must be one the hotkey helper
 /// supports, the microphone must be a real current input device or "default",
-/// and the cleanup mode must be one of the three enum values.
+/// and the cleanup mode must be supported.
 fn typed_dashboard_action(
     request: &DashboardRequestLine,
     microphones: &[String],
@@ -9051,9 +9222,11 @@ fn typed_dashboard_action(
                 }
             }
             if let Some(mode) = request.cleanup_mode.as_deref()
-                && !matches!(mode, "auto" | "on" | "off")
+                && !matches!(mode, "auto" | "on" | "off" | "grammar")
             {
-                return Err(String::from("Cleanup mode must be auto, on, or off."));
+                return Err(String::from(
+                    "Cleanup mode must be auto, on, off, or grammar.",
+                ));
             }
             Ok(DashboardAction::SaveSettings {
                 hotkey: request.hotkey.clone(),
@@ -9067,11 +9240,12 @@ fn typed_dashboard_action(
 
 /// The frozen cleanup-mode wire values, matching how `Config::load` reads
 /// `BOLO_LLM_CLEANUP` and how the dashboard renders them.
-fn dashboard_cleanup_mode(mode: CleanupMode) -> &'static str {
+const fn dashboard_cleanup_mode(mode: CleanupMode) -> &'static str {
     match mode {
         CleanupMode::Auto => "auto",
         CleanupMode::On => "on",
         CleanupMode::Off => "off",
+        CleanupMode::Grammar => "grammar",
     }
 }
 
@@ -9092,10 +9266,10 @@ struct DashboardMicChoice {
 
 /// The stable wire value for one device's dropdown row.
 fn mic_choice_value(descriptor: &MicrophoneDescriptor) -> String {
-    match descriptor.id.as_deref() {
-        Some(id) => format!("uid:{id}"),
-        None => format!("name:{}", descriptor.name),
-    }
+    descriptor.id.as_deref().map_or_else(
+        || format!("name:{}", descriptor.name),
+        |id| format!("uid:{id}"),
+    )
 }
 
 /// Dropdown choices for the dashboard, in enumeration order, with an
@@ -9159,7 +9333,7 @@ fn normalize_microphone_value(
 }
 
 /// The trust states map straight onto the frozen wire strings.
-fn dashboard_accessibility_state(trust: AccessibilityTrust) -> &'static str {
+const fn dashboard_accessibility_state(trust: AccessibilityTrust) -> &'static str {
     match trust {
         AccessibilityTrust::Trusted => "ok",
         AccessibilityTrust::Untrusted => "warn",
@@ -9176,13 +9350,13 @@ fn dashboard_provider_label(stt_model: &str) -> String {
         return String::from("Batch STT");
     }
     let mut chars = provider.chars();
-    match chars.next() {
-        Some(first) => {
+    chars.next().map_or_else(
+        || provider.to_owned(),
+        |first| {
             let rest: String = chars.collect();
             format!("{}{rest}", first.to_ascii_uppercase())
-        }
-        None => provider.to_owned(),
-    }
+        },
+    )
 }
 
 /// Assemble the dashboard payload from real runtime facts. Every value is
@@ -9201,7 +9375,9 @@ fn dashboard_payload_with_microphones(
     descriptors: &[MicrophoneDescriptor],
 ) -> Result<String, AppError> {
     let entries = app.history_entries()?;
-    let learned_count = learning_window_pairs(&learned_vocabulary_path()).0.len();
+    let diagnostics = app.lock_state()?.diagnostics.clone();
+    let (pairs, _) = learning_window_pairs(&learned_vocabulary_path());
+    let learned_count = pairs.iter().filter(|pair| pair.active).count();
     let saved_words = entries
         .iter()
         .map(|entry| entry.text.split_whitespace().count())
@@ -9218,27 +9394,30 @@ fn dashboard_payload_with_microphones(
     let mut choices = dashboard_microphone_choices(descriptors);
     let selected_id = app.selected_microphone_id()?;
     let selected_name = app.selected_microphone()?;
-    let microphone = if let Some(id) = selected_id.as_deref() {
-        let value = format!("uid:{id}");
-        if !choices.iter().any(|choice| choice.value == value) {
-            choices.push(DashboardMicChoice {
-                value: value.clone(),
-                label: format!(
-                    "{} (not connected)",
-                    selected_name.as_deref().unwrap_or("Microphone")
-                ),
-            });
-        }
-        value
-    } else {
-        selected_name
-            .as_deref()
-            .and_then(|name| match_legacy_name(name, descriptors))
-            .map_or_else(
-                || String::from("default"),
-                |descriptor| mic_choice_value(&descriptor),
-            )
-    };
+    let microphone = selected_id.as_deref().map_or_else(
+        || {
+            selected_name
+                .as_deref()
+                .and_then(|name| match_legacy_name(name, descriptors))
+                .map_or_else(
+                    || String::from("default"),
+                    |descriptor| mic_choice_value(&descriptor),
+                )
+        },
+        |id| {
+            let value = format!("uid:{id}");
+            if !choices.iter().any(|choice| choice.value == value) {
+                choices.push(DashboardMicChoice {
+                    value: value.clone(),
+                    label: format!(
+                        "{} (not connected)",
+                        selected_name.as_deref().unwrap_or("Microphone")
+                    ),
+                });
+            }
+            value
+        },
+    );
     let accessibility =
         dashboard_accessibility_state(accessibility_trust(&app.config.root_dir, false));
     let usage =
@@ -9255,8 +9434,16 @@ fn dashboard_payload_with_microphones(
             microphone_choices: choices,
             cleanup_mode: dashboard_cleanup_mode(app.config.llm_cleanup),
             accessibility_state: accessibility,
-            provider: dashboard_provider_label(&app.config.stt_model),
+            provider: if app.config.local_stt == LocalSttMode::On {
+                String::from("On-device")
+            } else {
+                app.config.active_streaming_provider().map_or_else(
+                    || dashboard_provider_label(&app.config.stt_model),
+                    |provider| telnyx_stream_engine_model(provider).0,
+                )
+            },
             history_limit: TRANSCRIPT_HISTORY_LIMIT,
+            diagnostics,
             history: entries
                 .iter()
                 .map(|entry| DashboardHistoryEntry {
@@ -9269,6 +9456,7 @@ fn dashboard_payload_with_microphones(
             saved_dictations: entries.len(),
             saved_words,
             learned_words_count: learned_count,
+            suggested_words_count: pairs.len() - learned_count,
             usage,
         },
     };
@@ -9400,8 +9588,7 @@ fn handle_dashboard_action(app: &Arc<App>, action: DashboardAction) -> serde_jso
             let restart_needed = app
                 .dashboard_restart_pending
                 .lock()
-                .map(|pending| *pending)
-                .unwrap_or(false);
+                .is_ok_and(|pending| *pending);
             match dashboard_update_payload(app) {
                 Ok(update) => {
                     let value: serde_json::Value =
@@ -9454,34 +9641,20 @@ fn handle_dashboard_action(app: &Arc<App>, action: DashboardAction) -> serde_jso
                 })
             }
         }
-        DashboardAction::OpenSetup => {
-            app.send_user_event(UserEvent::ShowOnboarding);
-            serde_json::json!({
-                "type": "dashboard_action_reply",
-                "ok": true,
-                "message": "Opened.",
-                "restart_needed": false,
-            })
-        }
-        DashboardAction::OpenLearned => {
-            app.send_user_event(UserEvent::ShowLearned);
-            serde_json::json!({
-                "type": "dashboard_action_reply",
-                "ok": true,
-                "message": "Opened.",
-                "restart_needed": false,
-            })
-        }
-        DashboardAction::OpenPrompts => {
-            app.send_user_event(UserEvent::ShowPrompts);
-            serde_json::json!({
-                "type": "dashboard_action_reply",
-                "ok": true,
-                "message": "Opened.",
-                "restart_needed": false,
-            })
-        }
+        DashboardAction::OpenSetup => open_dashboard_panel(app, UserEvent::ShowOnboarding),
+        DashboardAction::OpenLearned => open_dashboard_panel(app, UserEvent::ShowLearned),
+        DashboardAction::OpenPrompts => open_dashboard_panel(app, UserEvent::ShowPrompts),
     }
+}
+
+fn open_dashboard_panel(app: &App, event: UserEvent) -> serde_json::Value {
+    app.send_user_event(event);
+    serde_json::json!({
+        "type": "dashboard_action_reply",
+        "ok": true,
+        "message": "Opened.",
+        "restart_needed": false,
+    })
 }
 
 fn spawn_app_window(root_dir: &Path, payload: &str) -> Result<AppWindow, AppError> {
@@ -9568,7 +9741,7 @@ fn status_window_payload(app: &App) -> Result<String, AppError> {
         brand: Some(String::from("BOLO")),
         rows: status_rows(
             env!("CARGO_PKG_VERSION"),
-            streaming_status_label(app.config.streaming_stt),
+            &streaming_status_label(&app.config),
             LOG_FILE,
             update.as_ref(),
         ),
@@ -9608,6 +9781,7 @@ fn learning_window_payload_at(learned_path: &Path) -> Result<String, AppError> {
         wizard: None,
         learning: Some(LearningWindowSpec {
             file: learned_path.to_string_lossy().into_owned(),
+            confirmations: LEARNED_MIN_CONFIRMATIONS,
             hint_welcome: String::from(LEARNING_HINT_WELCOME),
             empty_welcome: String::from(LEARNING_EMPTY_WELCOME),
             error,
@@ -9639,7 +9813,10 @@ fn learning_window_pairs(learned_path: &Path) -> (Vec<LearnedPairRow>, Option<St
     };
     // Most recent first: newest last_used, ties by confirmations, then by
     // key so the ordering is deterministic.
-    let mut entries: Vec<(String, LearnedCorrectionEntry)> = file.corrections.into_iter().collect();
+    let mut entries: Vec<_> = sanitize_learned_vocabulary(file)
+        .corrections
+        .into_iter()
+        .collect();
     entries.sort_by(|(left_key, left), (right_key, right)| {
         right
             .last_used
@@ -9649,10 +9826,11 @@ fn learning_window_pairs(learned_path: &Path) -> (Vec<LearnedPairRow>, Option<St
     });
     let pairs = entries
         .into_iter()
-        .take(LEARNING_WINDOW_ROWS)
+        .take(LEARNED_VOCABULARY_CAP)
         .map(|(misheard, entry)| LearnedPairRow {
             misheard,
             corrected: entry.corrected,
+            active: entry.count >= LEARNED_MIN_CONFIRMATIONS,
         })
         .collect();
     (pairs, None)
@@ -9739,7 +9917,7 @@ fn prompts_window_overrides_for_display(
 /// counter survives the moment `active` is taken but the pipeline
 /// thread has not finished yet) each keep the runtime alive. The next
 /// watchdog tick retries once idle.
-fn reload_is_busy(state: &AppState) -> bool {
+const fn reload_is_busy(state: &AppState) -> bool {
     state.active.is_some() || state.post_insert_watch.is_some() || state.processing_jobs > 0
 }
 
@@ -9750,7 +9928,7 @@ fn reload_is_busy(state: &AppState) -> bool {
 /// window is closed. An absent window means not running, so a closed
 /// window frees the gate; a window-probe error reads as running so a
 /// flaky check can never restart Bolo in a loop.
-fn should_exit_for_key_reload(
+const fn should_exit_for_key_reload(
     state: &AppState,
     key_pending: bool,
     key_on_disk: bool,
@@ -9812,7 +9990,7 @@ fn open_onboarding_window(
 /// its own process reading cannot stand in for the paste path; the
 /// reply also tells it whether the runtime needs a restart to pick the
 /// grant up, so a stale toggle never reads as ready.
-fn answer_window_request(app: &App, window_slot: &mut Option<AppWindow>, request: &WindowRequest) {
+fn answer_window_request(app: &App, window_slot: &mut Option<AppWindow>, request: WindowRequest) {
     if request.kind != WindowRequestKind::Onboarding {
         return;
     }
@@ -9992,8 +10170,8 @@ fn tray_icon_image() -> Result<Icon, AppError> {
     let segs: [BrandSegment; 5] = [
         (
             (26.0, 12.0),
-            (26.0, 28.333333),
-            (26.0, 44.666667),
+            (26.0, 28.333_333),
+            (26.0, 44.666_667),
             (26.0, 61.0),
         ),
         ((26.0, 61.0), (26.0, 77.0), (35.0, 86.0), (49.0, 86.0)),
@@ -10009,14 +10187,16 @@ fn tray_icon_image() -> Result<Icon, AppError> {
             for step in 0..=STEPS {
                 let t = f64::from(step) / f64::from(STEPS);
                 let u = 1.0 - t;
-                let x = u * u * u * p0.0
-                    + 3.0 * u * u * t * p1.0
-                    + 3.0 * u * t * t * p2.0
-                    + t * t * t * p3.0;
-                let y = u * u * u * p0.1
-                    + 3.0 * u * u * t * p1.1
-                    + 3.0 * u * t * t * p2.1
-                    + t * t * t * p3.1;
+                let x = (t * t * t).mul_add(
+                    p3.0,
+                    (3.0 * u * t * t)
+                        .mul_add(p2.0, (u * u * u).mul_add(p0.0, 3.0 * u * u * t * p1.0)),
+                );
+                let y = (t * t * t).mul_add(
+                    p3.1,
+                    (3.0 * u * t * t)
+                        .mul_add(p2.1, (u * u * u).mul_add(p0.1, 3.0 * u * u * t * p1.1)),
+                );
                 // Convert from top-down grid to bottom-up image row space.
                 let px = x * scale;
                 let py = (100.0 - y) * scale;
@@ -10026,10 +10206,8 @@ fn tray_icon_image() -> Result<Icon, AppError> {
         })
         .collect();
 
-    let width_i = width as i32;
-    let height_i = height as i32;
-    for y in 0..height_i {
-        for x in 0..width_i {
+    for y in 0..height {
+        for x in 0..width {
             let cx = f64::from(x) + 0.5;
             let cy = f64::from(y) + 0.5;
             let mut hit = false;
@@ -10058,8 +10236,8 @@ fn tray_icon_image() -> Result<Icon, AppError> {
             }
 
             if hit {
-                let flipped_y = height_i - 1 - y;
-                let idx = ((flipped_y * width_i + x) * 4) as usize;
+                let flipped_y = height - 1 - y;
+                let idx = ((flipped_y * width + x) * 4) as usize;
                 rgba[idx + 3] = 255;
             }
         }
@@ -10071,41 +10249,49 @@ fn tray_icon_image() -> Result<Icon, AppError> {
 fn point_segment_distance(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
     let dx = bx - ax;
     let dy = by - ay;
-    let len2 = dx * dx + dy * dy;
+    let len2 = dx.mul_add(dx, dy * dy);
     if len2 <= 0.0 {
         let ex = px - ax;
         let ey = py - ay;
-        return (ex * ex + ey * ey).sqrt();
+        return ex.hypot(ey);
     }
-    let mut t = ((px - ax) * dx + (py - ay) * dy) / len2;
+    let mut t = (px - ax).mul_add(dx, (py - ay) * dy) / len2;
     t = t.clamp(0.0, 1.0);
-    let qx = ax + t * dx;
-    let qy = ay + t * dy;
+    let qx = t.mul_add(dx, ax);
+    let qy = t.mul_add(dy, ay);
     let ex = px - qx;
     let ey = py - qy;
-    (ex * ex + ey * ey).sqrt()
+    ex.hypot(ey)
 }
 
-fn inside_rounded_rect(px: f64, py: f64, x: f64, y: f64, w: f64, h: f64, radius: f64) -> bool {
-    if px < x || px >= x + w || py < y || py >= y + h {
+fn inside_rounded_rect(
+    px: f64,
+    py: f64,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    radius: f64,
+) -> bool {
+    if px < x || px >= x + width || py < y || py >= y + height {
         return false;
     }
-    let r = radius.min(w / 2.0).min(h / 2.0);
+    let r = radius.min(width / 2.0).min(height / 2.0);
     let corners = [
         (x + r, y + r),
-        (x + w - r, y + r),
-        (x + r, y + h - r),
-        (x + w - r, y + h - r),
+        (x + width - r, y + r),
+        (x + r, y + height - r),
+        (x + width - r, y + height - r),
     ];
     for (cx, cy) in corners {
-        let on_left = cx <= x + w / 2.0;
-        let on_top = cy <= y + h / 2.0;
+        let on_left = cx <= x + width / 2.0;
+        let on_top = cy <= y + height / 2.0;
         let in_corner_x = (on_left && px < cx) || (!on_left && px > cx);
         let in_corner_y = (on_top && py < cy) || (!on_top && py > cy);
         if in_corner_x && in_corner_y {
             let dx = px - cx;
             let dy = py - cy;
-            if dx * dx + dy * dy > r * r {
+            if dx.mul_add(dx, dy * dy) > r * r {
                 return false;
             }
         }
@@ -10372,7 +10558,7 @@ impl AudioHub {
 /// runs the offline ladder over the whole clip, and that result wins.
 ///
 /// The worker never touches the master capture buffer's mutex: it owns
-/// one dedicated AudioHub sink, so the audio callback pays only the
+/// one dedicated `AudioHub` sink, so the audio callback pays only the
 /// sink push it already pays for streaming. Termination is
 /// sink-driven: release drops the stream and the hub, the sink channel
 /// closes, and the worker's next tick observes EOF and exits, which
@@ -10383,6 +10569,39 @@ struct OfflinePreview {
     /// Detached like the streaming thread: bounded by the hub sink's
     /// lifetime, not by this handle.
     _thread: JoinHandle<()>,
+}
+
+fn sidecar_clip(
+    samples: &[i16],
+    sample_rate: u32,
+    engine: &str,
+    temp_path: fn() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let Some(samples_16k) =
+        resample::resample_i16(samples, sample_rate, local_whisper::WHISPER_SAMPLE_RATE)
+    else {
+        warn!(
+            "[stt] local_{engine}_resample_unavailable {}",
+            serde_json::json!({"sample_rate": sample_rate})
+        );
+        return None;
+    };
+    let Ok(wav) = wav_bytes(&samples_16k, local_whisper::WHISPER_SAMPLE_RATE) else {
+        warn!("[stt] local_{engine}_wav_encode_failed");
+        return None;
+    };
+    let Some(wav_path) = temp_path() else {
+        warn!("[stt] local_{engine}_temp_path_unavailable");
+        return None;
+    };
+    if let Err(error) = fs::write(&wav_path, &wav) {
+        warn!(
+            "[stt] local_{engine}_temp_write_failed {}",
+            serde_json::json!({"error": error.to_string()})
+        );
+        return None;
+    }
+    Some(wav_path)
 }
 
 /// One preview round-trip through the managed sidecar: write the
@@ -10406,16 +10625,7 @@ fn offline_preview_round_trip(root_dir: &Path, samples: &[i16]) -> Result<String
     if let Err(error) = fs::remove_file(&wav_path) {
         warn!("[stt] offline_preview_temp_cleanup_failed: {error}");
     }
-    match outcome {
-        // An empty answer is silence, not a failure: the pill keeps its
-        // previous line and the next tick runs anyway.
-        Ok(text) => Ok(text),
-        Err(_) => {
-            // `transcribe_wav` already logged its own failure reason;
-            // stopping the worker is the decision left to make here.
-            Err(String::from("sidecar round-trip failed"))
-        }
-    }
+    outcome.map_err(|error| error.to_string())
 }
 
 /// Whether a press should run the live offline preview: only an
@@ -10425,7 +10635,7 @@ fn offline_preview_round_trip(root_dir: &Path, samples: &[i16]) -> Result<String
 /// independent of mid-session stream health on purpose: a stream that
 /// dies mid-session is release routing's recovery, not the preview
 /// rung's business.
-fn offline_preview_enabled(local_stt: LocalSttMode, streaming_live: bool) -> bool {
+const fn offline_preview_enabled(local_stt: LocalSttMode, streaming_live: bool) -> bool {
     matches!(local_stt, LocalSttMode::On) && !streaming_live
 }
 
@@ -10468,10 +10678,10 @@ fn preview_text_is_new(previous: Option<&str>, next: &str) -> bool {
 /// round-trip is ever in flight: a slow call delays the next preview
 /// rather than queueing one, matching the bounded-cost contract.
 fn run_offline_preview_worker(
-    root_dir: PathBuf,
+    root_dir: &Path,
     sample_rate: u32,
-    receiver: Receiver<Vec<i16>>,
-    proxy: EventLoopProxy<UserEvent>,
+    receiver: &Receiver<Vec<i16>>,
+    proxy: &EventLoopProxy<UserEvent>,
 ) {
     let window_samples = preview_trailing_window_samples(sample_rate, OFFLINE_PREVIEW_WINDOW);
     let mut tail: Vec<i16> = Vec::with_capacity(window_samples);
@@ -10514,7 +10724,7 @@ fn run_offline_preview_worker(
             );
             return;
         };
-        match offline_preview_round_trip(&root_dir, &samples_16k) {
+        match offline_preview_round_trip(root_dir, &samples_16k) {
             // Silent window: the pill keeps the live line it shows.
             Ok(text) if text.trim().is_empty() => {}
             Ok(text) => {
@@ -10952,6 +11162,11 @@ fn capture_trailing_audio(recording: &ActiveRecording) -> Result<TrailingCapture
     }
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "bounded audio frames fit f64 exactly; round the normalized RMS once at the f32 output"
+)]
 fn frame_rms(samples: &[i16]) -> f32 {
     if samples.is_empty() {
         return 0.0;
@@ -11255,16 +11470,16 @@ fn format_transcript_style(text: &str) -> String {
             continue;
         }
         out.push(c);
-        let next_is_word = next.is_some_and(|n| n.is_alphanumeric());
+        let next_is_word = next.is_some_and(char::is_alphanumeric);
         if !next_is_word {
             continue;
         }
-        let prev_is_digit = prev.is_some_and(|p| p.is_numeric());
-        let next_is_digit = next.is_some_and(|n| n.is_numeric());
+        let prev_is_digit = prev.is_some_and(char::is_numeric);
+        let next_is_digit = next.is_some_and(char::is_numeric);
         match c {
             // An intra-token period belongs to the token ("google.com",
             // "3.14", "U.S.A"): never split it.
-            '.' if !(prev.is_some_and(|p| p.is_alphanumeric()) && next_is_word) => {
+            '.' if !(prev.is_some_and(char::is_alphanumeric) && next_is_word) => {
                 out.push(' ');
             }
             ',' if !(prev_is_digit && next_is_digit) => {
@@ -11337,7 +11552,7 @@ fn lifted_standalone_i(text: &str) -> String {
             .checked_sub(1)
             .is_some_and(|p| chars[p].is_alphanumeric());
         let next = chars.get(idx + 1).copied();
-        let next_alnum = next.is_some_and(|n| n.is_alphanumeric());
+        let next_alnum = next.is_some_and(char::is_alphanumeric);
         let next_is_dot = next == Some('.');
         if !prev_alnum && !next_alnum && !next_is_dot {
             lifted.push('I');
@@ -11611,7 +11826,7 @@ fn english_words() -> &'static HashSet<String> {
 /// ("post" -> "paste", "Linda" -> "Linear"), an acronym ("API" -> "Vapi",
 /// 76 times), a plural or possessive ("Telnyx's"), or a different opening
 /// sound ("mini" -> "Gemini"). V/W and C/K stay interchangeable so
-/// "wapicon" still reaches "VapiCon".
+/// "wapicon" still reaches "`VapiCon`".
 fn single_word_snap_allowed(spoken: &str, normalized: &str, term: &str) -> bool {
     let letters = spoken
         .chars()
@@ -11832,9 +12047,9 @@ const fn soundex_digit(character: char) -> char {
 fn remove_fillers(text: &str) -> Result<String, AppError> {
     let patterns = [
         (r"(?i)\b(um+|uh+|hmm+|mhm)\b[,.]?\s*", ""),
-        (r"(?i)\byou know[,.]?\s*", ""),
-        (r"(?i)\band all[,.]?\s*$", ""),
-        (r"(?i),?\s*\bright\??\s*$", ""),
+        // Keep literal uses such as "do you know", "turn right" and "one and all".
+        (r"(?i)(^|,\s+)you know,\s+", "$1"),
+        (r"(?i),\s+right\?$", ""),
         (r"([.!?])([A-Z])", "$1 $2"),
         (r" {2,}", " "),
         (r"^\s*[,;]\s*", ""),
@@ -11853,9 +12068,7 @@ fn is_known_no_speech_transcript(text: &str) -> bool {
     let normalized = normalize_for_matching(text);
     matches!(
         normalized.as_str(),
-        "" | "thank you"
-            | "thanks"
-            | "thanks for watching"
+        "" | "thanks for watching"
             | "thank you for watching"
             | "thanks for listening"
             | "thank you for listening"
@@ -11871,8 +12084,6 @@ fn is_known_no_speech_transcript(text: &str) -> bool {
             | "applause"
             | "subtitles by amara org"
             | "transcribed by whisper"
-            | "bye"
-            | "goodbye"
     )
 }
 
@@ -12025,8 +12236,12 @@ fn transcript_log_value(enabled: bool, text: &str) -> serde_json::Value {
 }
 
 fn cleanup_decision(config: &Config, transcript: &str) -> (bool, &'static str) {
+    if config.local_stt == LocalSttMode::On {
+        return (false, "offline");
+    }
     match config.llm_cleanup {
         CleanupMode::Off => (false, "mode_off"),
+        CleanupMode::Grammar => (false, "local_grammar"),
         CleanupMode::On => (true, "mode_on"),
         CleanupMode::Auto => smart_cleanup_decision(transcript),
     }
@@ -12080,7 +12295,7 @@ fn has_terminal_punctuation(transcript: &str) -> bool {
 
 fn cleanup_max_tokens(transcript: &str) -> u16 {
     let word_count = transcript.split_whitespace().count().max(1);
-    ((word_count * 12).clamp(1_200, 3_000)) as u16
+    u16::try_from(word_count.clamp(100, 250) * 12).unwrap_or(3_000)
 }
 
 /// Wrappers a cleanup model puts around an otherwise fine result.
@@ -12358,7 +12573,7 @@ fn prompt_binding_profile(
     None
 }
 
-fn cleanup_profile_label(profile: CleanupProfile) -> &'static str {
+const fn cleanup_profile_label(profile: CleanupProfile) -> &'static str {
     match profile {
         CleanupProfile::Default => "default",
         CleanupProfile::Email => "email",
@@ -13109,6 +13324,17 @@ fn record_learned_correction(
     misheard: &str,
     corrected: &str,
 ) -> Result<(LearnedVocabulary, bool), AppError> {
+    // Coordinate read-modify-write with the AppKit window across atomic renames.
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let lock = File::options()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path.with_extension("json.lock"))?;
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(std::io::Error::from)?;
     let mut file = load_learned_vocabulary(path);
     let is_new_pair = !is_known_pair(&file, misheard, corrected);
     upsert_learned_correction(&mut file, misheard, corrected, unix_time_secs());
@@ -13459,10 +13685,9 @@ fn edit_learning_context_diverged(
     if paste_intact_in_context(pasted_text, before_cursor) {
         return false;
     }
-    match popup_pid {
-        None => true,
-        Some(pid) => context.focused_pid == Some(pid) && !pasted_text.starts_with(before_cursor),
-    }
+    popup_pid.is_none_or(|pid| {
+        context.focused_pid == Some(pid) && !pasted_text.starts_with(before_cursor)
+    })
 }
 
 fn derive_word_correction(inserted: &str, context_tail: &str) -> CorrectionOutcome {
@@ -13694,7 +13919,7 @@ fn add_personal_vocabulary_alias(term: &str, alias: &str) -> Result<bool, AppErr
         if alias_values
             .iter()
             .filter_map(serde_json::Value::as_str)
-            .any(|existing| existing.trim().to_ascii_lowercase() == alias_key)
+            .any(|candidate| candidate.trim().to_ascii_lowercase() == alias_key)
         {
             return Ok(false);
         }
@@ -13899,6 +14124,14 @@ fn read_replacements_file(path: &Path) -> Result<Vec<TextReplacement>, AppError>
 
 /// Remove a key from `~/.bolo/env`, used when the user returns to the
 /// system default microphone so no stale stable ID survives the choice.
+#[cfg_attr(
+    test,
+    expect(
+        clippy::unnecessary_wraps,
+        clippy::missing_const_for_fn,
+        reason = "the test stub skips writes but must share the fallible production signature"
+    )
+)]
 fn remove_bolo_env_value(name: &str) -> Result<(), AppError> {
     #[cfg(test)]
     {
@@ -14006,7 +14239,7 @@ fn read_transcript_history_file(path: &Path) -> Result<Vec<TranscriptHistoryEntr
     Ok(sanitize_transcript_history(
         legacy
             .into_iter()
-            .map(|text| TranscriptHistoryEntry::new(&text, &text))
+            .map(|line| TranscriptHistoryEntry::new(&line, &line))
             .collect(),
     ))
 }
@@ -14123,6 +14356,14 @@ fn read_shell_export(path: &Path, name: &str) -> Option<String> {
     None
 }
 
+#[cfg_attr(
+    test,
+    expect(
+        clippy::unnecessary_wraps,
+        clippy::missing_const_for_fn,
+        reason = "the test stub skips writes but must share the fallible production signature"
+    )
+)]
 fn write_bolo_env_value(name: &str, value: &str) -> Result<(), AppError> {
     #[cfg(test)]
     {
@@ -14152,7 +14393,7 @@ fn write_bolo_env_value_at(path: &Path, name: &str, value: &str) -> Result<(), A
     for line in &mut lines {
         let trimmed = line.trim_start();
         if trimmed.starts_with(&prefix) {
-            *line = replacement.clone();
+            line.clone_from(&replacement);
             updated = true;
         }
     }
@@ -14853,6 +15094,26 @@ fn paste_text(root_dir: &Path, text: &str) -> Result<(), AppError> {
     paste_text_with_plain_clipboard(text)
 }
 
+// Accessibility can identify a process even when an app hides its text.
+// Keep the unknown-target fallback for apps without an accessibility tree.
+fn target_changed(
+    press: Option<&AccessibilityContext>,
+    now: Option<&AccessibilityContext>,
+) -> bool {
+    let Some(press) = press else {
+        return now.is_some_and(|context| context.writable == Some(false));
+    };
+    let Some(now) = now else {
+        return !press.bundle_id.is_empty() || press.focused_pid.is_some();
+    };
+    (!press.bundle_id.is_empty() && press.bundle_id != now.bundle_id)
+        || (press.bundle_id.is_empty()
+            && !press.app_name.is_empty()
+            && press.app_name != now.app_name)
+        || matches!((press.focused_pid, now.focused_pid), (Some(a), Some(b)) if a != b)
+        || (now.writable == Some(false) && press.writable != Some(false))
+}
+
 /// Why a ready transcript skips the live Cmd+V insert and goes to the
 /// manual-copy popup instead: `None` keeps the insert. The only verdict
 /// that diverts is a press-time context that positively read
@@ -15261,13 +15522,14 @@ fn paste_text_with_plain_clipboard(text: &str) -> Result<(), AppError> {
     let paste_result =
         run_osascript("tell application \"System Events\" to keystroke \"v\" using command down");
     std::thread::sleep(Duration::from_millis(50));
-    let restore_result = if let Some(previous) = previous {
-        clipboard
-            .set_text(previous)
-            .map_err(|error| AppError::Clipboard(error.to_string()))
-    } else {
-        Ok(())
-    };
+    let restore_result = previous.map_or_else(
+        || Ok(()),
+        |previous| {
+            clipboard
+                .set_text(previous)
+                .map_err(|error| AppError::Clipboard(error.to_string()))
+        },
+    );
     paste_result?;
     restore_result?;
     info!("pasted {} chars", text.chars().count());
@@ -15280,20 +15542,6 @@ fn press_delete() -> Result<(), AppError> {
 
 fn press_return() -> Result<(), AppError> {
     run_osascript("tell application \"System Events\" to key code 36")
-}
-
-fn activate_app_by_bundle_id(bundle_id: &str) {
-    let bundle_id = bundle_id.trim();
-    if bundle_id.is_empty() {
-        return;
-    }
-    let script = format!(
-        "tell application id {} to activate",
-        applescript_string(bundle_id)
-    );
-    if let Err(error) = run_osascript(&script) {
-        warn!("failed to reactivate target app: {error}");
-    }
 }
 
 fn run_osascript(script: &str) -> Result<(), AppError> {
@@ -15473,13 +15721,22 @@ fn exhausted_request_budget(elapsed: Duration) -> bool {
 /// makes that time unrecoverable. Best effort: a failure to save is logged and
 /// never masks the transcription error that got us here.
 fn save_failed_audio(wav: &[u8]) {
+    if !load_bool_env("BOLO_SAVE_FAILED_AUDIO", false) {
+        return;
+    }
     let dir = home_path(".bolo/failed-audio");
     if let Err(error) = fs::create_dir_all(&dir) {
         warn!("[stt] failed_audio_dir_error {error}");
         return;
     }
     let path = dir.join(format!("{}.wav", unix_time_ms()));
-    if let Err(error) = fs::write(&path, wav) {
+    if let Err(error) = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .and_then(|mut file| file.write_all(wav))
+    {
         warn!("[stt] failed_audio_write_error {error}");
         return;
     }
@@ -15579,21 +15836,20 @@ mod tests {
         CleanupPromptEntry, CleanupPromptFile, Config, CorrectionOutcome, DashboardAction,
         DashboardRequestLine, DictationCommandKind, DictationWarmup, EMPTY_RETRY_MIN_DURATION_MS,
         EchoVerdict, EditLearningClaim, InsertMethod, KeyEntrySpec, LEARNING_UNREADABLE_LINE,
-        LEARNING_WINDOW_ROWS, LaunchRequestAction, LearnedPair, LearnedVocabulary, LocalSttMode,
-        LocalWhisperHandle, LockMeta, MicrophoneDescriptor, MicrophoneSelection,
-        ONBOARDING_MARKER_VERSION, OnboardingStatus, OverlayPhase, PreparedText, PromptBinding,
-        STREAMING_DRAIN_MIN, STT_RETRY_SAMPLE_RATE, StreamingConnectionState, StreamingProvider,
-        StreamingRecording, StreamingTranscript, SttFallback, SttResult, TRANSCRIPT_HISTORY_LIMIT,
-        TextReplacement, TranscriptHistoryEntry, UpdateNotice, UpdateOutcome, UsageCounters,
-        WindowRow, WizardSpec, accessibility_fix_detail, aligned_span_score,
-        apply_text_replacements, apply_vocabulary_corrections_with_matches, arbitrate,
-        batch_retry_plan, batch_transcript_after_echo, build_cleanup_user_content,
-        build_rewrite_user_content, build_stt_prompt, canonicalize_known_terms, chunk_samples_for,
-        cleanup_decision, cleanup_max_tokens, cleanup_profile, cleanup_prompt,
-        cleanup_prompt_overrides, cleanup_prompts_path, consume_open_dashboard_request_at,
-        contains_word_verbatim, content_words, dashboard_accessibility_state,
-        dashboard_cleanup_mode, dashboard_payload, dashboard_provider_label,
-        derive_word_correction, downsample_wav_16k_mono, edit_distance,
+        LaunchRequestAction, LearnedPair, LearnedVocabulary, LocalSttMode, LocalWhisperHandle,
+        LockMeta, MicrophoneDescriptor, MicrophoneSelection, ONBOARDING_MARKER_VERSION,
+        OnboardingStatus, OverlayPhase, PreparedText, PromptBinding, STREAMING_DRAIN_MIN,
+        STT_RETRY_SAMPLE_RATE, StreamingConnectionState, StreamingProvider, StreamingRecording,
+        StreamingTranscript, SttFallback, SttResult, TRANSCRIPT_HISTORY_LIMIT, TextReplacement,
+        TranscriptHistoryEntry, UpdateNotice, UpdateOutcome, UsageCounters, WindowRow, WizardSpec,
+        accessibility_fix_detail, aligned_span_score, apply_text_replacements,
+        apply_vocabulary_corrections_with_matches, arbitrate, batch_retry_plan,
+        batch_transcript_after_echo, build_cleanup_user_content, build_rewrite_user_content,
+        build_stt_prompt, canonicalize_known_terms, chunk_samples_for, cleanup_decision,
+        cleanup_max_tokens, cleanup_profile, cleanup_prompt, cleanup_prompt_overrides,
+        cleanup_prompts_path, consume_open_dashboard_request_at, contains_word_verbatim,
+        content_words, dashboard_accessibility_state, dashboard_cleanup_mode, dashboard_payload,
+        dashboard_provider_label, derive_word_correction, downsample_wav_16k_mono, edit_distance,
         edit_learning_context_diverged, empty_retry_engages, empty_transcript_error,
         enforce_learned_vocabulary_cap, fallback_reason_after_trust_recheck, final_refine_choice,
         final_streaming_result_is_ready_elapsed, finalize_accessibility_context,
@@ -15624,7 +15880,7 @@ mod tests {
         upsert_learned_correction, upsert_replacement, verbatim_word_mismatch, version_is_newer,
         wait_for_daemon_reply, wav_bytes, write_bolo_env_value_at, write_learned_vocabulary_file,
     };
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
@@ -15873,15 +16129,15 @@ mod tests {
 
     #[test]
     fn streaming_status_labels_match_health_check_strings() {
-        assert_eq!(streaming_status_label(None), "Batch STT");
+        let mut config = missing_key_config(Some("test"), "model", None, vec![]);
+        assert_eq!(streaming_status_label(&config), "Batch STT");
+        config.streaming_stt = Some(StreamingProvider::AssemblyAi);
         assert_eq!(
-            streaming_status_label(Some(StreamingProvider::AssemblyAi)),
+            streaming_status_label(&config),
             "AssemblyAI streaming via Telnyx"
         );
-        assert_eq!(
-            streaming_status_label(Some(StreamingProvider::Deepgram)),
-            "Deepgram streaming via Telnyx"
-        );
+        config.local_stt = LocalSttMode::On;
+        assert_eq!(streaming_status_label(&config), "On-device only");
     }
 
     #[test]
@@ -16358,9 +16614,44 @@ mod tests {
                 "selected_text": "",
                 "writable": false,
             }))
-            .and_then(|context| context.writable),
+            .and_then(|target| target.writable),
             Some(false)
         );
+    }
+
+    #[test]
+    fn late_result_preserves_newer_paste_and_rejects_stale_cleanup() -> Result<(), AppError> {
+        let app = plain_test_app();
+        app.lock_state()?.generation = 2;
+        app.remember_result("second raw", "second", None)?;
+        app.retain_uninserted("first raw", "first", 1)?;
+        assert_eq!(app.latest_transcript()?.as_deref(), Some("second"));
+        assert_eq!(app.lock_state()?.last_result.as_deref(), Some("second"));
+        assert_eq!(app.history_entries()?[1].text, "first");
+        assert!(!app.replace_latest_history_entry("second", "wrong".into(), 1)?);
+        assert!(app.replace_latest_history_entry("second", "correct".into(), 2)?);
+        Ok(())
+    }
+
+    #[test]
+    fn focus_change_diverts_instead_of_pasting() {
+        let before = AccessibilityContext {
+            bundle_id: "example.editor".into(),
+            focused_pid: Some(123),
+            writable: Some(true),
+            ..AccessibilityContext::default()
+        };
+        let mut after = before.clone();
+        assert!(!super::target_changed(Some(&before), Some(&after)));
+        assert!(super::target_changed(Some(&before), None));
+        after.bundle_id = "example.mail".into();
+        assert!(super::target_changed(Some(&before), Some(&after)));
+        after = before.clone();
+        after.focused_pid = Some(456);
+        assert!(super::target_changed(Some(&before), Some(&after)));
+        after = before.clone();
+        after.writable = Some(false);
+        assert!(super::target_changed(Some(&before), Some(&after)));
     }
 
     #[test]
@@ -16776,11 +17067,11 @@ mod tests {
         assert_eq!(out, "nova-3");
         assert!(matched.is_empty());
         // The full spoken span still corrects.
-        let (out, matched) = apply_vocabulary_corrections_with_matches("nova 3", &vocabulary);
-        assert_eq!(out, "nova-3");
-        // `matched` records the normalized term, which keeps the hyphen as
+        let (spoken, terms) = apply_vocabulary_corrections_with_matches("nova 3", &vocabulary);
+        assert_eq!(spoken, "nova-3");
+        // `matches` records the normalized term, which keeps the hyphen as
         // a space.
-        assert_eq!(matched, vec![String::from("nova 3")]);
+        assert_eq!(terms, vec![String::from("nova 3")]);
     }
 
     #[test]
@@ -16804,9 +17095,9 @@ mod tests {
         assert_eq!(out, "check nova-3 config");
         assert!(!matched.is_empty());
         // A legitimate plural stays untouched.
-        let (out, _) =
+        let (plural, _) =
             apply_vocabulary_corrections_with_matches("review the release notes", &vocabulary);
-        assert_eq!(out, "review the release notes");
+        assert_eq!(plural, "review the release notes");
     }
 
     #[test]
@@ -17313,29 +17604,27 @@ mod tests {
     }
 
     #[test]
-    fn lock_taken_by_other_covers_mine_other_and_missing() {
+    fn lock_taken_by_other_covers_mine_other_and_missing() -> Result<(), AppError> {
         use std::process::Command;
         let dir = env::temp_dir().join(format!("bolo-lock-watch-{}", process::id()));
         drop(fs::remove_dir_all(&dir));
-        let mut sleeper = Command::new("/bin/sleep")
-            .arg("60")
-            .spawn()
-            .expect("spawn holder");
+        let mut sleeper = Command::new("/bin/sleep").arg("60").spawn()?;
         let my_pid = 999_999;
-        fs::create_dir_all(&dir).expect("create lock dir");
+        fs::create_dir_all(&dir)?;
         // Another live instance owns the lock: reported as taken.
-        fs::write(dir.join("pid"), sleeper.id().to_string()).expect("write pid");
+        fs::write(dir.join("pid"), sleeper.id().to_string())?;
         assert_eq!(super::lock_taken_by_other(&dir, my_pid), Some(sleeper.id()));
         // A dead holder is not a takeover: retake, not exit.
-        drop(Command::new("kill").arg(sleeper.id().to_string()).status());
-        drop(sleeper.wait());
+        sleeper.kill()?;
+        let _status = sleeper.wait()?;
         assert_eq!(super::lock_taken_by_other(&dir, my_pid), None);
         // The lock is ours: not taken.
-        fs::write(dir.join("pid"), my_pid.to_string()).expect("write pid");
+        fs::write(dir.join("pid"), my_pid.to_string())?;
         assert_eq!(super::lock_taken_by_other(&dir, my_pid), None);
         // The lock is missing: not a takeover.
         drop(fs::remove_dir_all(&dir));
         assert_eq!(super::lock_taken_by_other(&dir, my_pid), None);
+        Ok(())
     }
 
     #[test]
@@ -17369,12 +17658,12 @@ mod tests {
         );
         // Same version: today's first-wins rule.
         assert_eq!(
-            arbitrate("1.9.9", Some(holder_newer.clone()), true),
+            arbitrate("1.9.9", Some(holder_newer), true),
             Arbitration::AlreadyRunning
         );
         // The holder is dead: its lock is stale, acquire it.
         assert_eq!(
-            arbitrate("1.9.9", Some(holder_older.clone()), false),
+            arbitrate("1.9.9", Some(holder_older), false),
             Arbitration::Acquire
         );
         // No holder at all: acquire.
@@ -17399,25 +17688,22 @@ mod tests {
     /// older version is terminated and replaced, and a live holder with a
     /// newer version survives while the older binary refuses to start.
     #[test]
-    fn stale_lock_simulation_refuses_older_and_takes_over_newer() {
+    fn stale_lock_simulation_refuses_older_and_takes_over_newer() -> Result<(), AppError> {
         use std::process::Command;
         let dir = env::temp_dir().join(format!("bolo-arbitration-sim-{}", process::id()));
         drop(fs::remove_dir_all(&dir));
 
         // Branch 1: live holder claims v1.9.6; this instance is newer, so
         // it takes over and the stale holder dies.
-        fs::create_dir_all(&dir).expect("create sim lock dir");
-        let mut sleeper = Command::new("/bin/sleep")
-            .arg("60")
-            .spawn()
-            .expect("spawn holder");
-        fs::write(dir.join("pid"), sleeper.id().to_string()).expect("write pid");
-        fs::write(dir.join("version"), "1.9.6").expect("write version");
-        fs::write(dir.join("binary"), "/Applications/Bolo.app").expect("write binary");
-        let lock = AppLock::acquire_at(dir.clone(), "9.9.9").expect("take over the stale lock");
+        fs::create_dir_all(&dir)?;
+        let mut sleeper = Command::new("/bin/sleep").arg("60").spawn()?;
+        fs::write(dir.join("pid"), sleeper.id().to_string())?;
+        fs::write(dir.join("version"), "1.9.6")?;
+        fs::write(dir.join("binary"), "/Applications/Bolo.app")?;
+        let lock = AppLock::acquire_at(dir.clone(), "9.9.9")?;
         // The takeover SIGTERMs the holder; wait() reaps the child, which
         // is what makes `kill -0` report it gone afterward.
-        let _status = sleeper.wait().expect("reap the terminated holder");
+        let _status = sleeper.wait()?;
         assert!(
             !super::process_is_running(sleeper.id()),
             "the stale holder should be terminated by the takeover"
@@ -17431,13 +17717,10 @@ mod tests {
         // Branch 2: live holder claims v99.0.0; this older instance refuses
         // with OlderInstanceRunning and the holder survives untouched.
         drop(fs::remove_dir_all(&dir));
-        fs::create_dir_all(&dir).expect("recreate sim lock dir");
-        let newer = Command::new("/bin/sleep")
-            .arg("60")
-            .spawn()
-            .expect("spawn newer holder");
-        fs::write(dir.join("pid"), newer.id().to_string()).expect("write pid");
-        fs::write(dir.join("version"), "99.0.0").expect("write version");
+        fs::create_dir_all(&dir)?;
+        let mut newer = Command::new("/bin/sleep").arg("60").spawn()?;
+        fs::write(dir.join("pid"), newer.id().to_string())?;
+        fs::write(dir.join("version"), "99.0.0")?;
         let refused = AppLock::acquire_at(dir.clone(), "9.9.9");
         assert!(
             matches!(
@@ -17451,8 +17734,10 @@ mod tests {
             "the newer holder must survive the refusal"
         );
         // Cleanup: release the simulated holder and its lock.
-        drop(Command::new("kill").arg(newer.id().to_string()).status());
+        newer.kill()?;
+        let _newer_status = newer.wait()?;
         drop(fs::remove_dir_all(&dir));
+        Ok(())
     }
 
     #[test]
@@ -17520,12 +17805,98 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a clean HOME, setup-saved Telnyx key and synthetic 16 kHz mono WAV"]
+    fn live_public_dictation() -> Result<(), AppError> {
+        assert_eq!(
+            env::var("BOLO_SYNTHETIC_TEST").as_deref(),
+            Ok("1"),
+            "use scripts/test-public-dictation.py"
+        );
+        let mut app = App::new()?;
+        // Simulate the still-open wizard: no startup credential, only its saved file.
+        app.config.telnyx_api_key = None;
+        assert!(app.config.litellm_base.is_none() && app.config.litellm_key.is_none());
+        assert!(app.config.missing_required_key().is_none());
+        let wav = fs::read(super::home_path("sample.wav"))?;
+        let audio = super::parse_wav_pcm16(&wav)
+            .ok_or_else(|| AppError::AudioStream("invalid WAV".into()))?;
+        assert_eq!((audio.channels, audio.sample_rate), (1, 16_000));
+        let hub = Arc::new(AudioHub::new(std::time::Instant::now()));
+        let stream = app
+            .start_streaming_recording(&hub, audio.sample_rate)
+            .ok_or_else(|| AppError::Transcription("missing stream".into()))?;
+        hub.seal();
+        for chunk in audio.samples.chunks(320) {
+            hub.on_audio(chunk);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        drop(hub);
+        let result = stream
+            .finish()
+            .ok_or_else(|| AppError::Transcription("empty stream".into()))?;
+        let warmup = DictationWarmup::default();
+        *warmup
+            .accessibility_context
+            .lock()
+            .map_err(|e| AppError::PoisonedMutex(e.to_string()))? = super::WarmupValue::Ready(None);
+        let cleaned = app.cleanup_transcript(&result.text, &warmup)?;
+        let verified = app.verify_streaming_transcript(&wav)?;
+        let batch = app.transcribe(&wav, &warmup)?;
+        for text in [result.text, cleaned, verified, batch.text] {
+            assert!(
+                text.to_lowercase().contains("friday"),
+                "expected the last word of the synthetic phrase"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn public_dictation_uses_one_telnyx_key() -> Result<(), AppError> {
+        let config = missing_key_config(
+            Some("public-test-key"),
+            "openai/whisper-large-v3-turbo",
+            streaming_provider_from_config(None),
+            super::default_stt_fallbacks(),
+        );
+        assert_eq!(config.missing_required_key(), None);
+        let endpoint = config
+            .llm_endpoint()
+            .ok_or(AppError::MissingConfig("TELNYX_API_KEY"))?;
+        assert_eq!(
+            endpoint.url,
+            "https://api.telnyx.com/v2/ai/chat/completions"
+        );
+        assert_eq!(endpoint.key.as_deref(), Some("public-test-key"));
+        assert_eq!(config.llm_model(), "Qwen/Qwen3.8-27B");
+        Ok(())
+    }
+
+    #[test]
+    fn offline_dictation_ignores_cloud_configuration() {
+        let mut config = missing_key_config(
+            None,
+            "unused",
+            streaming_provider_from_config(None),
+            vec![SttFallback::Xai],
+        );
+        config.local_stt = LocalSttMode::On;
+        config.llm_cleanup = CleanupMode::On;
+        assert_eq!(config.missing_required_key_with(None, None), None);
+        config.telnyx_api_key = Some(String::from("test"));
+        config.litellm_base = Some(String::from("http://localhost:4000"));
+        assert!(config.active_streaming_provider().is_none());
+        assert!(config.llm_endpoint().is_none());
+        assert!(!cleanup_decision(&config, "please clean up this transcript now").0);
+    }
+
+    #[test]
     fn missing_required_key_reports_the_first_missing_provider_key() {
         // Every cloud path is Telnyx-hosted now, so the Telnyx key is the
         // one key the pipeline itself requires, streaming or not.
         let batch = missing_key_config(None, "deepgram/nova-3", None, Vec::new());
         assert_eq!(
-            batch.missing_required_key_with(None),
+            batch.missing_required_key_with(None, None),
             Some("TELNYX_API_KEY")
         );
 
@@ -17539,7 +17910,7 @@ mod tests {
                 "openai/whisper-large-v3-turbo",
             ))],
         );
-        assert_eq!(deepgram.missing_required_key_with(None), None);
+        assert_eq!(deepgram.missing_required_key_with(Some("test"), None), None);
 
         // An xAI fallback rung adds its own key requirement.
         let xai_fallback = missing_key_config(
@@ -17549,13 +17920,67 @@ mod tests {
             vec![SttFallback::Xai],
         );
         assert_eq!(
-            xai_fallback.missing_required_key_with(None),
+            xai_fallback.missing_required_key_with(Some("test"), None),
             Some("XAI_API_KEY")
         );
         assert_eq!(
-            xai_fallback.missing_required_key_with(Some("xai-key")),
+            xai_fallback.missing_required_key_with(Some("test"), Some("xai-key")),
             None
         );
+    }
+
+    #[test]
+    fn healthy_stream_skips_verification_unless_requested() {
+        let mut app = plain_test_app();
+        for (refine, duration, should_verify) in
+            [(false, 2, false), (false, 10, true), (true, 2, true)]
+        {
+            app.config.final_refine = refine;
+            let mut called = false;
+            let text = app.select_streaming_outcome(
+                super::StreamingText {
+                    text: "hello world".into(),
+                    source: "final",
+                },
+                std::time::Duration::from_secs(duration),
+                || {
+                    called = true;
+                    Ok("hello world again".into())
+                },
+            );
+            assert_eq!(called, should_verify);
+            assert_eq!(
+                text,
+                if should_verify {
+                    "hello world again"
+                } else {
+                    "hello world"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn shorter_final_replaces_a_stale_partial() {
+        let recording = streaming_recording(
+            StreamingConnectionState::Connected,
+            StreamingTranscript {
+                latest_partial: Some("send on friday friday".into()),
+                ..StreamingTranscript::default()
+            },
+        );
+        let result = Arc::clone(&recording.result);
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            super::update_streaming_transcript(
+                &result,
+                r#"{"transcript":"send on Friday","is_final":true}"#,
+                None,
+            );
+        });
+        let text = recording.finish();
+        assert!(worker.join().is_ok());
+        assert_eq!(text.map(|v| v.text).as_deref(), Some("send on Friday"));
     }
 
     #[test]
@@ -17779,12 +18204,12 @@ mod tests {
         );
         // Exactly at the boundary is included, matching the >= semantics that
         // preserve the hard cap for the strongest tail levels.
-        let mut capture = super::TrailingCapture::new(bar);
-        let mut decision = super::TrailingDecision::KeepListening;
+        let mut strong_capture = super::TrailingCapture::new(bar);
+        let mut strong_decision = super::TrailingDecision::KeepListening;
         for _ in 0..30 {
-            decision = capture.observe(above_boundary * 2.0, step);
+            strong_decision = strong_capture.observe(above_boundary * 2.0, step);
         }
-        assert_eq!(decision, super::TrailingDecision::Stop("cap"));
+        assert_eq!(strong_decision, super::TrailingDecision::Stop("cap"));
     }
 
     #[test]
@@ -17873,20 +18298,23 @@ mod tests {
                 "alternating ambient must stop promptly, waited {waited:?}"
             );
             // A slower 40ms alternation must hit the same bound.
-            let mut capture = super::TrailingCapture::new(bar);
-            let mut decision = super::TrailingDecision::KeepListening;
-            let mut frames = 0;
-            while decision == super::TrailingDecision::KeepListening && frames < 200 {
-                // Two frames low, two frames high: a 40ms flip.
-                let level = if (frames / 2) % 2 == 0 {
+            let mut slow_capture = super::TrailingCapture::new(bar);
+            let mut slow_decision = super::TrailingDecision::KeepListening;
+            let mut slow_frames = 0;
+            while slow_decision == super::TrailingDecision::KeepListening && slow_frames < 200 {
+                // Two frames low, two slow_frames high: a 40ms flip.
+                let level = if (slow_frames / 2) % 2 == 0 {
                     below
                 } else {
                     release
                 };
-                decision = capture.observe(level, frame);
-                frames += 1;
+                slow_decision = slow_capture.observe(level, frame);
+                slow_frames += 1;
             }
-            assert_eq!(decision, super::TrailingDecision::Stop("weak_activity"));
+            assert_eq!(
+                slow_decision,
+                super::TrailingDecision::Stop("weak_activity")
+            );
         }
     }
 
@@ -18810,14 +19238,14 @@ mod tests {
             MicrophoneSelection::Device(mic("Studio Mic", Some("uid-st")))
         );
         // Unique substring resolves too.
-        let selection = resolve_microphone_selection(None, Some("studio"), &devices);
+        let substring = resolve_microphone_selection(None, Some("studio"), &devices);
         assert_eq!(
-            selection,
+            substring,
             MicrophoneSelection::Device(mic("Studio Mic", Some("uid-st")))
         );
         // Ambiguous substring stays default.
-        let selection = resolve_microphone_selection(None, Some("mic"), &devices);
-        assert_eq!(selection, MicrophoneSelection::SystemDefault);
+        let ambiguous = resolve_microphone_selection(None, Some("mic"), &devices);
+        assert_eq!(ambiguous, MicrophoneSelection::SystemDefault);
     }
 
     #[test]
@@ -18939,17 +19367,111 @@ mod tests {
         assert!(text.contains("BOLO_MICROPHONE=\"Studio Mic\""), "{text}");
         // Overwrite keeps exactly one line per key.
         write_bolo_env_value_at(&path, "BOLO_MICROPHONE_ID", "uid-st2")?;
-        let text = fs::read_to_string(&path)?;
-        assert_eq!(text.matches("BOLO_MICROPHONE_ID=").count(), 1, "{text}");
-        assert!(text.contains("uid-st2"), "{text}");
+        let updated = fs::read_to_string(&path)?;
+        assert_eq!(
+            updated.matches("BOLO_MICROPHONE_ID=").count(),
+            1,
+            "{updated}"
+        );
+        assert!(updated.contains("uid-st2"), "{updated}");
         // Clearing System Default removes both keys and keeps others.
         write_bolo_env_value_at(&path, "BOLO_HOTKEY", "right_option")?;
         remove_bolo_env_value_at(&path, "BOLO_MICROPHONE_ID")?;
         remove_bolo_env_value_at(&path, "BOLO_MICROPHONE")?;
-        let text = fs::read_to_string(&path)?;
-        assert!(!text.contains("BOLO_MICROPHONE"), "{text}");
-        assert!(text.contains("BOLO_HOTKEY=\"right_option\""), "{text}");
+        let cleared = fs::read_to_string(&path)?;
+        assert!(!cleared.contains("BOLO_MICROPHONE"), "{cleared}");
+        assert!(
+            cleared.contains("BOLO_HOTKEY=\"right_option\""),
+            "{cleared}"
+        );
         drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostics_measure_release_stages_and_exclude_deferred_time() -> Result<(), AppError> {
+        use std::time::{Duration, Instant};
+
+        let app = plain_test_app();
+        let mut metrics = super::DictationLatencyMetrics::new(
+            &app,
+            1,
+            100,
+            Duration::from_secs(15),
+            Instant::now()
+                .checked_sub(Duration::from_secs(2))
+                .ok_or_else(|| std::io::Error::other("test clock underflow"))?,
+        );
+        metrics.audio_duration = Some(Duration::from_micros(160_700));
+        metrics.stt_duration = Some(Duration::from_micros(428_800));
+        metrics.cleanup_duration = Some(Duration::from_micros(6_800));
+        let row = metrics.sample(Duration::from_millis(810), "pending");
+        assert_eq!(row.recording_ms, 15_000);
+        assert_eq!(row.audio_ms, 160);
+        assert_eq!(row.stt_ms, Some(429));
+        assert_eq!(row.cleanup_ms, Some(7));
+        assert_eq!(row.insert_ms, Some(214));
+        metrics.publish("inserted", "pending");
+        drop(metrics);
+        let mut state = app.lock_state()?;
+        assert_eq!(state.diagnostics.len(), 1);
+        let before = state.diagnostics[0].total_ms;
+        state.finish_background(1, "updated", Duration::from_secs(5));
+        assert_eq!(state.diagnostics[0].total_ms, before);
+        assert_eq!(state.diagnostics[0].background_ms, Some(5000));
+        drop(state);
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostics_keep_failures_and_match_late_results_by_generation() -> Result<(), AppError> {
+        use std::time::{Duration, Instant};
+
+        let app = plain_test_app();
+        for id in [1, 3, 2, 4, 5, 6, 7, 8, 9, 11, 10] {
+            let mut metrics = super::DictationLatencyMetrics::new(
+                &app,
+                id,
+                id * 100,
+                Duration::from_secs(3),
+                Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .ok_or_else(|| std::io::Error::other("test clock underflow"))?,
+            );
+            metrics.route = "recovery";
+            metrics.audio_duration = Some(Duration::from_millis(123));
+            if id == 11 {
+                metrics.outcome = "stt_failed";
+            } else {
+                metrics.stt_duration = Some(Duration::from_millis(200));
+                metrics.cleanup_duration = Some(Duration::from_millis(8));
+                metrics.publish("inserted", "pending");
+            }
+        }
+        app.lock_state()?
+            .finish_background(10, "unchanged", Duration::from_millis(800));
+        app.lock_state()?
+            .finish_background(1, "updated", Duration::from_secs(4));
+        let rows = app.lock_state()?.diagnostics.clone();
+        assert_eq!(rows.len(), TRANSCRIPT_HISTORY_LIMIT);
+        assert_eq!(rows[0].generation, 11);
+        assert_eq!(rows[0].outcome, "stt_failed");
+        assert_eq!(rows[0].stt_ms, Some(rows[0].total_ms - 123));
+        assert_eq!(rows[0].insert_ms, None);
+        assert_eq!(rows[0].cleanup_ms, None);
+        assert_eq!(rows[0].background_ms, None);
+        assert_eq!(rows[1].generation, 10);
+        assert_eq!(rows[1].background_ms, Some(800));
+        let wire: serde_json::Value = serde_json::from_str(&dashboard_payload(&app)?)?;
+        assert_eq!(wire["dashboard"]["diagnostics"][0]["route"], "recovery");
+        assert_eq!(
+            wire["dashboard"]["diagnostics"][1]["background"],
+            "unchanged"
+        );
+        app.clear_transcript_history()?;
+        app.lock_state()?
+            .finish_background(9, "updated", Duration::from_secs(2));
+        assert!(app.lock_state()?.diagnostics.is_empty());
         Ok(())
     }
 
@@ -18978,6 +19500,7 @@ mod tests {
             "provider",
             "history_limit",
             "history",
+            "diagnostics",
             "saved_dictations",
             "saved_words",
             "learned_words_count",
@@ -19040,6 +19563,10 @@ mod tests {
             r#"{"type":"dashboard_action","action":"save_settings","cleanup_mode":"sometimes"}"#,
         )?;
         assert!(typed_dashboard_action(&bad_mode, &microphones).is_err());
+        let grammar = raw(
+            r#"{"type":"dashboard_action","action":"save_settings","cleanup_mode":"grammar"}"#,
+        )?;
+        assert!(typed_dashboard_action(&grammar, &microphones).is_ok());
         let unknown = raw(r#"{"type":"dashboard_action","action":"teleport"}"#)?;
         assert!(typed_dashboard_action(&unknown, &microphones).is_err());
         // The sentinel "default" is a valid microphone choice.
@@ -19088,8 +19615,7 @@ mod tests {
         let pending = app
             .dashboard_restart_pending
             .lock()
-            .map(|pending| *pending)
-            .unwrap_or_default();
+            .is_ok_and(|pending| *pending);
         assert!(!pending, "unchanged save must not set pending restart");
         Ok(())
     }
@@ -19152,6 +19678,81 @@ mod tests {
         let mut path = env::temp_dir();
         path.push(format!("bolo-usage-{}-{id}.json", process::id()));
         path
+    }
+
+    #[test]
+    fn grammar_is_local_and_preserves_explicit_instructions() -> Result<(), AppError> {
+        let mut app = provider_cleanup_test_app(CleanupMode::Grammar);
+        app.config.stt_language = String::from("en-IN");
+        let warmup = DictationWarmup::default();
+        let raw =
+            "she don't want this. did he went to the office today or was he working from home?";
+        let prepared = app.prepare_text(raw, &warmup, None)?;
+        assert_eq!(
+            prepared.text,
+            "She doesn't want this. Did he go to the office today or was he working from home?"
+        );
+        assert!(!prepared.llm_cleanup_ran && !prepared.llm_cleanup_deferred);
+        assert!(prepared.cleanup_input.is_none());
+        assert_eq!(dashboard_cleanup_mode(app.config.llm_cleanup), "grammar");
+        assert_eq!(
+            app.prepare_text("Correct she don't to she does. They has it.", &warmup, None)?
+                .text,
+            "Correct she don't to she does. They has it."
+        );
+        app.config.replacements.push(TextReplacement {
+            spoken: String::from("she don't"),
+            replacement: String::from("Jess doesn't"),
+        });
+        assert_eq!(
+            app.prepare_text("she don't want this.", &warmup, None)?
+                .text,
+            "Jess doesn't want this."
+        );
+        app.config.local_stt = LocalSttMode::On;
+        assert_eq!(
+            app.prepare_text("they has it.", &warmup, None)?.text,
+            "They have it."
+        );
+        app.lock_state()?.selected_language = Some(String::from("auto"));
+        assert_eq!(
+            app.prepare_text("they has it.", &warmup, None)?.text,
+            "They has it."
+        );
+        app.lock_state()?.selected_language = Some(String::from("en-GB"));
+        let terminal = DictationWarmup {
+            accessibility_context: Arc::new(Mutex::new(super::WarmupValue::Ready(Some(
+                AccessibilityContext {
+                    bundle_id: String::from("com.apple.Terminal"),
+                    ..AccessibilityContext::default()
+                },
+            )))),
+            ..DictationWarmup::default()
+        };
+        assert_eq!(
+            app.prepare_text("they has it.", &terminal, None)?.text,
+            "They has it."
+        );
+        app.config.llm_cleanup = CleanupMode::Auto;
+        assert_eq!(
+            app.prepare_text("they has it.", &warmup, None)?.text,
+            "They has it."
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn filler_filter_keeps_meaningful_words() -> Result<(), AppError> {
+        for text in [
+            "Do you know the answer?",
+            "Turn right",
+            "Is this right?",
+            "One and all",
+            "Do you know",
+        ] {
+            assert_eq!(remove_fillers(text)?, text);
+        }
+        Ok(())
     }
 
     #[test]
@@ -19263,6 +19864,7 @@ mod tests {
             state.history.front().map(|entry| entry.raw.as_str()),
             Some("raw dictated text")
         );
+        drop(state);
         Ok(())
     }
 
@@ -19330,122 +19932,36 @@ mod tests {
             Some(true)
         );
         assert_eq!(state.post_insert_watch, None);
+        drop(state);
         Ok(())
     }
 
     #[test]
-    fn latest_transcript_uses_history_before_current_state() {
-        let app = App {
-            config: Config {
-                telnyx_api_key: Some(String::from("test")),
-                llm_cleanup: CleanupMode::Off,
-                litellm_base: None,
-                litellm_key: None,
-                llm_model: None,
-                stt_model: String::from("deepgram/nova-3"),
-                stt_language: String::from("en-US"),
-                streaming_stt: None,
-                stt_fallbacks: Vec::new(),
-                microphone: None,
-                microphone_id: None,
-                replacements: Vec::new(),
-                root_dir: PathBuf::new(),
-                hotkey: String::from("right_option"),
-                paste_last_hotkey: Some(String::from("f19")),
-                preserve_clipboard: true,
-                log_transcripts: false,
-                max_recording_seconds: 30,
-                local_stt: LocalSttMode::Auto,
-                local_model_file: String::from("ggml-small.bin"),
-                local_parakeet: true,
-                local_qwen: true,
-                qwen_model_id: String::from("mlx-community/Qwen3-ASR-0.6B-bf16"),
-                final_refine: true,
-                cleanup_gate: true,
-                final_refine_model: String::from("deepgram/nova-3"),
-            },
-            http: reqwest::blocking::Client::new(),
-            vocabulary: Mutex::new(Vec::new()),
-            vocabulary_aliases: Mutex::new(Vec::new()),
-            learned_aliases: Mutex::new(Vec::new()),
-            learned_vocabulary_mtime: Mutex::new(None),
-            cleanup_prompts: Mutex::new(CleanupPromptCache::default()),
-            latest_release: Mutex::new(None),
-            prompt_bindings: Mutex::new(Vec::new()),
-            copy_prompt: Mutex::new(None),
-            vocabulary_usage: Mutex::new(HashMap::new()),
-            vocabulary_usage_path: temp_vocabulary_usage_path(),
-            state: Mutex::new(AppState {
-                last_result: Some(String::from("current transcript")),
-                history: VecDeque::from([TranscriptHistoryEntry::new(
-                    "raw history transcript",
-                    "history transcript",
-                )]),
-                ..AppState::default()
-            }),
-            usage: Mutex::new(UsageCounters::default()),
-            dashboard_restart_pending: Mutex::new(false),
-            event_proxy: Mutex::new(None),
-            local_whisper: LocalWhisperHandle::default(),
-        };
-
-        let latest = app.latest_transcript().ok().flatten();
-        assert_eq!(latest.as_deref(), Some("history transcript"));
-
-        let history_app = App {
-            config: Config {
-                telnyx_api_key: Some(String::from("test")),
-                llm_cleanup: CleanupMode::Off,
-                litellm_base: None,
-                litellm_key: None,
-                llm_model: None,
-                stt_model: String::from("deepgram/nova-3"),
-                stt_language: String::from("en-US"),
-                streaming_stt: None,
-                stt_fallbacks: Vec::new(),
-                microphone: None,
-                microphone_id: None,
-                replacements: Vec::new(),
-                root_dir: PathBuf::new(),
-                hotkey: String::from("right_option"),
-                paste_last_hotkey: Some(String::from("f19")),
-                preserve_clipboard: true,
-                log_transcripts: false,
-                max_recording_seconds: 30,
-                local_stt: LocalSttMode::Auto,
-                local_model_file: String::from("ggml-small.bin"),
-                local_parakeet: true,
-                local_qwen: true,
-                qwen_model_id: String::from("mlx-community/Qwen3-ASR-0.6B-bf16"),
-                final_refine: true,
-                cleanup_gate: true,
-                final_refine_model: String::from("deepgram/nova-3"),
-            },
-            http: reqwest::blocking::Client::new(),
-            vocabulary: Mutex::new(Vec::new()),
-            vocabulary_aliases: Mutex::new(Vec::new()),
-            learned_aliases: Mutex::new(Vec::new()),
-            learned_vocabulary_mtime: Mutex::new(None),
-            cleanup_prompts: Mutex::new(CleanupPromptCache::default()),
-            latest_release: Mutex::new(None),
-            prompt_bindings: Mutex::new(Vec::new()),
-            copy_prompt: Mutex::new(None),
-            vocabulary_usage: Mutex::new(HashMap::new()),
-            vocabulary_usage_path: temp_vocabulary_usage_path(),
-            state: Mutex::new(AppState {
-                history: VecDeque::from([TranscriptHistoryEntry::new(
-                    "raw history transcript",
-                    "history transcript",
-                )]),
-                ..AppState::default()
-            }),
-            usage: Mutex::new(UsageCounters::default()),
-            dashboard_restart_pending: Mutex::new(false),
-            event_proxy: Mutex::new(None),
-            local_whisper: LocalWhisperHandle::default(),
-        };
-        let latest = history_app.latest_transcript().ok().flatten();
-        assert_eq!(latest.as_deref(), Some("history transcript"));
+    fn latest_transcript_uses_history_before_current_state() -> Result<(), AppError> {
+        let app = plain_test_app();
+        let mut state = app.lock_state()?;
+        state.last_result = Some(String::from("current transcript"));
+        drop(state);
+        assert_eq!(
+            app.latest_transcript()?.as_deref(),
+            Some("current transcript")
+        );
+        app.lock_state()?
+            .history
+            .push_front(TranscriptHistoryEntry::new(
+                "raw history transcript",
+                "history transcript",
+            ));
+        assert_eq!(
+            app.latest_transcript()?.as_deref(),
+            Some("history transcript")
+        );
+        app.lock_state()?.last_result = None;
+        assert_eq!(
+            app.latest_transcript()?.as_deref(),
+            Some("history transcript")
+        );
+        Ok(())
     }
 
     #[test]
@@ -19547,7 +20063,9 @@ mod tests {
     #[test]
     fn drops_known_no_speech_transcripts() {
         assert!(is_known_no_speech_transcript("Thanks for watching."));
-        assert!(is_known_no_speech_transcript("  thank you  "));
+        for phrase in ["  thank you  ", "Thanks!", "Bye.", "Goodbye"] {
+            assert!(!is_known_no_speech_transcript(phrase));
+        }
         assert!(is_known_no_speech_transcript(
             "Don't forget to like and subscribe!"
         ));
@@ -19749,8 +20267,11 @@ mod tests {
 
         // Batch answering with fewer words still wins: the 134-clip harness
         // measured whisper ahead of the stream even in that case (17 vs 8).
-        let (label, text) = final_refine_choice(&streaming, Ok(String::from("hello")));
-        assert_eq!((label, text.as_str()), ("final_refine_selected", "hello"));
+        let (short_label, short) = final_refine_choice(&streaming, Ok(String::from("hello")));
+        assert_eq!(
+            (short_label, short.as_str()),
+            ("final_refine_selected", "hello")
+        );
 
         // Every error path keeps the streaming text untouched, including
         // the 200-empty-on-audible-audio variant that transcribe_with_model
@@ -19763,9 +20284,9 @@ mod tests {
             },
             AppError::Transcription(String::from("boom")),
         ] {
-            let (label, text) = final_refine_choice(&streaming, Err(error));
-            assert_eq!(label, "final_refine_kept_streaming");
-            assert_eq!(text, streaming);
+            let (fallback_label, fallback) = final_refine_choice(&streaming, Err(error));
+            assert_eq!(fallback_label, "final_refine_kept_streaming");
+            assert_eq!(fallback, streaming);
         }
     }
 
@@ -20413,7 +20934,7 @@ mod tests {
     // ==== Mid-session stream death (instant offline recovery) ====
 
     #[test]
-    fn an_error_after_the_handshake_marks_the_death_mid_session() {
+    fn an_error_after_the_handshake_marks_the_death_mid_session() -> Result<(), String> {
         // A stream that connected and then failed release-side errors
         // carries the mid-session flag, so release routes offline
         // instead of betting on a second network call.
@@ -20422,29 +20943,42 @@ mod tests {
 
         set_streaming_error(&result, String::from("websocket read failed"));
 
-        let state = result.lock().unwrap();
+        let state = result.lock().map_err(|error| error.to_string())?;
         assert!(state.stream_died_mid_session);
         assert_eq!(state.error.as_deref(), Some("websocket read failed"));
+        drop(state);
+        Ok(())
     }
 
     #[test]
-    fn handshake_failures_never_read_as_mid_session_death() {
+    fn handshake_failures_never_read_as_mid_session_death() -> Result<(), String> {
         // Never connected: the failure happened before any transcript
         // could exist, which keeps the existing batch fallback.
         let pending = Arc::new(Mutex::new(StreamingTranscript::default()));
         set_streaming_error(&pending, String::from("connect refused"));
-        assert!(!pending.lock().unwrap().stream_died_mid_session);
+        assert!(
+            !pending
+                .lock()
+                .map_err(|error| error.to_string())?
+                .stream_died_mid_session
+        );
 
         // Dead handshake: the wrapper records the error after the state
         // already moved to Dead, which must not reclassify the session.
         let dead = Arc::new(Mutex::new(StreamingTranscript::default()));
         set_streaming_connection(&dead, StreamingConnectionState::Dead);
         set_streaming_error(&dead, String::from("524"));
-        assert!(!dead.lock().unwrap().stream_died_mid_session);
+        assert!(
+            !dead
+                .lock()
+                .map_err(|error| error.to_string())?
+                .stream_died_mid_session
+        );
+        Ok(())
     }
 
     #[test]
-    fn a_clean_mid_session_close_marks_the_death_for_release_routing() {
+    fn a_clean_mid_session_close_marks_the_death_for_release_routing() -> Result<(), String> {
         // A close frame or EOF while capture still feeds audio is the
         // quiet version of the stream dying: no error text arrives, so
         // the marker supplies the reason the release log will show.
@@ -20453,28 +20987,52 @@ mod tests {
 
         mark_stream_died_mid_session(&result, "stream closed by the server mid-session");
 
-        let state = result.lock().unwrap();
+        let state = result.lock().map_err(|error| error.to_string())?;
         assert!(state.stream_died_mid_session);
         assert_eq!(
             state.error.as_deref(),
             Some("stream closed by the server mid-session")
         );
+        drop(state);
+        Ok(())
     }
 
     #[test]
-    fn the_mid_session_marker_ignores_streams_that_never_connected() {
+    fn the_mid_session_marker_ignores_streams_that_never_connected() -> Result<(), String> {
         // Pending and dead handshakes stay unmarked: their release
         // already skips the drain and falls back to batch today.
         let pending = Arc::new(Mutex::new(StreamingTranscript::default()));
         mark_stream_died_mid_session(&pending, "late close frame");
-        assert!(!pending.lock().unwrap().stream_died_mid_session);
-        assert!(pending.lock().unwrap().error.is_none());
+        assert!(
+            !pending
+                .lock()
+                .map_err(|error| error.to_string())?
+                .stream_died_mid_session
+        );
+        assert!(
+            pending
+                .lock()
+                .map_err(|error| error.to_string())?
+                .error
+                .is_none()
+        );
 
         let dead = Arc::new(Mutex::new(StreamingTranscript::default()));
         set_streaming_connection(&dead, StreamingConnectionState::Dead);
         mark_stream_died_mid_session(&dead, "late close frame");
-        assert!(!dead.lock().unwrap().stream_died_mid_session);
-        assert!(dead.lock().unwrap().error.is_none());
+        assert!(
+            !dead
+                .lock()
+                .map_err(|error| error.to_string())?
+                .stream_died_mid_session
+        );
+        assert!(
+            dead.lock()
+                .map_err(|error| error.to_string())?
+                .error
+                .is_none()
+        );
+        Ok(())
     }
 
     #[test]
@@ -21489,7 +22047,7 @@ mod tests {
     }
 
     #[test]
-    fn learn_correction_rejects_common_words_and_fragments() -> Result<(), AppError> {
+    fn learn_correction_rejects_common_words_and_fragments() {
         let app = edit_learning_test_app(Vec::new(), Vec::new(), Vec::new());
         let learned_path = temp_learned_vocabulary_path();
         // The 2026-10-18 purge class: common-word and fragment pairs poison
@@ -21517,7 +22075,6 @@ mod tests {
         assert!(!app.learn_correction(&learned_path, "parakeet sidecar", "parakeet rung"));
         assert!(app.learn_correction(&learned_path, "parakeet sidecar", "parakeet rung"));
         assert_eq!(load_learned_vocabulary(&learned_path).corrections.len(), 1);
-        Ok(())
     }
 
     #[test]
@@ -21618,7 +22175,7 @@ mod tests {
     }
 
     #[test]
-    fn learning_window_payload_lists_recent_pairs_first_capped() -> Result<(), AppError> {
+    fn learning_window_shows_all_pairs_and_confirmation_status() -> Result<(), AppError> {
         let path = temp_learned_vocabulary_path();
         let mut file = LearnedVocabulary::default();
         for index in 0..25u64 {
@@ -21629,6 +22186,7 @@ mod tests {
                 1_000 + index,
             );
         }
+        upsert_learned_correction(&mut file, "zzmisheard24", "zzfix24", 1_025);
         write_learned_vocabulary_file(&path, &file)?;
         let payload =
             serde_json::from_str::<serde_json::Value>(&learning_window_payload_at(&path)?)?;
@@ -21641,9 +22199,11 @@ mod tests {
             .ok_or(AppError::MenuBar(String::from(
                 "learning payload pairs are not a list",
             )))?;
-        assert_eq!(pairs.len(), LEARNING_WINDOW_ROWS);
-        // Most recent first: the newest last_used wins, the oldest pairs
-        // fall off the cap.
+        assert_eq!(pairs.len(), 25);
+        assert_eq!(learning["confirmations"], 2);
+        assert_eq!(pairs[0]["active"], true);
+        assert_eq!(pairs[1]["active"], false);
+        assert_eq!(pairs[24]["misheard"], "zzmisheard00");
         assert_eq!(pairs[0]["misheard"], "zzmisheard24");
         assert_eq!(pairs[0]["corrected"], "zzfix24");
         assert_eq!(pairs[19]["misheard"], "zzmisheard05");

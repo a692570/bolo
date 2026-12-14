@@ -56,7 +56,7 @@ impl RecordingFsm {
     }
 
     /// Applies an event and returns the side effect command for the caller.
-    pub(crate) fn handle(&mut self, event: Event) -> Command {
+    pub(crate) const fn handle(&mut self, event: Event) -> Command {
         let (state, command) = transition(self.state, event);
         self.state = state;
         command

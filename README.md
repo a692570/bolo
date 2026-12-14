@@ -46,7 +46,7 @@ The script builds the universal Rust binary (bootstrapping a private rustup tool
 The install script does the following, in order:
 1. Creates a private Python helper environment at `~/.bolo/venv`
 2. Builds the Rust binary
-3. Checks for an existing Telnyx API key in `~/.codex/.env` or your environment. If none is found, it prompts you and saves the key to `~/.bolo/env`
+3. Uses `TELNYX_API_KEY` from your environment or `~/.bolo/env`. If neither has a key, the installer prompts you and saves it to `~/.bolo/env`.
 4. Registers Bolo as a login item so it starts automatically
 5. Starts Bolo
 
@@ -63,7 +63,7 @@ export BOLO_HOTKEY="right_control"
 
 Bolo needs two macOS permissions in **System Settings > Privacy & Security**:
 
-- **Microphone**: Captures audio only while your hotkey is held. Nothing is saved to disk.
+- **Microphone**: Records during dictation, including a short tail after release. Bolo does not save audio by default.
 - **Accessibility**: Bolo's Python helper pastes text into other apps. Add this managed interpreter:
 
 ```bash
@@ -75,7 +75,7 @@ echo "$HOME/.bolo/venv/bin/python3"
 
 **Step 4: Dictate**
 
-Place your cursor in any text field, hold your hotkey, speak, and release. Text appears at your cursor. Bolo uses the clipboard for paste insertion, then restores the previous clipboard contents by default. Recent transcripts are available from the Bolo menu bar icon when you need to copy one manually.
+Place your cursor in a text field, hold your hotkey, speak, and release. Bolo normally restores the clipboard after pasting. If another dictation starts first or Bolo detects a change of target app, look in Dictations for the earlier text. Bolo saves it there without pasting or running a voice command.
 
 ```bash
 # Restart anytime
@@ -99,13 +99,13 @@ BOLO_AUTO_UPDATE=off
 
 ## Configuration
 
-Bolo's speech pipeline runs entirely on Telnyx-hosted models. Set your Telnyx API key as an environment variable:
+The default cloud setup needs one public Telnyx API key with AI access. Bolo uses it for streaming, batch transcription, cleanup, name repair and rewrites. You do not need separate speech provider keys or a LiteLLM server. Enter the key in setup or set it in your environment:
 
 ```bash
 export TELNYX_API_KEY="your_key_here"
 ```
 
-`TELNYX_API_KEY` is required: every streaming provider, every batch model, and the LLM cleanup fallback below run on it. Add it to your shell profile to persist it, or put it in `~/.bolo/env`. The install script writes prompted keys to `~/.bolo/env`.
+Setup checks the AI model catalog without sending audio. The practice step uses your saved key immediately.
 Bolo reads API keys from the process environment first, then falls back to `~/.bolo/env` and `~/.zshrc`.
 The installer keeps `~/.bolo` private to your macOS account and stores `~/.bolo/env` with owner-only permissions.
 
@@ -183,7 +183,7 @@ export BOLO_QUIET_AUDIO_METHOD="volume"
 
 The volume method leaves output alone when it is muted or already at 10% or lower, and it skips the restore if you change the volume or mute during the dictation, so your own adjustment stands.
 
-Bolo can also transcribe offline through a local whisper.cpp model. The tier trails the whole cloud ladder (`BOLO_LOCAL_STT=auto`, the default): it runs only when streaming and the batch retry both fail or return no words. A streaming session that dies mid-dictation routes release straight to the offline tier: the WebSocket's death is itself the failure signal, so no refine call or batch attempt runs, and the overlay shows a "Recovered offline" note while the local ladder works. To skip cloud entirely and dictate offline, set:
+Bolo can also transcribe on your Mac. With the default `BOLO_LOCAL_STT=auto`, a mid-recording disconnect triggers local recovery first. If local transcription is unavailable, Bolo tries cloud batch recovery. For on-device dictation, install a local model first, then set the following option and restart. This disables cloud streaming, batch uploads, remote cleanup, name repair and rewrites, including any configured LiteLLM connection. Model downloads and software updates are separate.
 
 ```bash
 export BOLO_LOCAL_STT="on"
@@ -225,11 +225,13 @@ That creates `~/.bolo/qwen-venv` (Python >= 3.10, pinned qwen3-asr-mlx 0.3.0) an
 
 ### Learned words and the copy-transcript popup
 
-Bolo learns your corrections. When a dictation lands and you edit it within 15 seconds, backspacing and retyping a word Bolo misheard, Bolo saves the pair to `~/.bolo/learned_vocabulary.json` (capped at 100 entries). A pair starts applying once you have made the same fix twice: from then on it is applied to every future dictation at zero latency, and Bolo shows a "Bolo learned: X → Y" notification at that moment. Only clean single-word substitutions are learned; deletions, full rewrites, and fragments of the original word ("separate" to "eparate") are ignored. Edits in terminal emulators (Ghostty, Terminal, iTerm2, Warp, kitty, Alacritty, WezTerm) are never learned, because their accessibility text is a re-rendered screen rather than an edit buffer. The tray menu's **Learned Words** shows everything learned so far, and the dashboard counts them.
+Bolo saves single-word corrections you make within 15 seconds of dictation. Open **Learned Words** from the menu bar to review them. A first edit appears as **Suggested**. Click **Approve** or make the same correction a second time to activate it across apps. Click **Remove** to forget a suggestion or stop an active correction. Changes take effect on your next dictation. The dashboard counts active corrections and suggestions separately.
+
+Bolo stores up to 100 pairs in `~/.bolo/learned_vocabulary.json`. It ignores deletions, full rewrites, word fragments and edits in terminal emulators.
 
 ### Name repair after paste
 
-After a dictation is pasted, Bolo asks the LLM whether any span is a misheard name, for example "Ormis has been acting up" for "Hermes has been acting up". The model only proposes swaps; Bolo applies one only when the replacement is in your vocabulary or visible on screen, the span appears in the transcript as whole words (three at most), and the two sound alike. When the pasted text is still untouched before the caret, Bolo swaps it in place; otherwise, and in apps that refuse the selection (most terminals), only the transcript history is updated. Paste latency is unaffected because the repair runs after paste. The swap never counts as your edit, so it is never learned.
+By default, after a dictation is pasted, Bolo asks the LLM whether any span is a misheard name, for example "Ormis has been acting up" for "Hermes has been acting up". The model only proposes swaps; Bolo applies one only when the replacement is in your vocabulary or visible on screen, the span appears in the transcript as whole words (three at most), and the two sound alike. When the pasted text is still untouched before the caret, Bolo swaps it in place; otherwise, and in apps that refuse the selection (most terminals), only the transcript history is updated. Paste latency is unaffected because the repair runs after paste. The swap never counts as your edit, so it is never learned.
 
 ```bash
 export BOLO_ENTITY_REPAIR="off"                 # disable name repair
@@ -247,7 +249,7 @@ export BOLO_PASTE_METHOD="type"
 Typing leaves the clipboard alone, sends line breaks as Shift+Return (a new line in chat apps instead of sending the message), and builds every keystroke before posting the first, so a failure shows the popup with the full transcript rather than leaving half of it typed. Without the setting, Bolo still pastes, and tries typing once when the paste itself fails before falling back to the popup. Name repair after paste is skipped for typed text, because its swap relies on Cmd+V.
 
 
-The default model is `openai/whisper-large-v3-turbo`, transcribed through the Telnyx STT API. Bolo sends your vocabulary terms along as a free-text prompt with an echo filter, and whisper models decode language automatically per segment so code-switched dictation keeps working. The verbatim transcript then goes through Bolo's local pass (filler removal, vocabulary and replacements) plus the optional LLM cleanup below. The separate LLM cleanup pass always runs on the verbatim transcript when enabled. A deterministic formatter then polishes casing and punctuation spacing (capitalize sentence starts and standalone "i", tighten punctuation spacing) without changing any word, so final-transcript formatting stays at streaming quality regardless of which engine produced the words.
+The default model is `openai/whisper-large-v3-turbo`, transcribed through the Telnyx STT API. Bolo sends your vocabulary terms along as a free-text prompt with an echo filter, and whisper models decode language automatically per segment so code-switched dictation keeps working. Before paste, Bolo handles vocabulary, fillers, capitalization and punctuation spacing locally. The cleanup setting controls whether Bolo also fixes common English grammar locally or formats a copy in history with an LLM.
 
 To test another model, set:
 
@@ -306,7 +308,7 @@ Bolo streams 16 kHz `linear16` to every engine, resampling the microphone captur
 
 The documented engines are Deepgram, Telnyx, Google, Azure, xAI, AssemblyAI, Speechmatics, Soniox, Parakeet, Cohere, Reson8, and Humain; unknown values pass through verbatim so new engines work without a code change. Live partial transcripts (interim results) come only from Deepgram, Speechmatics, and Soniox; the other engines return a single final transcript when you release. The `assemblyai-telnyx` provider ignores these two selectors and pins AssemblyAI's own engine and model.
 
-Final refine is off by default: Bolo pastes the stream's final transcript as soon as it arrives, and the batch call only backs up a stream that looks broken, such as two words for a ten-second recording. With `BOLO_FINAL_REFINE=on`, Bolo re-runs the batch model over the same audio inside a two-second window after every healthy stream and inserts the batch transcript when it answers with words. That suits a weaker stream such as `flux-multi`; with AssemblyAI it only adds wait time, because the refine model scored worse than the stream (14.3% vs 11.1% median WER):
+By default, a healthy stream that finishes promptly needs only one audio upload. Bolo starts batch verification if the stream is empty, looks incomplete or is still waiting for a result after 900 ms of draining. With `BOLO_FINAL_REFINE=on`, verification starts on every release and a healthy stream yields to a nonempty batch result within the two-second verification window:
 
 ```bash
 export BOLO_FINAL_REFINE="on"
@@ -339,7 +341,9 @@ Use **Clear Transcript History** from the menu bar to delete local transcript hi
 
 To rewrite text already in another app, select the text, open the Bolo menu bar icon, and choose **Rewrite Selected Text...**. Bolo captures the selected text through macOS Accessibility, asks what change you want, runs the same LLM backend, then pastes the replacement back into the original app.
 
-LLM cleanup defaults to `auto`: short clean dictations skip the LLM, while longer or messy dictations get a formatting-only pass that fixes punctuation, capitalization, and paragraph breaks. It never adds, removes, replaces, or reorders words; a strict verbatim gate rejects any LLM output whose content tokens differ from the dictation and keeps the pasted text instead (the 2026-10-17 measurement showed word-level cleanup costs accuracy: 10.6% to 14.3% median WER on the best engine). Devanagari dictations bypass the gate so the built-in Hinglish transliteration still works. Set `BOLO_CLEANUP_GATE="off"` to restore the legacy permissive cleanup.
+For quick grammar fixes, choose **Settings > Cleanup > Grammar (local)**, save and restart Bolo. You can also set `BOLO_LLM_CLEANUP="grammar"`. With an English language selected, Bolo fixes common verb errors before paste, such as "Did he went?" to "Did he go?" It skips grammar changes for Auto detect, recognized terminals, quoted examples and voice commands. This mode disables automatic LLM formatting and name repair. Your speech provider and explicit rewrite commands stay the same.
+
+The default, `auto`, skips background formatting for short, clean dictations. For longer or messy dictations, the LLM formats a copy in history after paste. A word check rejects changes beyond formatting. Devanagari dictations bypass the check for Hinglish transliteration. Set `BOLO_CLEANUP_GATE="off"` to disable the check.
 
 To force LLM cleanup for every dictation, set:
 
@@ -349,7 +353,7 @@ export BOLO_LLM_CLEANUP="on"
 
 To disable LLM cleanup entirely, set `BOLO_LLM_CLEANUP="off"`.
 
-LLM cleanup and rewrites resolve their endpoint in this order: `LITELLM_BASE` (any OpenAI-compatible endpoint) first, using `Kimi-K2.5` unless `BOLO_LLM_MODEL` is set; then the Telnyx inference endpoint (`Qwen/Qwen3-235B-A22B`, thinking disabled) is used only while `TELNYX_API_KEY` is set. With no endpoint available at all, LLM cleanup is disabled and local cleanup still runs on its own, and voice rewrites report missing configuration. MiniMax is intentionally not used for cleanup because it can leak reasoning text into the output.
+Cloud cleanup and rewrites use `Qwen/Qwen3.8-27B` through the public Telnyx API by default. Setting `LITELLM_BASE` routes text operations to your own OpenAI-compatible endpoint instead, with `LITELLM_KEY` for authentication and `Kimi-K2.5` as its default model. Set `BOLO_LLM_MODEL` to override the model. Cloud text requests may include nearby text from your focused app. Name repair also sends vocabulary terms.
 
 When LLM cleanup runs, Bolo also reads the frontmost app and nearby cursor text through macOS Accessibility so cleanup can choose natural spacing, capitalization, and continuation. That context is used only for cleanup prompting.
 
@@ -432,9 +436,11 @@ Bolo saves that as a local replacement rule and does not paste the command text.
 tail -f /tmp/bolo.log
 ```
 
-Each dictation logs the pipeline stages: audio metadata, speech detection metrics, Telnyx STT endpoint/model/request metadata, raw STT transcript, local cleanup transformations, LLM cleanup endpoint/model/input/output when enabled, and the final text sent for insertion. Authorization headers, API keys, and clipboard contents are not logged.
+The log records timing, audio statistics, model names and request status. Transcript logging is off by default. Only enable `BOLO_LOG_TRANSCRIPTS` for debugging with non-sensitive text.
 
 ## Evaluation
+
+On macOS, run `python3 scripts/test-public-dictation.py` with `TELNYX_API_KEY` set to test onboarding, streaming, both batch models and cleanup. This optional test sends synthetic speech to the public API and may incur usage charges. It uses a temporary home directory and does not access your microphone.
 
 To run the small phrase-based evaluation harness:
 
@@ -456,9 +462,9 @@ python3 eval_dictation.py score eval_results.json
 
 Bolo is a free open source alternative with similar push-to-talk mechanics. Both use global hotkeys and cloud STT. Bolo uses Telnyx APIs and is fully transparent in audio handling.
 
-- Is my audio stored or used for training?
+- Where does Bolo store my dictations?
 
-Audio is sent to Telnyx APIs for transcription and immediately discarded. Bolo processes audio in memory only. Text transcripts are stored locally at `~/.bolo/transcripts.json` for menu bar history.
+Cloud dictation sends audio to your configured transcription service. Bolo stores the ten most recent transcripts in `~/.bolo/transcripts.json`. Failed audio is saved only if you enable `BOLO_SAVE_FAILED_AUDIO=on`. This keeps up to five WAV files in `~/.bolo/failed-audio` for troubleshooting. Disabling the option or clearing transcript history does not delete existing recordings.
 
 - Can I change the hotkey from Right Option?
 
@@ -488,7 +494,9 @@ Say `Correct heard phrase to desired phrase`, or use **Add Correction Rule...** 
 
 - **Bolo does not appear in the menu bar**: Check `/tmp/bolo.log` for menu initialization errors and verify you are running the latest `target/release/bolo`.
 
-- **High latency**: Check network connectivity. Longer utterances currently use batch finalization.
+- **High latency**: Open **Diagnostics** in the dashboard and select a slow attempt. The bar splits the wait after release into finishing audio, transcription, cleanup and delivery. Delivery includes checking the focused app and waiting for the insertion helper. Background LLM cleanup updates history separately and doesn't count toward that wait.
+
+Diagnostics keeps the last 10 attempts in memory, including failures and manual copies. Only successful insertions count toward the median. The timing rows contain no transcript or audio. Restarting Bolo or clearing transcript history clears the rows.
 
 ## License
 

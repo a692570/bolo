@@ -34,6 +34,7 @@ the window or the parent closes stdin. A posted application-defined
 event lets stop() return from a timer callback without another click.
 """
 
+import fcntl
 import json
 import os
 import select
@@ -159,7 +160,8 @@ GRANTED_DETAIL = "Granted. Bolo can insert text now."
 SOURCE_GRANTED_DETAIL = (
     "Granted. Run ./restart.sh so Bolo picks up the grant."
 )
-TELNYX_KEY_LIST_URL = "https://api.telnyx.com/v2/phone_numbers?page[size]=1"
+# GET /ai/models: https://raw.githubusercontent.com/team-telnyx/openapi/master/openapi/spec3.json
+TELNYX_KEY_LIST_URL = "https://api.telnyx.com/v2/ai/models"
 KEY_VALIDATION_TIMEOUT_S = 6.0
 
 # Accessibility grant flow: the onboarding warn row carries a button that
@@ -185,8 +187,9 @@ ACTION_BUTTON_GAP = 6
 
 # Learned-corrections file the learning window edits. The Rust runtime owns
 # the file too (it reads pairs at startup and re-checks the mtime at each
-# recording start), so deletions here take effect without a restart.
+# recording start), so changes here take effect without a restart.
 LEARNED_FILE = os.path.expanduser("~/.bolo/learned_vocabulary.json")
+LEARNING_PAGE_SIZE = 8
 
 
 def marker_payload(now_ms=None):
@@ -1798,15 +1801,49 @@ def update_prompts_selection(refs):
     update_prompts_badge(refs)
 
 
+def change_learned(sender, approve):
+    refs = STATE.get("learning") or {}
+    rerender = refs.get("rerender")
+    if not rerender:
+        return
+    try:
+        index = int(sender.tag())
+    except (TypeError, ValueError):
+        return
+    pairs = refs.get("pairs") or []
+    if not 0 <= index < len(pairs):
+        return
+    pair = pairs[index]
+    changed, error = update_learned_pair(
+        refs.get("file") or LEARNED_FILE, pair["misheard"], pair["corrected"],
+        refs["confirmations"] if approve else None,
+    )
+    if changed and approve:
+        pair["active"] = True
+    elif changed:
+        pairs.pop(index)
+        refs["page"] = min(refs["page"], max(0, len(pairs) - 1) // LEARNING_PAGE_SIZE)
+    refs["error"] = error
+    rerender()
 
 
 def delete_learned_pair(path, misheard):
-    """Remove one learned pair from the corrections file.
+    return update_learned_pair(path, misheard)
 
-    Returns ``(removed, error)`` where error is plain display text for the
-    window when something failed; both values are None-free: a successful
-    removal has ``error=None``.
-    """
+
+def update_learned_pair(path, misheard, expected=None, approve_to=None):
+    """Use the same lock as the runtime across the entire read and rename."""
+    try:
+        with open(path + ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return _update_locked_pair(path, misheard, expected, approve_to)
+    except BlockingIOError:
+        return False, "Bolo is saving another correction. Try again."
+    except OSError:
+        return False, "Could not open the learned-words file."
+
+
+def _update_locked_pair(path, misheard, expected, approve_to):
     try:
         with open(path, encoding="utf-8") as handle:
             data = json.load(handle)
@@ -1817,7 +1854,19 @@ def delete_learned_pair(path, misheard):
     corrections = data.get("corrections") if isinstance(data, dict) else None
     if not isinstance(corrections, dict) or misheard not in corrections:
         return False, "That correction is no longer saved."
-    del corrections[misheard]
+    entry = corrections[misheard]
+    if not isinstance(entry, dict) or (
+        expected is not None and entry.get("corrected") != expected
+    ):
+        return False, "Correction changed. Reopen Learned Words to review it."
+    if approve_to is None:
+        del corrections[misheard]
+    else:
+        count = entry.get("count")
+        if not isinstance(count, int) or count < 1:
+            return False, "Could not read the correction count."
+        entry["count"] = max(count, approve_to)
+        entry["last_used"] = int(time.time())
     try:
         write_learned_file(path, data)
     except Exception:
@@ -1825,17 +1874,20 @@ def delete_learned_pair(path, misheard):
     return True, None
 
 
-def learning_display_payload(pairs, error, spec):
+def learning_display_payload(pairs, error, spec, page=0):
     """Pure display payload for the learning window: the welcome copy picked
     from the spec (empty state when no pairs remain), one row per pair
     showing ``misheard -> corrected``, and the plain error line last."""
     rows = []
-    for pair in pairs:
+    start = page * LEARNING_PAGE_SIZE
+    for index, pair in enumerate(pairs[start:start + LEARNING_PAGE_SIZE], start):
         misheard = pair.get("misheard") or ""
         corrected = pair.get("corrected") or ""
-        rows.append(
-            {"label": "{0} -> {1}".format(misheard, corrected), "detail": "", "state": "ok"}
-        )
+        rows.append({
+            "label": "{0} -> {1}".format(misheard, corrected),
+            "detail": "", "state": "ok" if pair.get("active", True) else "pending",
+            "pair_index": index,
+        })
     if error:
         rows.append({"label": error, "detail": "", "state": "warn"})
     welcome = spec.get("hint_welcome") if pairs else spec.get("empty_welcome")
@@ -1843,6 +1895,8 @@ def learning_display_payload(pairs, error, spec):
         "brand": "BOLO",
         "welcome": welcome or "",
         "rows": rows,
+        "page": page,
+        "pages": (len(pairs) + LEARNING_PAGE_SIZE - 1) // LEARNING_PAGE_SIZE,
     }
     return display
 
@@ -1866,7 +1920,7 @@ def key_entry_index(payload):
 def classify_key_response(status):
     """Map one Telnyx HTTP status to a validation verdict.
 
-    A 200 from the phone-number-list endpoint proves the key
+    A 200 from the AI model list proves the key
     authenticates without provisioning anything; 401 is a definite
     reject. Anything else is treated as a transient error rather than a
     rejection.
@@ -1879,7 +1933,7 @@ def classify_key_response(status):
 
 
 def fetch_telnyx_status(key, url=TELNYX_KEY_LIST_URL, timeout=KEY_VALIDATION_TIMEOUT_S):
-    """Telnyx key probe: list one phone number, Bearer auth.
+    """Check access to the AI model catalog without sending any audio.
 
     A 200 proves the key authenticates against the Telnyx API without
     provisioning anything; a 401 is a definite reject. Raises on
@@ -2187,27 +2241,15 @@ def _appkit_classes_cached(NSView, NSObject):
                     unlock()
 
         def deleteLearned_(self, sender):
-            refs = STATE.get("learning") or {}
-            rerender = refs.get("rerender")
-            if not rerender:
-                return
-            try:
-                index = int(sender.tag())
-            except (TypeError, ValueError):
-                return
-            pairs = refs.get("pairs") or []
-            if not 0 <= index < len(pairs):
-                return
-            misheard = pairs[index].get("misheard")
-            removed, error = delete_learned_pair(
-                refs.get("file") or LEARNED_FILE, misheard
-            )
-            if removed:
-                refs["pairs"] = pairs[:index] + pairs[index + 1 :]
-                refs["error"] = None
-            else:
-                refs["error"] = error or "Could not remove that correction."
-            rerender()
+            change_learned(sender, False)
+
+        def approveLearned_(self, sender):
+            change_learned(sender, True)
+
+        def learningPage_(self, sender):
+            refs = STATE["learning"]
+            refs["page"] = int(sender.tag())
+            refs["rerender"]()
 
         def openAccessibility_(self, sender):
             print(
@@ -2741,9 +2783,8 @@ def build_ui(payload, preview=False):
 def build_ui_generic(payload, preview=False):
     """Create the AppKit window; imports stay local so tests import safely.
 
-    Mode "learning" renders its rows from the pairs the runtime sends and
-    makes each pair a tappable button that removes it from the
-    learned-words file, re-rendering in place; mode "onboarding" with a
+    Mode "learning" renders corrections with approve and remove actions.
+    Mode "onboarding" with a
     "screen" key renders one progressive setup screen with a practice
     field and a single primary action; every other mode renders the
     generic label/detail rows from the payload. With `preview` the
@@ -2768,7 +2809,6 @@ def build_ui_generic(payload, preview=False):
         NSObject,
         NSSecureTextField,
         NSTextAlignmentCenter,
-        NSTextAlignmentLeft,
         NSTextField,
         NSView,
         NSWindow,
@@ -2876,7 +2916,7 @@ def build_ui_generic(payload, preview=False):
 
     def build_content(content_display, content_plan):
         """Populate one content view from a display payload; reusable so the
-        learning window can re-render after a deletion."""
+        learning window can re-render after an action."""
         content = FlippedView.alloc().initWithFrame_(
             NSMakeRect(0, 0, WIDTH, content_plan["height"])
         )
@@ -2936,40 +2976,28 @@ def build_ui_generic(payload, preview=False):
                 and hero_line is not None
                 and row.get("state") == "pending"
             )
-            if is_learning and index < len(learning_pairs):
-                # Tappable pair row: a borderless button spanning the row
-                # width, left-aligned like the plain labels. Tapping it
-                # removes that learned pair and re-renders the window.
-                pair_button = NSButton.buttonWithTitle_target_action_(
-                    row.get("label", ""), controller, "deleteLearned:"
+            if is_learning and "pair_index" in row:
+                from AppKit import NSLineBreakByTruncatingTail
+                y = row_plan["label_y"]
+                label = make_label(row["label"], y, LABEL_LINE_H, label_font, text_color)
+                label.setFrame_(NSMakeRect(MARGIN, y, WIDTH - 2*MARGIN - 274, LABEL_LINE_H))
+                label.setLineBreakMode_(NSLineBreakByTruncatingTail)
+                label.setToolTip_(row["label"])
+                pending = row["state"] == "pending"
+                status = make_label(
+                    "Suggested" if pending else "Active", y, LABEL_LINE_H, detail_font,
+                    muted_color if pending else colors["ok"], WIDTH - MARGIN - 260,
                 )
-                pair_button.setBordered_(False)
-                pair_button.setTag_(index)
-                pair_button.setFont_(label_font)
-                pair_button.setFrame_(
-                    NSMakeRect(
-                        MARGIN,
-                        row_plan["label_y"] - 3,
-                        WIDTH - 2 * MARGIN,
-                        LABEL_LINE_H + 6,
-                    )
-                )
-                pair_title = NSMutableParagraphStyle.alloc().init()
-                pair_title.setAlignment_(NSTextAlignmentLeft)
-                # NSAttributedString attribute keys are stable string
-                # constants ("NSFont", "NSColor", "NSParagraphStyle"), used
-                # as literals here.
-                pair_button.setAttributedTitle_(
-                    NSAttributedString.alloc().initWithString_attributes_(
-                        row.get("label", ""),
-                        {
-                            "NSFont": label_font,
-                            "NSColor": text_color,
-                            "NSParagraphStyle": pair_title,
-                        },
-                    )
-                )
-                content.addSubview_(pair_button)
+                status.setFrameSize_((80, LABEL_LINE_H))
+                actions = [("Remove", "deleteLearned:", 84)]
+                if pending:
+                    actions.append(("Approve", "approveLearned:", 176))
+                for title, action, offset in actions:
+                    control = NSButton.buttonWithTitle_target_action_(title, controller, action)
+                    control.setBezelStyle_(NSBezelStyleRounded)
+                    control.setTag_(row["pair_index"])
+                    control.setFrame_(NSMakeRect(WIDTH - MARGIN - offset, y - 5, 84, 28))
+                    content.addSubview_(control)
                 continue
             dot = NSView.alloc().initWithFrame_(
                 NSMakeRect(MARGIN, row_plan["label_y"] + 5, 10, 10)
@@ -3089,6 +3117,18 @@ def build_ui_generic(payload, preview=False):
         # windows instead of the washed-out default bezel. Return triggers
         # it too. A screen waiting on a real event (practice before the
         # first insert) renders disabled so it cannot fake readiness.
+        if is_learning and content_display["pages"] > 1:
+            page, pages = content_display["page"], content_display["pages"]
+            y = content_plan["button_y"] + 4
+            make_label(f"{page + 1} of {pages}", y + 4, 20, detail_font, muted_color,
+                       MARGIN + 104).setFrameSize_((60, 20))
+            for title, target, x in [("Previous", page - 1, MARGIN), ("Next", page + 1, MARGIN + 164)]:
+                nav = NSButton.buttonWithTitle_target_action_(title, controller, "learningPage:")
+                nav.setBezelStyle_(NSBezelStyleRounded)
+                nav.setTag_(target)
+                nav.setEnabled_(0 <= target < pages)
+                nav.setFrame_(NSMakeRect(x, y, 96, 28))
+                content.addSubview_(nav)
         primary_title = payload.get("button") or "Close"
         if is_screen:
             primary_title = screen_primary_button(
@@ -3181,7 +3221,7 @@ def build_ui_generic(payload, preview=False):
         }
 
     if is_learning:
-        # The delete action re-renders in place: same window, fresh content,
+        # Learning actions re-render in place: same window, fresh content,
         # top-left corner pinned so the height change is not jumpy.
         def learning_rerender():
             learning_refs = STATE.get("learning") or {}
@@ -3189,21 +3229,27 @@ def build_ui_generic(payload, preview=False):
                 learning_refs.get("pairs") or [],
                 learning_refs.get("error"),
                 learning_spec,
+                learning_refs["page"],
             )
             rerender_plan = plan_layout(rerender_display)
             rerender_content, _ = build_content(rerender_display, rerender_plan)
             frame = window.frame()
+            size = window.frameRectForContentRect_(
+                NSMakeRect(0, 0, WIDTH, rerender_plan["height"])
+            ).size
             rerender_frame = NSMakeRect(
                 frame.origin.x,
-                frame.origin.y + frame.size.height - rerender_plan["height"],
-                WIDTH,
-                rerender_plan["height"],
+                frame.origin.y + frame.size.height - size.height,
+                size.width,
+                size.height,
             )
             window.setContentView_(rerender_content)
             window.setFrame_display_(rerender_frame, True)
 
         STATE["learning"] = {
             "pairs": learning_pairs,
+            "page": 0,
+            "confirmations": learning_spec.get("confirmations", 2),
             "error": learning_error,
             "file": learning_spec.get("file") or LEARNED_FILE,
             "rerender": learning_rerender,
@@ -3447,6 +3493,7 @@ def reset_state():
             "practice_done": False,
             "screen": None,
             "prompts_refs": None,
+            "learning": None,
         }
     )
 

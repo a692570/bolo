@@ -24,14 +24,11 @@ echo "Building Rust binary..."
 cargo build --release
 
 # Key resolution: TELNYX_API_KEY exported in the environment, then the
-# value already saved in ~/.bolo/env or ~/.codex/.env, then an
+# value already saved in ~/.bolo/env, then an
 # interactive prompt. Telnyx is the only speech provider.
 existing_key="${TELNYX_API_KEY:-}"
 if [ -z "$existing_key" ] && [ -f "$HOME/.bolo/env" ]; then
   existing_key="$(grep '^TELNYX_API_KEY=' "$HOME/.bolo/env" 2>/dev/null | head -1 | cut -d= -f2- | sed 's/^"//; s/"$//' || true)"
-fi
-if [ -z "$existing_key" ] && [ -f "$HOME/.codex/.env" ]; then
-  existing_key="$(grep '^TELNYX_API_KEY=' "$HOME/.codex/.env" 2>/dev/null | head -1 | cut -d= -f2- | sed 's/^"//; s/"$//' || true)"
 fi
 
 mkdir -p "$HOME/.bolo"

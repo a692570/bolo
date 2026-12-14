@@ -256,7 +256,7 @@ def test_fetch_telnyx_status_sends_bearer_header(monkeypatch):
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     status = app_window.fetch_telnyx_status("KEY1")
     assert status == 200
-    assert captured["url"] == app_window.TELNYX_KEY_LIST_URL
+    assert captured["url"] == "https://api.telnyx.com/v2/ai/models"
     assert captured["headers"].get("Authorization") == "Bearer KEY1"
 
 
@@ -373,7 +373,7 @@ def test_plan_layout_skips_blank_detail_lines():
 
 def test_learning_display_payload_pairs_error_and_copy():
     spec = {
-        "hint_welcome": "Tap a correction to remove it.",
+        "hint_welcome": "Review suggestions.",
         "empty_welcome": "Nothing learned yet.",
     }
 
@@ -383,10 +383,10 @@ def test_learning_display_payload_pairs_error_and_copy():
         spec,
     )
 
-    assert display["welcome"] == "Tap a correction to remove it."
+    assert display["welcome"] == "Review suggestions."
     assert display["rows"] == [
-        {"label": "tim -> tom", "detail": "", "state": "ok"},
-        {"label": "meting -> meeting", "detail": "", "state": "ok"},
+        {"label": "tim -> tom", "detail": "", "state": "ok", "pair_index": 0},
+        {"label": "meting -> meeting", "detail": "", "state": "ok", "pair_index": 1},
     ]
 
     # No pairs left: the empty-state copy takes over and an error line, when
@@ -400,6 +400,81 @@ def test_learning_display_payload_pairs_error_and_copy():
     assert unreadable["rows"] == [
         {"label": "Could not read the learned-words file.", "detail": "", "state": "warn"}
     ]
+
+
+def test_suggestions_apply_only_the_reviewed_pair(tmp_path):
+    path = tmp_path / "learned_vocabulary.json"
+    data = {"corrections": {"claud": {"corrected": "Claude", "count": 1, "last_used": 1}}}
+    path.write_text(json.dumps(data))
+    for action in (None, 2):
+        ok, error = app_window.update_learned_pair(str(path), "claud", "Cloud", action)
+        assert not ok and error
+        assert json.loads(path.read_text()) == data
+    assert app_window.update_learned_pair(str(path), "claud", "Claude", 2) == (True, None)
+    entry = json.loads(path.read_text())["corrections"]["claud"]
+    assert entry["count"] == 2 and entry["last_used"] > 1
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_learning_busy_file_leaves_suggestion_unchanged(tmp_path):
+    import fcntl
+
+    path = tmp_path / "learned_vocabulary.json"
+    data = {"corrections": {"claud": {"corrected": "Claude", "count": 1}}}
+    path.write_text(json.dumps(data))
+    with open(str(path) + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        ok, error = app_window.update_learned_pair(str(path), "claud", "Claude", 2)
+        assert not ok and "Try again" in error
+        assert json.loads(path.read_text()) == data
+
+
+def test_learning_controls_approve_and_remove_on_last_page(tmp_path):
+    kit = pytest.importorskip("AppKit")
+    path = tmp_path / "learned_vocabulary.json"
+    pairs = [
+        {"misheard": f"heard{i}", "corrected": f"word{i}", "active": False}
+        for i in range(9)
+    ]
+    app_window.write_learned_file(str(path), {"corrections": {
+        pair["misheard"]: {"corrected": pair["corrected"], "count": 1, "last_used": 1}
+        for pair in pairs
+    }})
+    ui = _native_ui({
+        "mode": "learning", "title": "Bolo Learned Words", "button": "Done",
+        "learning": {"pairs": pairs, "file": str(path), "confirmations": 2,
+                     "hint_welcome": "Review suggestions."},
+    })
+    window = ui["window"]
+    top = window.frame().origin.y + window.frame().size.height
+
+    def buttons(title):
+        return [v for v in window.contentView().subviews()
+                if isinstance(v, kit.NSButton) and v.title() == title]
+
+    assert len(buttons("Approve")) == 8
+    buttons("Next")[0].performClick_(None)
+    assert [button.tag() for button in buttons("Approve")] == [8]
+    buttons("Approve")[0].performClick_(None)
+    assert json.loads(path.read_text())["corrections"]["heard8"]["count"] == 2
+    assert not buttons("Approve")
+    assert any(isinstance(v, kit.NSTextField) and v.stringValue() == "Active"
+               for v in window.contentView().subviews())
+    buttons("Remove")[0].performClick_(None)
+    assert "heard8" not in json.loads(path.read_text())["corrections"]
+    assert len(buttons("Approve")) == 8 and not buttons("Next")
+    assert window.frame().origin.y + window.frame().size.height == top
+    assert window.contentView().frame().size.height == ui["plan"]["height"]
+    app_window.reset_state()
+
+
+def test_learning_page_preserves_action_indexes():
+    pairs = [{"misheard": str(i), "corrected": "Claude", "active": False} for i in range(21)]
+    display = app_window.learning_display_payload(pairs, "error", {}, page=2)
+    assert display["pages"] == 3
+    assert display["rows"][-2]["pair_index"] == 20
+    assert display["rows"][-2]["state"] == "pending"
+    assert "pair_index" not in display["rows"][-1]
 
 
 def test_delete_learned_pair_removes_only_that_pair(tmp_path):

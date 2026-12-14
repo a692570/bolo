@@ -800,8 +800,8 @@ mod tests {
         }
     }
 
-    fn done(device: &str) -> Option<HelperReply> {
-        Some(HelperReply::Done(device.to_owned()))
+    fn done(device: &str) -> HelperReply {
+        HelperReply::Done(device.to_owned())
     }
 
     fn device_duck(replies: Vec<Option<HelperReply>>) -> DeviceDuck<FakeHelper> {
@@ -836,7 +836,7 @@ mod tests {
 
     #[test]
     fn a_duck_then_release_sends_duck_then_unduck() {
-        let mut backend = device_duck(vec![done("118"), done("118")]);
+        let mut backend = device_duck(vec![Some(done("118")), Some(done("118"))]);
         super::Ducking::engage(&mut backend);
         assert!(backend.ducked);
         super::Ducking::release(&mut backend);
@@ -851,7 +851,7 @@ mod tests {
             assert!(sender.send(request).is_ok());
         }
         drop(sender);
-        let mut backend = device_duck(vec![done("118"), done("118")]);
+        let mut backend = device_duck(vec![Some(done("118")), Some(done("118"))]);
         run_worker(&receiver, &mut backend);
         assert!(backend.helper.requests.is_empty());
     }
@@ -873,7 +873,7 @@ mod tests {
 
     #[test]
     fn a_second_engage_while_ducked_sends_nothing() {
-        let mut backend = device_duck(vec![done("118"), done("118")]);
+        let mut backend = device_duck(vec![Some(done("118")), Some(done("118"))]);
         super::Ducking::engage(&mut backend);
         super::Ducking::engage(&mut backend);
         assert_eq!(backend.helper.requests, vec!["duck 0.02"]);
@@ -884,7 +884,7 @@ mod tests {
         let (sender, receiver) = mpsc::channel();
         let (ack, done_rx) = mpsc::channel();
         // Ducked directly, so the queued flush finds a duck to undo.
-        let mut backend = device_duck(vec![done("118"), done("118")]);
+        let mut backend = device_duck(vec![Some(done("118")), Some(done("118"))]);
         super::Ducking::engage(&mut backend);
         assert!(sender.send(Request::Flush(ack)).is_ok());
         assert!(sender.send(Request::Restore).is_ok());
