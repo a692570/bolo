@@ -22,7 +22,7 @@ from insert_text import (
     snapshot_pasteboard,
     wait_for_pasteboard_to_change,
 )
-from transcript_state import longest_common_prefix
+from .transcript_state import longest_common_prefix
 
 DELETE_KEYCODE = 51
 

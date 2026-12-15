@@ -18,8 +18,8 @@ import wave
 import numpy as np
 import requests
 
-from stt import TelnyxStreamingSTT
-from transcript_state import merge_transcript
+from .stt import TelnyxStreamingSTT
+from .transcript_state import merge_transcript
 
 STT_ENDPOINT = "https://api.telnyx.com/v2/ai/audio/transcriptions"
 SAMPLE_RATE = 16000

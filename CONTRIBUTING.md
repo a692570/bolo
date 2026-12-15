@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for contributing to Bolo.
+Bolo runs in Rust with Python helpers for macOS. Read the [dictation flow](CONTEXT.md) before changing capture, transcription or paste behavior. The original Python app in `legacy/` is outside the shipped runtime.
 
 ## Before you start
 

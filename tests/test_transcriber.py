@@ -14,7 +14,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from transcriber import (
+from legacy.transcriber import (
     Transcriber,
     build_stt_prompt,
     prefer_chunked_transcript,
@@ -181,7 +181,7 @@ def test_finalize_sends_close_stream_not_finalize():
     """`Finalize` also produces a final but skips smart formatting, turning
     "472938" into "four seven two nine three eight". finish() closes the
     stream straight after, so there is no reason to keep the socket open."""
-    import stt as stt_module
+    from legacy import stt as stt_module
 
     assert json.loads(stt_module._CLOSE_STREAM_FRAME) == {"type": "CloseStream"}
 
@@ -204,7 +204,7 @@ def test_finalize_sends_close_stream_not_finalize():
 
 def test_finalize_requires_a_connection():
     """finalize() on an unconnected client is a programming error, not a no-op."""
-    import stt as stt_module
+    from legacy import stt as stt_module
 
     with pytest.raises(RuntimeError, match="Not connected"):
         stt_module.TelnyxStreamingSTT().finalize()

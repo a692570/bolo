@@ -11,7 +11,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from inserter import Inserter, KNOWN_CLIPBOARD_APPS
+from legacy.inserter import Inserter, KNOWN_CLIPBOARD_APPS
 
 
 class RecordingInserter(Inserter):

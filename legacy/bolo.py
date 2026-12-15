@@ -11,6 +11,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -20,14 +21,20 @@ import numpy as np
 import requests
 import rumps
 import sounddevice as sd
-from commands import parse_command
-from corrections import CorrectionStore
-from inserter import Inserter
-from overlay_controller import RecordingOverlay
-from stt import SilenceDetector
-from transcriber import Transcriber, to_wav_bytes, SAMPLE_RATE, CHANNELS
-from transcript_state import TranscriptState
-from vocabulary import VocabularyStore
+
+# The original app still shares icons, vocabulary and paste helpers with Rust.
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if not __package__:
+    sys.path.insert(0, BASE_DIR)
+
+from legacy.commands import parse_command
+from legacy.corrections import CorrectionStore
+from legacy.inserter import Inserter
+from legacy.overlay_controller import RecordingOverlay
+from legacy.stt import SilenceDetector
+from legacy.transcriber import Transcriber, to_wav_bytes, SAMPLE_RATE, CHANNELS
+from legacy.transcript_state import TranscriptState
+from legacy.vocabulary import VocabularyStore
 
 from AppKit import (
     NSEvent,
@@ -166,7 +173,6 @@ AUTO_SILENCE_EXTEND_STEP = 2.0  # unused, kept for reference
 AUTO_SILENCE_MIN_SPEAKING = 2.0  # only trigger auto-stop after user has been speaking this long
 BOLO_PREFS_FILE = os.path.expanduser("~/.bolo_prefs.json")
 
-BASE_DIR         = os.path.dirname(os.path.abspath(__file__))
 ICON_IDLE        = os.path.join(BASE_DIR, "icon_idle.png")
 ICON_REC         = os.path.join(BASE_DIR, "icon_recording.png")
 CORRECTIONS_FILE = os.path.expanduser("~/.bolo_corrections.json")
@@ -1572,7 +1578,6 @@ class BoloApp(rumps.App):
 
 if __name__ == "__main__":
     import pathlib
-    import sys
 
     # ── Single-instance guard ─────────────────────────────────────────────────
     # Use a lock directory (atomic on all POSIX systems) so two launches of

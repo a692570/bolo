@@ -15,21 +15,18 @@ Bolo is a macOS push-to-talk app that transcribes your speech and pastes it into
 
 The name comes from Hindi: "bolo" means "speak."
 
-macOS 12+ · Rust 1.88+ · MIT · [Website](https://a692570.github.io/bolo/)
+macOS 12+ · MIT · [Website](https://a692570.github.io/bolo/) · [Releases](https://github.com/a692570/bolo/releases) · [How Bolo works](CONTEXT.md) · [Contributing](CONTRIBUTING.md)
 
 ```bash
-# Install manually
+# Build from source with Rust 1.88+ and Python 3.9+
 git clone https://github.com/a692570/bolo.git && cd bolo && ./install.sh
 ```
 
 ## Install without a terminal (DMG)
 
-If a `Bolo-<version>.dmg` is attached to a [GitHub release](https://github.com/a692570/bolo/releases), open it, drag Bolo into Applications, and launch it. No Rust, no Python setup, no terminal. The app bundles a CPython runtime for both Intel and Apple Silicon Macs, creates its helper environment from wheels inside the bundle on first launch, registers itself as a login item, and collects your Telnyx API key in its onboarding window (paste the key and click Validate; nothing is transcribed for the check). One Accessibility grant covers Bolo and all of its helpers because macOS attributes them to the app bundle.
+Download the DMG from the [latest GitHub release](https://github.com/a692570/bolo/releases/latest), drag Bolo into Applications and open it. The app includes Python for both Intel and Apple Silicon Macs. Enter your Telnyx API key in the setup window and grant Microphone and Accessibility access.
 
-Two macOS caveats, both consequences of shipping without a paid Developer ID:
-
-- Bolo is ad-hoc signed, not notarized. The first launch on macOS 15 is blocked by Gatekeeper; allow it under System Settings > Privacy & Security > Open Anyway.
-- Downloads from the releases page are the only supported install; a DMG built on your machine is for testing.
+Files named `Bolo-<version>-preview.dmg` are preview builds without Apple notarization. See the [build and signing guide](docs/RELEASING.md) for details.
 
 ## Build the DMG yourself
 
@@ -37,7 +34,9 @@ Two macOS caveats, both consequences of shipping without a paid Developer ID:
 scripts/build-dmg.sh
 ```
 
-The script builds the universal Rust binary (bootstrapping a private rustup toolchain inside `build/` when the system rust cannot cross-compile for x86_64), downloads the pinned python-build-standalone runtimes, resolves the pyobjc wheels, renders the app icon, stages `Bolo.app`, signs it (with the local `Bolo Local Signing` certificate when it exists, ad-hoc otherwise), packs `dist/Bolo-<version>.dmg`, and verifies the mounted result. Artifacts are cached in `build/` and the DMG lands in `dist/`; both are gitignored.
+The script builds the universal Rust binary, bundles the Python helpers and verifies the mounted image. It writes `dist/Bolo-<version>-preview.dmg` by default and caches dependencies in `build/`.
+
+## Install from source
 
 > **AI agent prompt:** Copy and paste this into Claude Code, ChatGPT, Cursor, or any coding agent:
 >

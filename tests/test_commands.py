@@ -6,7 +6,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from commands import parse_command
+from legacy.commands import parse_command
 
 
 def test_scratch_that_exact():
