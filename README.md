@@ -308,7 +308,7 @@ Bolo streams 16 kHz `linear16` to every engine, resampling the microphone captur
 
 The documented engines are Deepgram, Telnyx, Google, Azure, xAI, AssemblyAI, Speechmatics, Soniox, Parakeet, Cohere, Reson8, and Humain; unknown values pass through verbatim so new engines work without a code change. Live partial transcripts (interim results) come only from Deepgram, Speechmatics, and Soniox; the other engines return a single final transcript when you release. The `assemblyai-telnyx` provider ignores these two selectors and pins AssemblyAI's own engine and model.
 
-By default, a healthy stream that finishes promptly needs only one audio upload. Bolo starts batch verification if the stream is empty, looks incomplete or is still waiting for a result after 900 ms of draining. With `BOLO_FINAL_REFINE=on`, verification starts on every release and a healthy stream yields to a nonempty batch result within the two-second verification window:
+By default, a healthy stream that finishes promptly needs only one audio upload. Bolo starts batch verification if the stream is empty, looks incomplete or is still waiting for a result after 900 ms of draining. For a nonempty stream, the second model can supply a missing ending only if it agrees with the words already received and the extension passes checks for repetition, numbers and negation. With `BOLO_FINAL_REFINE=on`, verification starts on every release and can also adjust punctuation and capitalization within the two-second verification window:
 
 ```bash
 export BOLO_FINAL_REFINE="on"
@@ -343,7 +343,7 @@ To rewrite text already in another app, select the text, open the Bolo menu bar 
 
 For quick grammar fixes, choose **Settings > Cleanup > Grammar (local)**, save and restart Bolo. You can also set `BOLO_LLM_CLEANUP="grammar"`. With an English language selected, Bolo fixes common verb errors before paste, such as "Did he went?" to "Did he go?" It skips grammar changes for Auto detect, recognized terminals, quoted examples and voice commands. This mode disables automatic LLM formatting and name repair. Your speech provider and explicit rewrite commands stay the same.
 
-The default, `auto`, skips background formatting for short, clean dictations. For longer or messy dictations, the LLM formats a copy in history after paste. A word check rejects changes beyond formatting. Devanagari dictations bypass the check for Hinglish transliteration. Set `BOLO_CLEANUP_GATE="off"` to disable the check.
+The default, `auto`, applies the same local English grammar rules before paste and skips background formatting for short, clean dictations. For longer or messy dictations, the LLM formats a copy in history after paste. A word check rejects changes beyond formatting. Devanagari dictations bypass the check for Hinglish transliteration. Set `BOLO_CLEANUP_GATE="off"` to disable the check.
 
 To force LLM cleanup for every dictation, set:
 
@@ -442,6 +442,8 @@ The log records timing, audio statistics, model names and request status. Transc
 
 On macOS, run `python3 scripts/test-public-dictation.py` with `TELNYX_API_KEY` set to test onboarding, streaming, both batch models and cleanup. This optional test sends synthetic speech to the public API and may incur usage charges. It uses a temporary home directory and does not access your microphone.
 
+Run `python3 scripts/test-public-dictation.py --endings-only` to check the last word after an abrupt stop, silence and a mid-sentence pause. Timings start at the last audio buffer and stop at paste preparation, before the actual paste. This mode skips the independent batch and LLM probes.
+
 To run the small phrase-based evaluation harness:
 
 ```bash
@@ -455,6 +457,8 @@ Fill `actual` in `eval_results.json` with what Bolo produced for each phrase, th
 ```bash
 python3 eval_dictation.py score eval_results.json
 ```
+
+Run `python3 eval_dictation.py gate eval_results.json --baseline baseline.json` on two runs of the same phrases. The check fails if the normalized word error rate rises or a previously correct last word goes missing, even when overall accuracy improves.
 
 ## FAQ
 
@@ -494,7 +498,7 @@ Say `Correct heard phrase to desired phrase`, or use **Add Correction Rule...** 
 
 - **Bolo does not appear in the menu bar**: Check `/tmp/bolo.log` for menu initialization errors and verify you are running the latest `target/release/bolo`.
 
-- **High latency**: Open **Diagnostics** in the dashboard and select a slow attempt. The bar splits the wait after release into finishing audio, transcription, cleanup and delivery. Delivery includes checking the focused app and waiting for the insertion helper. Background LLM cleanup updates history separately and doesn't count toward that wait.
+- **High latency**: Open **Diagnostics** in the dashboard and select a slow attempt. The bar splits the wait after release into hotkey detection, finishing audio, transcription, cleanup and delivery. Timing starts at the macOS key event or, if polling recovered a missed release, at the first observed key change. Delivery includes checking the focused app and waiting for the insertion helper. Background LLM cleanup updates history separately and doesn't count toward that wait.
 
 Diagnostics keeps the last 10 attempts in memory, including failures and manual copies. Only successful insertions count toward the median. The timing rows contain no transcript or audio. Restarting Bolo or clearing transcript history clears the rows.
 

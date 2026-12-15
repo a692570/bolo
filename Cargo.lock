@@ -164,7 +164,7 @@ dependencies = [
 
 [[package]]
 name = "bolo"
-version = "1.10.0"
+version = "1.10.3"
 dependencies = [
  "arboard",
  "cpal",

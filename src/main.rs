@@ -10,6 +10,7 @@ mod quiet_audio;
 mod qwen_sidecar;
 mod recording_fsm;
 mod resample;
+mod verification;
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -685,7 +686,10 @@ enum StreamingConnectionState {
 
 #[derive(Clone, Debug, Default)]
 struct StreamingTranscript {
+    audio_sent_at: Option<Instant>,
+    draft_sink: Option<mpsc::SyncSender<String>>,
     connection: StreamingConnectionState,
+    final_received_at: Option<Instant>,
     latest_partial: Option<String>,
     latest_final: Option<String>,
     final_segments: Vec<String>,
@@ -703,6 +707,7 @@ struct StreamingTranscript {
 struct StreamingText {
     text: String,
     source: &'static str,
+    confirmed_tail: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -732,8 +737,34 @@ enum WarmupValue<T> {
     Ready(Option<T>),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CleanupRules {
+    vocabulary: Vec<String>,
+    aliases: Vec<TextReplacement>,
+    learned: Vec<TextReplacement>,
+}
+
+impl CleanupRules {
+    fn prepare(&self, source: &str) -> Result<(String, Vec<String>), AppError> {
+        let normalized = canonicalize_known_terms(&normalize_transcript(source));
+        let explicit = apply_text_replacements(&normalized, &self.aliases);
+        let learned = apply_text_replacements(&explicit, &self.learned);
+        let (corrected, matched) =
+            apply_vocabulary_corrections_with_matches(&learned, &self.vocabulary);
+        Ok((remove_fillers(&corrected)?, matched))
+    }
+}
+
+#[derive(Debug)]
+struct CleanupDraft {
+    source: String,
+    rules: CleanupRules,
+    output: (String, Vec<String>),
+}
+
 #[derive(Clone, Debug, Default)]
 struct DictationWarmup {
+    draft: Arc<Mutex<Option<CleanupDraft>>>,
     accessibility_context: Arc<Mutex<WarmupValue<AccessibilityContext>>>,
     stt_request: Arc<Mutex<WarmupValue<SttRequestParts>>>,
 }
@@ -836,6 +867,7 @@ struct LatencySample {
     generation: u64,
     released_ms: u64,
     recording_ms: u128,
+    hotkey_ms: Option<u64>,
     audio_ms: u128,
     stt_ms: Option<u128>,
     cleanup_ms: Option<u128>,
@@ -849,6 +881,7 @@ struct LatencySample {
 
 struct DictationLatencyMetrics<'a> {
     app: &'a App,
+    hotkey_ms: Option<u64>,
     generation: u64,
     released_ms: u64,
     route: &'static str,
@@ -873,6 +906,7 @@ impl<'a> DictationLatencyMetrics<'a> {
     ) -> Self {
         Self {
             app,
+            hotkey_ms: None,
             generation,
             released_ms,
             route: "none",
@@ -889,7 +923,7 @@ impl<'a> DictationLatencyMetrics<'a> {
     }
 
     fn sample(&self, elapsed: Duration, background: &'static str) -> LatencySample {
-        let total_ms = elapsed.as_millis();
+        let pipeline_ms = elapsed.as_millis();
         let audio = self.audio_duration.unwrap_or(elapsed);
         let audio_ms = audio.as_millis();
         let stt_end = self.stt_duration.map(|d| audio + d);
@@ -898,14 +932,15 @@ impl<'a> DictationLatencyMetrics<'a> {
             generation: self.generation,
             released_ms: self.released_ms,
             recording_ms: self.recording_duration.as_millis(),
+            hotkey_ms: self.hotkey_ms,
             audio_ms,
             stt_ms: self
                 .audio_duration
                 .map(|_| stt_end.unwrap_or(elapsed).as_millis() - audio_ms),
             cleanup_ms: stt_end
                 .map(|end| cleanup_end.unwrap_or(elapsed).as_millis() - end.as_millis()),
-            insert_ms: cleanup_end.map(|end| total_ms - end.as_millis()),
-            total_ms,
+            insert_ms: cleanup_end.map(|end| pipeline_ms - end.as_millis()),
+            total_ms: pipeline_ms + u128::from(self.hotkey_ms.unwrap_or_default()),
             route: self.route,
             outcome: self.outcome,
             background,
@@ -929,6 +964,7 @@ impl<'a> DictationLatencyMetrics<'a> {
             "[metrics] dictation_latency {}",
             serde_json::json!({
                 "recording_duration_ms": self.recording_duration.as_millis(),
+                "hotkey_duration_ms": sample.hotkey_ms,
                 "audio_duration_ms": sample.audio_ms,
                 "stt_duration_ms": sample.stt_ms,
                 "cleanup_duration_ms": sample.cleanup_ms,
@@ -1030,10 +1066,14 @@ impl StreamingRecording {
 
     #[cfg(test)]
     fn finish(self) -> Option<StreamingText> {
-        self.finish_with_backstop(|| {})
+        self.finish_with_backstop(None, || {})
     }
 
-    fn finish_with_backstop(mut self, on_slow: impl FnOnce()) -> Option<StreamingText> {
+    fn finish_with_backstop(
+        mut self,
+        quiet_since: Option<Instant>,
+        on_slow: impl FnOnce(),
+    ) -> Option<StreamingText> {
         drop(self.sender.take());
         // A session whose handshake never completed has no transcript to
         // drain, so release goes straight to batch instead of burning the
@@ -1060,29 +1100,35 @@ impl StreamingRecording {
             match self.result.lock() {
                 Ok(result) => {
                     if let Some(text) = best_streaming_text(&result) {
-                        // A final can correct a longer partial or change just one word.
+                        let confirmed_tail = result.final_covers_tail(quiet_since);
+                        // Count stability during capture only for a final after the
+                        // last voice frame. Still allow for replies to the close.
                         if text != best {
                             best = text;
-                            last_best_change = Instant::now();
+                            last_best_change = if confirmed_tail {
+                                result.final_received_at.unwrap_or_else(Instant::now)
+                            } else {
+                                Instant::now()
+                            };
                         }
-                        if final_streaming_result_is_ready(
-                            started,
-                            last_best_change,
-                            result.latest_final.is_some(),
-                            result.latest_partial.is_some(),
-                        ) {
+                        if result.error.is_some() || result.stream_died_mid_session {
+                            break;
+                        }
+                        if result.can_accept_final(quiet_since, started, last_best_change) {
                             info!(
                                 "[stt] streaming_result {}",
                                 serde_json::json!({
                                     "chars": best.chars().count(),
                                     "drain_ms": started.elapsed().as_millis(),
                                     "idle_ms": last_best_change.elapsed().as_millis(),
+                                    "confirmed_tail": confirmed_tail,
                                     "source": "final",
                                 })
                             );
                             return Some(StreamingText {
                                 text: best,
                                 source: "final",
+                                confirmed_tail,
                             });
                         }
                         if stable_streaming_best_is_ready(
@@ -1101,6 +1147,7 @@ impl StreamingRecording {
                             return Some(StreamingText {
                                 text: best,
                                 source: "stable_best_available",
+                                confirmed_tail: false,
                             });
                         }
                     }
@@ -1130,6 +1177,7 @@ impl StreamingRecording {
             Some(StreamingText {
                 text: best,
                 source: "best_available",
+                confirmed_tail: false,
             })
         }
     }
@@ -1224,17 +1272,55 @@ where
     }
 }
 
+impl StreamingTranscript {
+    fn can_accept_final(
+        &self,
+        quiet_since: Option<Instant>,
+        started: Instant,
+        last_change: Instant,
+    ) -> bool {
+        // A final from a pause is not proof that the next segment is done.
+        // Keep draining, then verify against the complete audio if still stale.
+        let stale = self.final_received_at.is_some_and(|received| {
+            received + Duration::from_millis(150) < quiet_since.unwrap_or(started)
+        });
+        !stale
+            && self
+                .audio_sent_at
+                .is_some_and(|sent| sent.elapsed() >= Duration::from_millis(120))
+            && started.elapsed() >= Duration::from_millis(120)
+            && final_streaming_result_is_ready(
+                started,
+                last_change,
+                self.latest_final.is_some(),
+                self.latest_partial.is_some(),
+                self.final_covers_tail(quiet_since),
+            )
+    }
+
+    fn final_covers_tail(&self, quiet_since: Option<Instant>) -> bool {
+        self.final_received_at
+            .zip(quiet_since)
+            .is_some_and(|(received, quiet)| received >= quiet)
+            && self.error.is_none()
+            && !self.stream_died_mid_session
+            && self.latest_partial.is_none()
+    }
+}
+
 fn final_streaming_result_is_ready(
     started: Instant,
     last_best_change: Instant,
     has_final: bool,
     has_partial: bool,
+    confirmed_tail: bool,
 ) -> bool {
     final_streaming_result_is_ready_elapsed(
         started.elapsed(),
         last_best_change.elapsed(),
         has_final,
         has_partial,
+        confirmed_tail,
     )
 }
 
@@ -1243,8 +1329,12 @@ fn final_streaming_result_is_ready_elapsed(
     idle: Duration,
     has_final: bool,
     has_partial: bool,
+    confirmed_tail: bool,
 ) -> bool {
-    has_final && !has_partial && total >= STREAMING_DRAIN_MIN && idle >= STREAMING_FINAL_RESULT_IDLE
+    has_final
+        && !has_partial
+        && idle >= STREAMING_FINAL_RESULT_IDLE
+        && (confirmed_tail || total >= STREAMING_DRAIN_MIN)
 }
 
 fn stable_streaming_best_is_ready(
@@ -1286,48 +1376,74 @@ fn streaming_batch_fallback_reason(
     text: &str,
     source: &str,
     recording_duration: Duration,
+    confirmed_speech_ms: Option<usize>,
 ) -> Option<&'static str> {
     let words = text.split_whitespace().count();
+    // A pause can put a complete final just below 90 words/minute. Only
+    // relax that boundary when the tail is accounted for and speech is sparse.
+    let paused = source == "final"
+        && confirmed_speech_ms.is_some_and(|ms| ms > 0 && ms <= words.saturating_mul(250))
+        && words.saturating_mul(1_000) >= recording_duration.as_millis() as usize * 14 / 10;
     if recording_duration >= Duration::from_secs(6)
+        && !paused
         && words.saturating_mul(1_000) < recording_duration.as_millis() as usize * 3 / 2
     {
         return Some("low_streaming_word_rate");
     }
     match source {
-        "final" | "stable_best_available" => None,
+        "final" => None,
         _ => Some("non_final_streaming_result"),
     }
 }
 
-/// Decide the final transcript when the streaming result is healthy: the
-/// batch model re-runs over the same audio inside the bounded window, and
-/// its transcript replaces the stream whenever it returns words.
-/// Selection rule measured on the 134-clip harness (laneE, 2026-10-17):
-/// whisper-large-v3-turbo wins even when it returns fewer words than the
-/// stream (17 clips vs 8), so the guard here is emptiness, not word count.
-/// `transcribe_with_model` already errors on empty transcripts and strips
-/// prompt echoes, so any `Err` keeps the streaming text unchanged. Pure
-/// function so the selection is testable without HTTP.
+/// A second pass may fix punctuation or supply a missing ending, never erase it.
 fn final_refine_choice(
     streaming_text: &str,
     batch: Result<String, AppError>,
 ) -> (&'static str, String) {
-    batch.map_or_else(
-        |_| ("final_refine_kept_streaming", streaming_text.to_owned()),
-        |batch| ("final_refine_selected", batch),
-    )
+    if let Ok(batch) = batch
+        && (verification::words(streaming_text) == verification::words(&batch)
+            || verification::prefer_batch(streaming_text, &batch))
+    {
+        return ("final_refine_selected", batch);
+    }
+    ("final_refine_kept_streaming", streaming_text.to_owned())
 }
 
 fn best_streaming_text(result: &StreamingTranscript) -> Option<String> {
     let final_text = result.latest_final.as_deref().unwrap_or_default().trim();
-    let partial_text = result.latest_partial.as_deref().unwrap_or_default().trim();
-    match (final_text.is_empty(), partial_text.is_empty()) {
-        (true, true) => None,
-        (true, false) => Some(partial_text.to_owned()),
-        (false, false) if partial_text.chars().count() > final_text.chars().count() => {
-            Some(partial_text.to_owned())
-        }
-        (false, _) => Some(final_text.to_owned()),
+    let partial = result.latest_partial.as_deref().unwrap_or_default().trim();
+    if partial.is_empty() {
+        return (!final_text.is_empty()).then(|| final_text.to_owned());
+    }
+    if final_text.is_empty() || partial.starts_with(final_text) {
+        return Some(partial.to_owned());
+    }
+    // Some providers restart partials at each pause, others repeat the prefix.
+    // Never discard a new segment just because the previous one was longer.
+    let words = |text: &str| {
+        text.split_whitespace()
+            .map(|w| w.trim_matches(['.', ',', '?', '!']).to_lowercase())
+            .collect::<Vec<_>>()
+    };
+    let prior = words(final_text);
+    let next = words(partial);
+    if next.starts_with(&prior) {
+        return Some(partial.to_owned());
+    }
+    let overlap = (1..=prior.len().min(next.len()).min(24))
+        .rev()
+        .find(|&n| prior.ends_with(&next[..n]))
+        .unwrap_or(0);
+    let suffix = partial
+        .split_whitespace()
+        .skip(overlap)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if suffix.is_empty() {
+        Some(final_text.to_owned())
+    } else {
+        Some(format!("{final_text} {suffix}"))
     }
 }
 
@@ -1406,6 +1522,9 @@ async fn run_stt_stream(
                         && let Err(error) = write.send(Message::Text(frame.into())).await
                     {
                         warn!("streaming close failed: {error}");
+                    }
+                    if let Ok(mut state) = result.lock() {
+                        state.audio_sent_at = Some(Instant::now());
                     }
                     break;
                 }
@@ -1642,9 +1761,13 @@ fn update_streaming_transcript(
         .unwrap_or(false);
     if let Ok(mut result) = result.lock() {
         if is_final {
+            result.final_received_at = Some(Instant::now());
             result.final_segments.push(transcript.to_owned());
             result.latest_final = Some(result.final_segments.join(" "));
             result.latest_partial = None;
+            if let (Some(sink), Some(segment)) = (&result.draft_sink, &result.latest_final) {
+                drop(sink.try_send(segment.clone()));
+            }
         } else {
             result.latest_partial = Some(transcript.to_owned());
         }
@@ -2522,6 +2645,12 @@ impl HotkeyAction {
     }
 }
 
+// The helper stamps native events at occurrence and poll recoveries at
+// first observation. Ignore clocks that jumped or inputs from old helpers.
+fn hotkey_delay_ms(observed: Option<u64>, now: u64) -> Option<u64> {
+    now.checked_sub(observed?).filter(|ms| *ms <= 5_000)
+}
+
 fn run_hotkey_helper(
     app: &Arc<App>,
     root_dir: &Path,
@@ -2555,13 +2684,21 @@ fn run_hotkey_helper(
             continue;
         };
         match message.get("event").and_then(serde_json::Value::as_str) {
-            Some("press") => {
-                if let Err(error) = app.handle_press() {
-                    error!("{error}");
-                }
-            }
-            Some("release") => {
-                if let Err(error) = app.handle_release() {
+            Some(event @ ("press" | "release")) => {
+                let observed = message["observed_ms"].as_u64();
+                let delay = hotkey_delay_ms(observed, unix_time_ms());
+                let source = match message["source"].as_str() {
+                    Some("native") => "native",
+                    Some("poll") => "poll",
+                    _ => "unknown",
+                };
+                info!("[hotkey] {event} source={source} delay_ms={delay:?}");
+                let result = if event == "press" {
+                    app.handle_press(delay.unwrap_or_default())
+                } else {
+                    app.finish_active_recording(RecordingEvent::Release, observed)
+                };
+                if let Err(error) = result {
                     error!("{error}");
                 }
             }
@@ -3078,12 +3215,15 @@ impl App {
         })
     }
 
-    fn handle_press(&self) -> Result<(), AppError> {
+    fn handle_press(&self, delay_ms: u64) -> Result<(), AppError> {
+        let now = Instant::now();
+        let pressed_at = now
+            .checked_sub(Duration::from_millis(delay_ms))
+            .unwrap_or(now);
         // The learning window deletes pairs by rewriting the file behind the
         // runtime's back, so each recording start re-checks it: unchanged
         // mtime means the stat-only common case, a change reloads.
         self.refresh_learned_vocabulary_at(&learned_vocabulary_path());
-        let pressed_at = Instant::now();
         let (selected_microphone_id, selected_microphone_name) = {
             let mut state = self.lock_state()?;
             if state.recording_fsm.handle(RecordingEvent::Press) != RecordingCommand::StartRecording
@@ -3136,7 +3276,7 @@ impl App {
             None
         };
         hub.seal();
-        recording.warmup = self.start_dictation_warmup();
+        recording.warmup = self.start_dictation_warmup(streaming.as_ref());
         recording.streaming = streaming;
         recording.offline_preview = offline_preview;
         // Capture is already running; the duck itself happens on the
@@ -3163,15 +3303,15 @@ impl App {
         Ok(())
     }
 
-    fn handle_release(self: &Arc<Self>) -> Result<(), AppError> {
-        self.finish_active_recording(RecordingEvent::Release)
-    }
-
     fn force_release(self: &Arc<Self>) -> Result<(), AppError> {
-        self.finish_active_recording(RecordingEvent::WatchdogTimeout)
+        self.finish_active_recording(RecordingEvent::WatchdogTimeout, None)
     }
 
-    fn finish_active_recording(self: &Arc<Self>, event: RecordingEvent) -> Result<(), AppError> {
+    fn finish_active_recording(
+        self: &Arc<Self>,
+        event: RecordingEvent,
+        observed: Option<u64>,
+    ) -> Result<(), AppError> {
         let recording = {
             let mut state = self.lock_state()?;
             let taken = if state.recording_fsm.handle(event) == RecordingCommand::FinishRecording {
@@ -3192,13 +3332,19 @@ impl App {
         if let Some((recording, generation)) = recording {
             let app = Arc::clone(self);
             let released_at = Instant::now();
-            let released_ms = unix_time_ms();
+            let received_ms = unix_time_ms();
+            let delay_ms = hotkey_delay_ms(observed, received_ms);
+            let released_ms = received_ms.saturating_sub(delay_ms.unwrap_or_default());
             let spawn_result = std::thread::Builder::new()
                 .name(String::from("bolo-pipeline"))
                 .spawn(move || {
-                    if let Err(error) =
-                        app.finish_recording(recording, released_at, generation, released_ms)
-                    {
+                    if let Err(error) = app.finish_recording(
+                        recording,
+                        released_at,
+                        generation,
+                        released_ms,
+                        delay_ms,
+                    ) {
                         error!("{error}");
                         if app
                             .lock_state()
@@ -3241,6 +3387,7 @@ impl App {
         released_at: Instant,
         generation: u64,
         released_ms: u64,
+        delay_ms: Option<u64>,
     ) -> Result<(), AppError> {
         let mut metrics = DictationLatencyMetrics::new(
             self,
@@ -3249,6 +3396,7 @@ impl App {
             released_at.saturating_duration_since(recording.started_at),
             released_at,
         );
+        metrics.hotkey_ms = delay_ms;
         let trailing = capture_trailing_audio(&recording)?;
         let elapsed = recording.started_at.elapsed();
         // Drain the conditioner's sub-10 ms tail into both consumers while
@@ -3262,6 +3410,11 @@ impl App {
         // hub sender is dropped, so leaving this Arc alive burns the
         // upload's whole wait budget on every dictation.
         recording.hub = None;
+        // The final microphone buffer is now queued. Send the provider's
+        // close while the release path builds the backup WAV and speech stats.
+        if let Some(stream) = recording.streaming.as_mut() {
+            drop(stream.sender.take());
+        }
         // Capture has stopped, so other audio can come back now; the
         // restore runs on the quiet-audio worker and nothing here waits.
         recording.quiet_audio = None;
@@ -3384,7 +3537,7 @@ impl App {
                         .spawn(move || app.verify_streaming_transcript(&payload))
                 };
                 let mut batch = self.config.final_refine.then(start_batch);
-                let result = streaming.finish_with_backstop(|| {
+                let result = streaming.finish_with_backstop(trailing.quiet_since, || {
                     let _ = batch.get_or_insert_with(start_batch);
                 });
                 let verify = || {
@@ -3399,7 +3552,12 @@ impl App {
                         })
                 };
                 if let Some(text) = result {
-                    SttResult::verbatim(self.select_streaming_outcome(text, elapsed, verify))
+                    SttResult::verbatim(self.select_streaming_outcome(
+                        text,
+                        elapsed,
+                        speech.speech_frame_count,
+                        verify,
+                    ))
                 } else {
                     warn!("[stt] streaming_empty_fallback");
                     let verified = verify();
@@ -4272,10 +4430,17 @@ impl App {
         &self,
         streaming: StreamingText,
         recording_duration: Duration,
+        speech_frames: usize,
         verify: impl FnOnce() -> Result<String, AppError>,
     ) -> String {
-        let reason =
-            streaming_batch_fallback_reason(&streaming.text, streaming.source, recording_duration);
+        let reason = streaming_batch_fallback_reason(
+            &streaming.text,
+            streaming.source,
+            recording_duration,
+            streaming
+                .confirmed_tail
+                .then(|| speech_frames.saturating_mul(SPEECH_FRAME_MS)),
+        );
         if let Some(reason) = reason {
             warn!(
                 "[stt] streaming_suspicious_batch_fallback {}",
@@ -4288,10 +4453,7 @@ impl App {
                 })
             );
             match verify() {
-                Ok(batch)
-                    if batch.split_whitespace().count()
-                        > streaming.text.split_whitespace().count() =>
-                {
+                Ok(batch) if verification::prefer_batch(&streaming.text, &batch) => {
                     info!(
                         "[stt] batch_fallback_selected {}",
                         serde_json::json!({
@@ -4319,7 +4481,7 @@ impl App {
                 }
             }
         }
-        // Healthy stream: prefer the refine result when it carries words.
+        // Healthy stream: keep the original words through refinement.
         // `BOLO_FINAL_REFINE=off` inserts the streaming text directly.
         if !self.config.final_refine {
             return streaming.text;
@@ -4336,7 +4498,7 @@ impl App {
         text
     }
 
-    fn start_dictation_warmup(&self) -> DictationWarmup {
+    fn start_dictation_warmup(&self, streaming: Option<&StreamingRecording>) -> DictationWarmup {
         let warmup = DictationWarmup::default();
         let root_dir = self.config.root_dir.clone();
         let primary_model = self.config.stt_model.clone();
@@ -4346,6 +4508,15 @@ impl App {
             .unwrap_or_else(|_| self.config.stt_language.clone());
         let accessibility_context = Arc::clone(&warmup.accessibility_context);
         let stt_request = Arc::clone(&warmup.stt_request);
+        let drafts = streaming.and_then(|stream| {
+            let (sink, receiver) = mpsc::sync_channel(1);
+            stream.result.lock().ok()?.draft_sink = Some(sink);
+            Some((
+                receiver,
+                self.cleanup_rules(vocabulary.clone()),
+                Arc::clone(&warmup.draft),
+            ))
+        });
         if let Err(error) = std::thread::Builder::new()
             .name(String::from("bolo-warmup"))
             .spawn(move || {
@@ -4369,6 +4540,21 @@ impl App {
                         "duration_ms": started.elapsed().as_millis(),
                     })
                 );
+                // Speculate locally only. The stream never waits on cleanup,
+                // and only the accepted result can change usage or history.
+                if let Some((receiver, rules, slot)) = drafts {
+                    for source in receiver {
+                        if let Ok(output) = rules.prepare(&source)
+                            && let Ok(mut draft) = slot.lock()
+                        {
+                            *draft = Some(CleanupDraft {
+                                source,
+                                rules: rules.clone(),
+                                output,
+                            });
+                        }
+                    }
+                }
             })
         {
             warn!("dictation warmup failed to start: {error}");
@@ -4787,45 +4973,34 @@ impl App {
     /// The local correction chain that runs on the cleanup input:
     /// whitespace normalization, known-term canonicalization, vocabulary
     /// aliases and corrections, and filler removal.
-    fn local_cleanup_chain(&self, source: &str, raw: &str) -> Result<String, AppError> {
-        let whitespace_normalized = normalize_transcript(source);
-        info!(
-            "[cleanup] normalize_whitespace {}",
-            serde_json::json!({
-                "before": self.log_text(raw),
-                "after": self.log_text(&whitespace_normalized),
-            })
-        );
-        let normalized = canonicalize_known_terms(&whitespace_normalized);
-        let vocabulary_aliases = self.vocabulary_aliases_snapshot();
-        let alias_normalized = apply_text_replacements(&normalized, &vocabulary_aliases);
-        // Learned corrections run after the user's aliases and never for
-        // source words the user configured anywhere, so explicit user
-        // configuration always wins.
-        let learned_aliases = self.effective_learned_aliases(&vocabulary_aliases);
-        let learned_normalized = apply_text_replacements(&alias_normalized, &learned_aliases);
-        let vocabulary = self.vocabulary_snapshot().unwrap_or_default();
-        let (vocabulary_normalized, matched_vocabulary) =
-            apply_vocabulary_corrections_with_matches(&learned_normalized, &vocabulary);
-        self.record_vocabulary_usage(&matched_vocabulary);
-        info!(
-            "[cleanup] canonicalize_terms {}",
-            serde_json::json!({
-                "before": self.log_text(&whitespace_normalized),
-                "after": self.log_text(&vocabulary_normalized),
-                "vocabulary_count": vocabulary.len(),
-                "alias_count": vocabulary_aliases.len(),
-                "learned_alias_count": learned_aliases.len(),
-            })
-        );
-        let stripped = remove_fillers(&vocabulary_normalized)?;
-        info!(
-            "[cleanup] remove_fillers {}",
-            serde_json::json!({
-                "before": self.log_text(&normalized),
-                "after": self.log_text(&stripped),
-            })
-        );
+    fn cleanup_rules(&self, vocabulary: Vec<String>) -> CleanupRules {
+        let aliases = self.vocabulary_aliases_snapshot();
+        let learned = self.effective_learned_aliases(&aliases);
+        CleanupRules {
+            vocabulary,
+            aliases,
+            learned,
+        }
+    }
+
+    fn local_cleanup_chain(
+        &self,
+        source: &str,
+        warmup: &DictationWarmup,
+    ) -> Result<String, AppError> {
+        let rules = self.cleanup_rules(self.vocabulary_snapshot().unwrap_or_default());
+        let draft = warmup
+            .draft
+            .try_lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .filter(|draft| draft.source == source && draft.rules == rules);
+        info!("[cleanup] speculative_hit={}", draft.is_some());
+        let (stripped, matched) = match draft {
+            Some(draft) => draft.output,
+            None => rules.prepare(source)?,
+        };
+        self.record_vocabulary_usage(&matched);
         Ok(stripped)
     }
 
@@ -4853,7 +5028,7 @@ impl App {
             info!("[cleanup] dropped_known_no_speech_transcript");
             return Ok(PreparedText::default());
         }
-        let stripped = self.local_cleanup_chain(source, raw)?;
+        let stripped = self.local_cleanup_chain(source, warmup)?;
         if is_known_no_speech_transcript(&stripped) {
             info!("[cleanup] dropped_known_no_speech_transcript");
             return Ok(PreparedText::default());
@@ -4893,21 +5068,27 @@ impl App {
                 "word_count": stripped.split_whitespace().count(),
             })
         );
-        if !should_cleanup {
-            let replacements = self.replacements_snapshot();
-            let mut final_text = apply_text_replacements(&stripped, &replacements);
-            // Keep explicit replacements and command arguments intact. Only
-            // consult the cached target, never wait for an accessibility read.
-            if self.config.llm_cleanup == CleanupMode::Grammar
-                && final_text == stripped
-                && grammar::is_english(&self.stt_language()?)
-                && !matches!(warmup.accessibility_context(), WarmupValue::Ready(Some(ctx))
-                    if is_terminal_app(&ctx.bundle_id))
-                && parse_command(&final_text, true).is_none()
-            {
-                let edits = grammar::correct(&mut final_text);
+        let replacements = self.replacements_snapshot();
+        let mut final_text = apply_text_replacements(&stripped, &replacements);
+        let mut cleanup_input = stripped;
+        // Give the history formatter the same corrected wording as the paste.
+        // Never rewrite a configured substitution or a command argument.
+        if matches!(
+            self.config.llm_cleanup,
+            CleanupMode::Grammar | CleanupMode::Auto
+        ) && final_text == cleanup_input
+            && grammar::is_english(&self.stt_language()?)
+            && !matches!(warmup.accessibility_context(), WarmupValue::Ready(Some(ctx))
+                if is_terminal_app(&ctx.bundle_id))
+            && parse_command(&final_text, true).is_none()
+        {
+            let edits = grammar::correct(&mut final_text);
+            if edits != 0 {
                 info!("[cleanup] local_grammar edits={edits}");
+                cleanup_input.clone_from(&final_text);
             }
+        }
+        if !should_cleanup {
             info!(
                 "[cleanup] final_without_llm {}",
                 serde_json::json!({
@@ -4922,21 +5103,19 @@ impl App {
                 cleanup_input: None,
             });
         }
-        let replacements = self.replacements_snapshot();
-        let fallback_text = apply_text_replacements(&stripped, &replacements);
         info!(
             "[cleanup] deferred_llm_cleanup {}",
             serde_json::json!({
-                "fallback_text": self.log_text(&fallback_text),
+                "fallback_text": self.log_text(&final_text),
                 "reason": cleanup_reason,
                 "replacement_count": replacements.len(),
             })
         );
         Ok(PreparedText {
-            text: fallback_text,
+            text: final_text,
             llm_cleanup_ran: false,
             llm_cleanup_deferred: true,
-            cleanup_input: Some(stripped),
+            cleanup_input: Some(cleanup_input),
         })
     }
 
@@ -11025,6 +11204,19 @@ impl TrailingCapture {
         }
     }
 
+    fn observe_buffer(&mut self, chunk: &[i16], sample_rate: u32) -> TrailingDecision {
+        // A single callback can contain both the quiet deadline and the
+        // start of another word. Inspect its last frame before deciding.
+        let mut decision = TrailingDecision::KeepListening;
+        for frame in chunk.chunks(frame_len_for(sample_rate)) {
+            let span = Duration::from_secs_f64(
+                f64::from(u32::try_from(frame.len()).unwrap_or(u32::MAX)) / f64::from(sample_rate),
+            );
+            decision = self.observe(frame_rms(frame), span);
+        }
+        decision
+    }
+
     fn observe(&mut self, chunk_rms: f32, chunk_span: Duration) -> TrailingDecision {
         self.total = self.total.saturating_add(chunk_span);
         if chunk_rms < self.threshold_rms {
@@ -11067,11 +11259,28 @@ impl TrailingCapture {
 
 #[derive(Clone, Copy, Debug)]
 struct TrailingCaptureReport {
+    quiet_since: Option<Instant>,
     extra: Duration,
     threshold_rms: f32,
     floor_rms: f32,
     release_rms: f32,
     stop_reason: &'static str,
+}
+
+// Require 320 ms of individually quiet frames, not just a low average.
+// Leave 80 ms for capture jitter and a partially filled last frame.
+fn quiet_tail_start(frames: &[f32], threshold: f32) -> Option<Instant> {
+    let quiet = frames
+        .iter()
+        .rev()
+        .take_while(|&&rms| rms < threshold)
+        .count();
+    if quiet < 16 || quiet == frames.len() {
+        return None;
+    }
+    Instant::now().checked_sub(Duration::from_millis(
+        ((quiet - 4) * SPEECH_FRAME_MS) as u64,
+    ))
 }
 
 /// Keeps the microphone open past key release until the tail actually goes quiet.
@@ -11088,21 +11297,23 @@ fn capture_trailing_audio(recording: &ActiveRecording) -> Result<TrailingCapture
     let sample_rate = recording.sample_rate;
     let release_window = frame_len_for(sample_rate).saturating_mul(6);
 
-    let (mut cursor, floor_rms, peak_rms, release_rms) = {
+    let (mut cursor, floor_rms, peak_rms, release_rms, tail_frames) = {
         let samples = recording
             .samples
             .lock()
-            .map_err(|error| AppError::PoisonedMutex(error.to_string()))?;
+            .map_err(|error| AppError::PoisonedMutex(error.to_string()))?
+            .clone();
         let series = frame_rms_series(&samples, sample_rate);
         let floor = noise_floor_rms(&series);
         let peak = series.iter().copied().fold(0.0_f32, f32::max);
         let tail_start = samples.len().saturating_sub(release_window);
         let release = frame_rms(&samples[tail_start..]);
-        (samples.len(), floor, peak, release)
+        (samples.len(), floor, peak, release, series)
     };
 
     let Some(threshold) = trailing_stop_threshold(floor_rms, peak_rms) else {
         return Ok(TrailingCaptureReport {
+            quiet_since: None,
             extra: Duration::ZERO,
             threshold_rms: 0.0,
             floor_rms: floor_rms.unwrap_or_default(),
@@ -11111,18 +11322,19 @@ fn capture_trailing_audio(recording: &ActiveRecording) -> Result<TrailingCapture
         });
     };
     let mut report = TrailingCaptureReport {
+        quiet_since: None,
         extra: Duration::ZERO,
         threshold_rms: threshold,
         floor_rms: floor_rms.unwrap_or_default(),
         release_rms,
         stop_reason: "settled",
     };
-    if release_rms < threshold {
+    if release_rms < threshold && tail_frames.iter().rev().take(7).all(|&rms| rms < threshold) {
+        report.quiet_since = quiet_tail_start(&tail_frames, threshold);
         return Ok(report);
     }
 
     let mut capture = TrailingCapture::new(threshold);
-    let frame_len = frame_len_for(sample_rate);
     let started = Instant::now();
     loop {
         std::thread::sleep(TRAILING_POLL_INTERVAL);
@@ -11144,15 +11356,14 @@ fn capture_trailing_audio(recording: &ActiveRecording) -> Result<TrailingCapture
         // Only real audio advances the quiet timer. A poll landing between two
         // buffer deliveries is not silence, it is nothing, and counting it as quiet
         // would cut the tail short on a device with a long buffer.
-        for frame in chunk.chunks(frame_len) {
-            let span = Duration::from_secs_f64(
-                f64::from(u32::try_from(frame.len()).unwrap_or(u32::MAX)) / f64::from(sample_rate),
-            );
-            if let TrailingDecision::Stop(reason) = capture.observe(frame_rms(frame), span) {
-                report.stop_reason = reason;
-                report.extra = started.elapsed();
-                return Ok(report);
+        if let TrailingDecision::Stop(reason) = capture.observe_buffer(&chunk, sample_rate) {
+            report.stop_reason = reason;
+            report.extra = started.elapsed();
+            if reason == "quiet" {
+                report.quiet_since = Instant::now()
+                    .checked_sub(capture.quiet_for.saturating_sub(Duration::from_millis(80)));
             }
+            return Ok(report);
         }
         if started.elapsed() >= TRAILING_CAPTURE_CAP {
             report.stop_reason = "cap";
@@ -11589,7 +11800,8 @@ fn verbatim_word_mismatch(gate_enabled: bool, raw: &str, cleaned: &str) -> bool 
 }
 
 fn canonicalize_known_terms(text: &str) -> String {
-    let replacements = [
+    static REPLACEMENTS: OnceLock<Vec<(Regex, &str)>> = OnceLock::new();
+    let replacements = REPLACEMENTS.get_or_init(|| [
         (
             r"(?i)\bwhisper flow\b|\bwisper flow\b|\bvoisei\b|\bvoisey\b",
             "Wispr Flow",
@@ -11621,12 +11833,10 @@ fn canonicalize_known_terms(text: &str) -> String {
         ),
         (r"(?i)\btabily\b|\btavoli\b|\btavily\b", "Tavily"),
         (r"(?i)\bkimmi\b|\bkimi\b", "Kimi"),
-    ];
+    ].into_iter().filter_map(|(pattern, replacement)| Regex::new(pattern).ok().map(|regex| (regex, replacement))).collect());
     let mut result = text.to_owned();
-    for (pattern, replacement) in replacements {
-        if let Ok(regex) = Regex::new(pattern) {
-            result = regex.replace_all(&result, replacement).into_owned();
-        }
+    for (regex, replacement) in replacements {
+        result = regex.replace_all(&result, *replacement).into_owned();
     }
     result.trim().to_owned()
 }
@@ -11648,18 +11858,19 @@ fn apply_vocabulary_corrections_with_matches(
     if pieces.is_empty() {
         return (text.to_owned(), Vec::new());
     }
+    let tokens = span_tokens(text, &pieces);
 
     let mut result = String::with_capacity(text.len());
     let mut matched = Vec::new();
     let mut cursor = 0;
     let mut index = 0;
     while index < pieces.len() {
-        if let Some(match_) = best_vocabulary_match(text, &pieces, index, &terms) {
+        if let Some(match_) = best_vocabulary_match(text, &pieces, &tokens, index, &terms) {
             result.push_str(&text[cursor..match_.start]);
-            result.push_str(match_.term);
+            result.push_str(match_.term.text);
             cursor = match_.end;
             index += match_.word_count;
-            matched.push(normalize_for_matching(match_.term));
+            matched.push(match_.term.normalized.clone());
         } else {
             index += 1;
         }
@@ -11670,8 +11881,11 @@ fn apply_vocabulary_corrections_with_matches(
 
 #[derive(Clone, Debug)]
 struct VocabularyTerm<'a> {
-    term: &'a str,
+    text: &'a str,
     normalized: String,
+    joined: String,
+    tokens: Vec<String>,
+    char_count: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -11682,7 +11896,7 @@ struct WordPiece {
 
 #[derive(Clone, Copy, Debug)]
 struct VocabularyMatch<'a> {
-    term: &'a str,
+    term: &'a VocabularyTerm<'a>,
     start: usize,
     end: usize,
     word_count: usize,
@@ -11697,7 +11911,13 @@ fn vocabulary_terms(vocabulary: &[String]) -> Vec<VocabularyTerm<'_>> {
         .filter(|term| !term.is_empty())
         .filter_map(|term| {
             let normalized = normalize_for_matching(term);
-            (normalized.chars().count() >= 4).then_some(VocabularyTerm { term, normalized })
+            (normalized.chars().count() >= 4).then(|| VocabularyTerm {
+                text: term,
+                joined: normalized.replace(' ', ""),
+                normalized,
+                tokens: span_tokens(term, &word_pieces(term)),
+                char_count: term.chars().count(),
+            })
         })
         .collect()
 }
@@ -11728,8 +11948,8 @@ fn word_pieces(text: &str) -> Vec<WordPiece> {
 
 /// Tokens of a span, lowercased with number words unified to digits: the
 /// unit for per-token alignment.
-fn span_tokens(text: &str) -> Vec<String> {
-    word_pieces(text)
+fn span_tokens(text: &str, pieces: &[WordPiece]) -> Vec<String> {
+    pieces
         .iter()
         .map(|piece| normalize_for_comparison(&text[piece.start..piece.end]))
         .collect()
@@ -11738,15 +11958,13 @@ fn span_tokens(text: &str) -> Vec<String> {
 /// True when the two spans differ only by a trailing plural `s` on one
 /// token: "release notes" is not a mishearing of "release note", and
 /// snapping it would corrupt legitimate plurals.
-fn span_plural_variant(left: &str, right: &str) -> bool {
-    let left_tokens = span_tokens(left);
-    let right_tokens = span_tokens(right);
+fn span_plural_variant(left_tokens: &[String], right_tokens: &[String]) -> bool {
     if left_tokens.len() != right_tokens.len() {
         return false;
     }
     left_tokens
         .iter()
-        .zip(&right_tokens)
+        .zip(right_tokens)
         .any(|(left_token, right_token)| {
             left_token != right_token
                 && (left_token.strip_suffix('s') == Some(right_token.as_str())
@@ -11761,14 +11979,16 @@ fn span_plural_variant(left: &str, right: &str) -> bool {
 /// This catches the mishears the joined string comparison cannot ("ova
 /// three" for "nova three": per-token distance 1, joined distance 6)
 /// without adopting the plural-to-singular snap.
-fn aligned_span_score(spoken: &str, term: &str) -> Option<usize> {
-    let spoken_tokens = span_tokens(spoken);
-    let term_tokens = span_tokens(term);
+fn aligned_span_score(
+    spoken_tokens: &[String],
+    term_tokens: &[String],
+    max_raw_chars: usize,
+) -> Option<usize> {
     if spoken_tokens.is_empty() || spoken_tokens.len() != term_tokens.len() {
         return None;
     }
     let mut total = 0;
-    for (spoken_token, term_token) in spoken_tokens.iter().zip(&term_tokens) {
+    for (spoken_token, term_token) in spoken_tokens.iter().zip(term_tokens) {
         if spoken_token == term_token {
             continue;
         }
@@ -11796,7 +12016,7 @@ fn aligned_span_score(spoken: &str, term: &str) -> Option<usize> {
     }
     // The joined allowance still caps the total so long spans cannot
     // accumulate unbounded tolerance.
-    let joined_allowed = match spoken.chars().count().max(term.chars().count()) {
+    let joined_allowed = match max_raw_chars {
         0..=5 => 1,
         6..=9 => 2,
         _ => 3,
@@ -11820,14 +12040,14 @@ fn english_words() -> &'static HashSet<String> {
     })
 }
 
-/// Whether one spoken word may fuzzy-snap to a one-word term. Replaying
+/// Guards on fuzzy matches between one spoken word and a one-word term. Replaying
 /// Willow's 3,984 transcripts against the personal vocabulary (2026-11-01)
 /// found every false snap in one of these classes: a real word or name
 /// ("post" -> "paste", "Linda" -> "Linear"), an acronym ("API" -> "Vapi",
 /// 76 times), a plural or possessive ("Telnyx's"), or a different opening
 /// sound ("mini" -> "Gemini"). V/W and C/K stay interchangeable so
 /// "wapicon" still reaches "`VapiCon`".
-fn single_word_snap_allowed(spoken: &str, normalized: &str, term: &str) -> bool {
+fn is_spoken_acronym(spoken: &str) -> bool {
     let letters = spoken
         .chars()
         .filter(|character| character.is_alphabetic())
@@ -11837,10 +12057,13 @@ fn single_word_snap_allowed(spoken: &str, normalized: &str, term: &str) -> bool 
         Some((&'s', rest)) if rest.len() >= 2 => rest,
         _ => letters.as_slice(),
     };
-    let acronym = stem_letters.len() >= 2
+    stem_letters.len() >= 2
         && stem_letters
             .iter()
-            .all(|character| character.is_uppercase());
+            .all(|character| character.is_uppercase())
+}
+
+fn single_word_snap_allowed(normalized: &str, term: &str) -> bool {
     let plural_or_possessive =
         normalized.strip_suffix('s') == Some(term) || term.strip_suffix('s') == Some(normalized);
     let onset = |text: &str| match text.chars().next() {
@@ -11848,10 +12071,7 @@ fn single_word_snap_allowed(spoken: &str, normalized: &str, term: &str) -> bool 
         Some('k') => Some('c'),
         other => other,
     };
-    !acronym
-        && !plural_or_possessive
-        && !is_english_word(spoken)
-        && onset(normalized) == onset(term)
+    !plural_or_possessive && onset(normalized) == onset(term)
 }
 
 /// Whether `word` is an ordinary English word, allowing the common
@@ -11872,6 +12092,7 @@ fn is_english_word(word: &str) -> bool {
 fn best_vocabulary_match<'a>(
     text: &str,
     pieces: &[WordPiece],
+    tokens: &[String],
     index: usize,
     terms: &'a [VocabularyTerm<'a>],
 ) -> Option<VocabularyMatch<'a>> {
@@ -11887,24 +12108,33 @@ fn best_vocabulary_match<'a>(
         }
         // A span that already is a term verbatim stays: skipping only that
         // term let a phonetic neighbor win, so "OpenCode" became "OpenClaw".
-        if terms.iter().any(|term| spoken == term.term) {
+        if terms.iter().any(|term| spoken == term.text) {
             continue;
         }
+        if word_count == 1 && is_english_word(spoken) {
+            continue;
+        }
+        let acronym = word_count == 1 && is_spoken_acronym(spoken);
+        let spoken_tokens = &tokens[index..index + word_count];
+        let char_count = spoken.chars().count();
+        let joined = normalized.replace(' ', "");
         for term in terms {
             // A partial span (fewer words than the term itself) must match
             // exactly: "nova" sits within edit distance of "nova 3", and
             // letting it match re-expands the prefix while the trailing
             // fragment reattaches as "nova-3-3" (live dictation,
             // 2026-10-17). Full-span matches keep their fuzzy scoring.
-            let term_piece_count = word_pieces(term.term).len();
+            let term_piece_count = term.tokens.len();
             if word_count < term_piece_count && normalized != term.normalized {
                 continue;
             }
             // Plurals never snap: "release notes" is legitimate text, not
             // a mishearing of "release note".
-            if word_count >= 2 && span_plural_variant(spoken, term.term) {
+            if word_count >= 2 && span_plural_variant(spoken_tokens, &term.tokens) {
                 continue;
             }
+            let aligned =
+                || aligned_span_score(spoken_tokens, &term.tokens, char_count.max(term.char_count));
             // Exact matches only take the term's casing, and never on a real
             // English word. A span longer than
             // the term must join into it exactly ("Higgs field", "Tor box"):
@@ -11914,26 +12144,21 @@ fn best_vocabulary_match<'a>(
             // acronym, and plural mishearings are left to context-aware
             // repair (see `single_word_snap_allowed`).
             let score = if normalized == term.normalized {
-                // "linear ticket" is not always the Linear app.
-                (word_count > 1 || !is_english_word(spoken)).then_some(0)
+                Some(0)
             } else if word_count > term_piece_count {
-                (normalized.replace(' ', "") == term.normalized.replace(' ', "")).then_some(1)
+                (joined == term.joined).then_some(1)
             } else if word_count >= 2 {
-                aligned_span_score(spoken, term.term)
-            } else if single_word_snap_allowed(spoken, &normalized, &term.normalized) {
-                vocabulary_match_score(&normalized, &term.normalized)
-                    .or_else(|| aligned_span_score(spoken, term.term))
+                aligned()
+            } else if !acronym && single_word_snap_allowed(&normalized, &term.normalized) {
+                vocabulary_match_score(&normalized, &term.normalized).or_else(aligned)
             } else {
                 None
             };
             let Some(score) = score else {
                 continue;
             };
-            if spoken == term.term {
-                continue;
-            }
             let candidate = VocabularyMatch {
-                term: term.term,
+                term,
                 start,
                 end,
                 word_count,
@@ -12045,21 +12270,28 @@ const fn soundex_digit(character: char) -> char {
 }
 
 fn remove_fillers(text: &str) -> Result<String, AppError> {
-    let patterns = [
-        (r"(?i)\b(um+|uh+|hmm+|mhm)\b[,.]?\s*", ""),
-        // Keep literal uses such as "do you know", "turn right" and "one and all".
-        (r"(?i)(^|,\s+)you know,\s+", "$1"),
-        (r"(?i),\s+right\?$", ""),
-        (r"([.!?])([A-Z])", "$1 $2"),
-        (r" {2,}", " "),
-        (r"^\s*[,;]\s*", ""),
-        (r"\s+([.,!?;:])", "$1"),
-    ];
+    static PATTERNS: OnceLock<Result<Vec<(Regex, &str)>, regex::Error>> = OnceLock::new();
+    let patterns = PATTERNS
+        .get_or_init(|| {
+            [
+                (r"(?i)\b(um+|uh+|hmm+|mhm)\b[,.]?\s*", ""),
+                // Keep literal uses such as "do you know", "turn right" and "one and all".
+                (r"(?i)(^|,\s+)you know,\s+", "$1"),
+                (r"(?i),\s+right\?$", ""),
+                (r"([.!?])([A-Z])", "$1 $2"),
+                (r" {2,}", " "),
+                (r"^\s*[,;]\s*", ""),
+                (r"\s+([.,!?;:])", "$1"),
+            ]
+            .into_iter()
+            .map(|(pattern, replacement)| Regex::new(pattern).map(|regex| (regex, replacement)))
+            .collect()
+        })
+        .as_ref()
+        .map_err(|error| AppError::Transcription(error.to_string()))?;
     let mut result = text.trim().to_owned();
-    for (pattern, replacement) in patterns {
-        let regex =
-            Regex::new(pattern).map_err(|error| AppError::Transcription(error.to_string()))?;
-        result = regex.replace_all(&result, replacement).into_owned();
+    for (regex, replacement) in patterns {
+        result = regex.replace_all(&result, *replacement).into_owned();
     }
     Ok(result.trim().to_owned())
 }
@@ -17076,14 +17308,48 @@ mod tests {
 
     #[test]
     fn aligned_span_score_matches_per_token_mishears() {
+        let score = |spoken: &str, term: &str| {
+            aligned_span_score(
+                &super::span_tokens(spoken, &super::word_pieces(spoken)),
+                &super::span_tokens(term, &super::word_pieces(term)),
+                spoken.chars().count().max(term.chars().count()),
+            )
+        };
         // A dropped first letter in one token: per-token distance 1, which
         // the joined comparison (distance 6) can never see.
-        assert!(aligned_span_score("ova three", "nova-3").is_some());
+        assert_eq!(score("ova three", "nova-3"), Some(11));
         // Curated mishears keep matching through the aligned path.
-        assert!(aligned_span_score("cloud code", "Claude Code").is_some());
-        assert!(aligned_span_score("wispr flo", "Wispr Flow").is_some());
+        assert!(score("cloud code", "Claude Code").is_some());
+        assert!(score("wispr flo", "Wispr Flow").is_some());
         // Token-count mismatches never align.
-        assert!(aligned_span_score("claude code base", "Claude Code").is_none());
+        assert!(score("claude code base", "Claude Code").is_none());
+    }
+
+    #[test]
+    fn vocabulary_correction_prefers_longer_ties_then_vocabulary_order() {
+        let mut terms = ["NovaThree", "nova-3", "NovaThreePro"].map(String::from);
+        // Both the exact join and the number-aligned pair score one.
+        let (out, matched) =
+            apply_vocabulary_corrections_with_matches("nova three pro, nova three", &terms);
+        assert_eq!(out, "NovaThreePro, NovaThree");
+        assert_eq!(matched, ["novathreepro", "novathree"]);
+
+        terms.swap(0, 1);
+        let (reordered, reordered_matches) =
+            apply_vocabulary_corrections_with_matches("nova three", &terms);
+        assert_eq!(reordered, "nova-3");
+        assert_eq!(reordered_matches, ["nova 3"]);
+    }
+
+    #[test]
+    fn vocabulary_correction_keeps_joined_digits_distinct_from_number_words() {
+        let terms = ["Nova3", "Release Note"].map(String::from);
+        let (out, matched) = apply_vocabulary_corrections_with_matches(
+            "nova three, nova 3, release notes, Nova3, nova 3",
+            &terms,
+        );
+        assert_eq!(out, "nova three, Nova3, release notes, Nova3, Nova3");
+        assert_eq!(matched, ["nova3", "nova3"]);
     }
 
     #[test]
@@ -17806,6 +18072,10 @@ mod tests {
 
     #[test]
     #[ignore = "requires a clean HOME, setup-saved Telnyx key and synthetic 16 kHz mono WAV"]
+    #[expect(
+        clippy::print_stderr,
+        reason = "opt-in live test reports timings without transcript text"
+    )]
     fn live_public_dictation() -> Result<(), AppError> {
         assert_eq!(
             env::var("BOLO_SYNTHETIC_TEST").as_deref(),
@@ -17825,29 +18095,57 @@ mod tests {
         let stream = app
             .start_streaming_recording(&hub, audio.sample_rate)
             .ok_or_else(|| AppError::Transcription("missing stream".into()))?;
+        let warmup = DictationWarmup::default();
         hub.seal();
         for chunk in audio.samples.chunks(320) {
             hub.on_audio(chunk);
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         drop(hub);
+        let released = std::time::Instant::now();
+        let frames = super::frame_rms_series(&audio.samples, audio.sample_rate);
+        let quiet = super::quiet_tail_start(&frames, super::TRAILING_SPEECH_RMS_THRESHOLD);
         let result = stream
-            .finish()
+            .finish_with_backstop(quiet, || {})
             .ok_or_else(|| AppError::Transcription("empty stream".into()))?;
-        let warmup = DictationWarmup::default();
+        assert!(quiet.is_some() || !result.confirmed_tail);
+        let check = |stage: &str, text: &str| {
+            assert!(
+                content_words(text)
+                    .last()
+                    .is_some_and(|word| word == "friday"),
+                "{stage} lost the last word of the synthetic phrase"
+            );
+            eprintln!(
+                "{stage}: ending intact at {} ms",
+                released.elapsed().as_millis()
+            );
+        };
+        check(result.source, &result.text);
         *warmup
             .accessibility_context
             .lock()
             .map_err(|e| AppError::PoisonedMutex(e.to_string()))? = super::WarmupValue::Ready(None);
-        let cleaned = app.cleanup_transcript(&result.text, &warmup)?;
-        let verified = app.verify_streaming_transcript(&wav)?;
-        let batch = app.transcribe(&wav, &warmup)?;
-        for text in [result.text, cleaned, verified, batch.text] {
-            assert!(
-                text.to_lowercase().contains("friday"),
-                "expected the last word of the synthetic phrase"
-            );
+        let selected = app.select_streaming_outcome(
+            result,
+            std::time::Duration::from_millis((frames.len() * super::SPEECH_FRAME_MS) as u64),
+            speech_stats(&audio.samples, audio.sample_rate).speech_frame_count,
+            || app.verify_streaming_transcript(&wav),
+        );
+        check("selected", &selected);
+        check(
+            "paste ready",
+            &app.prepare_text(&selected, &warmup, None)?.text,
+        );
+        if env::var("BOLO_TEST_ENDINGS_ONLY").as_deref() == Ok("1") {
+            return Ok(());
         }
+        let cleaned = app.cleanup_transcript(&selected, &warmup)?;
+        check("cleanup", &cleaned);
+        let verified = app.verify_streaming_transcript(&wav)?;
+        check("verification", &verified);
+        let batch = app.transcribe(&wav, &warmup)?;
+        check("batch", &batch.text);
         Ok(())
     }
 
@@ -17941,8 +18239,10 @@ mod tests {
                 super::StreamingText {
                     text: "hello world".into(),
                     source: "final",
+                    confirmed_tail: false,
                 },
                 std::time::Duration::from_secs(duration),
+                40,
                 || {
                     called = true;
                     Ok("hello world again".into())
@@ -17958,6 +18258,87 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn late_syllable_inside_the_same_audio_buffer_resets_quiet() {
+        let mut capture = super::TrailingCapture::new(0.002);
+        let mut samples = vec![0; 320 * 15];
+        samples[320 * 14..].fill(800);
+        assert_eq!(
+            capture.observe_buffer(&samples, 16_000),
+            super::TrailingDecision::KeepListening
+        );
+        assert_eq!(
+            capture.observe_buffer(&[0; 320 * 13], 16_000),
+            super::TrailingDecision::Stop("quiet")
+        );
+    }
+
+    #[test]
+    fn cleanup_drafts_require_identical_words_and_rules() -> Result<(), AppError> {
+        let app = plain_test_app();
+        let warmup = DictationWarmup::default();
+        for (changed_rules, source, expected) in [
+            (false, "send it", "cached"),
+            (true, "send it", "send it"),
+            (false, "send it on Friday", "send it on Friday"),
+        ] {
+            let mut rules = app.cleanup_rules(app.vocabulary_snapshot()?);
+            if changed_rules {
+                rules.vocabulary.push("changed".to_owned());
+            }
+            *warmup
+                .draft
+                .lock()
+                .map_err(|e| AppError::PoisonedMutex(e.to_string()))? = Some(super::CleanupDraft {
+                source: "send it".to_owned(),
+                rules,
+                output: ("cached".to_owned(), vec![]),
+            });
+            assert_eq!(app.local_cleanup_chain(source, &warmup)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quiet_tail_requires_speech_then_uninterrupted_silence() {
+        let mut frames = [0.0; 17];
+        assert!(super::quiet_tail_start(&frames, 0.002).is_none());
+        frames[0] = 0.02;
+        assert!(super::quiet_tail_start(&frames, 0.002).is_some());
+        frames[14] = 0.003;
+        assert!(super::quiet_tail_start(&frames, 0.002).is_none());
+    }
+
+    #[test]
+    fn a_late_final_after_an_old_final_keeps_the_last_words() {
+        let recording = streaming_recording(
+            StreamingConnectionState::Connected,
+            StreamingTranscript {
+                latest_final: Some("deliver".into()),
+                final_segments: vec!["deliver".into()],
+                final_received_at: std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(2)),
+                ..StreamingTranscript::default()
+            },
+        );
+        let result = Arc::clone(&recording.result);
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(610));
+            super::update_streaming_transcript(
+                &result,
+                r#"{"transcript":"on Friday","is_final":true}"#,
+                None,
+            );
+        });
+        let quiet = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(400));
+        let text = recording.finish_with_backstop(quiet, || {});
+        assert!(worker.join().is_ok());
+        assert_eq!(
+            text.map(|v| (v.text, v.confirmed_tail)),
+            Some(("deliver on Friday".into(), true))
+        );
     }
 
     #[test]
@@ -17999,10 +18380,40 @@ mod tests {
     }
 
     #[test]
+    fn streaming_preserves_short_segments_and_reconciles_overlap() {
+        for partial in ["on Friday", "report on Friday", "the report on Friday"] {
+            let transcript = StreamingTranscript {
+                latest_final: Some(String::from("Please send the report")),
+                latest_partial: Some(partial.to_owned()),
+                ..StreamingTranscript::default()
+            };
+            assert_eq!(
+                super::best_streaming_text(&transcript).as_deref(),
+                Some("Please send the report on Friday")
+            );
+        }
+    }
+
+    #[test]
     fn final_streaming_result_waits_for_final_time_and_idle() {
+        let quiet = std::time::Duration::from_millis(260);
+        assert!(final_streaming_result_is_ready_elapsed(
+            quiet, quiet, true, false, true
+        ));
+        assert!(!final_streaming_result_is_ready_elapsed(
+            quiet, quiet, true, true, true
+        ));
+        assert!(!final_streaming_result_is_ready_elapsed(
+            quiet,
+            std::time::Duration::from_millis(80),
+            true,
+            false,
+            true
+        ));
         assert!(!final_streaming_result_is_ready_elapsed(
             std::time::Duration::from_millis(800),
             std::time::Duration::from_millis(300),
+            false,
             false,
             false
         ));
@@ -18010,24 +18421,28 @@ mod tests {
             std::time::Duration::from_millis(400),
             std::time::Duration::from_millis(300),
             true,
+            false,
             false
         ));
         assert!(!final_streaming_result_is_ready_elapsed(
             std::time::Duration::from_millis(800),
             std::time::Duration::from_millis(100),
             true,
+            false,
             false
         ));
         assert!(!final_streaming_result_is_ready_elapsed(
             std::time::Duration::from_millis(800),
             std::time::Duration::from_millis(300),
             true,
-            true
+            true,
+            false
         ));
         assert!(final_streaming_result_is_ready_elapsed(
             std::time::Duration::from_millis(800),
             std::time::Duration::from_millis(300),
             true,
+            false,
             false
         ));
     }
@@ -18058,19 +18473,32 @@ mod tests {
 
     #[test]
     fn streaming_batch_fallback_catches_short_or_non_final_streams() {
+        let check = |ms| {
+            streaming_batch_fallback_reason(
+                "this is a ten word sentence with a short pause",
+                "final",
+                std::time::Duration::from_millis(6891),
+                ms,
+            )
+        };
+        assert_eq!(check(Some(2320)), None);
+        assert_eq!(check(Some(4200)), Some("low_streaming_word_rate"));
+        assert_eq!(check(None), Some("low_streaming_word_rate"));
         assert_eq!(
             streaming_batch_fallback_reason(
                 "this was only a partial result",
                 "stable_best_available",
-                std::time::Duration::from_secs(3)
+                std::time::Duration::from_secs(3),
+                None
             ),
-            None
+            Some("non_final_streaming_result")
         );
         assert_eq!(
             streaming_batch_fallback_reason(
                 "too short",
                 "stable_best_available",
-                std::time::Duration::from_secs(6)
+                std::time::Duration::from_secs(6),
+                None
             ),
             Some("low_streaming_word_rate")
         );
@@ -18078,7 +18506,8 @@ mod tests {
             streaming_batch_fallback_reason(
                 "too few words here",
                 "final",
-                std::time::Duration::from_secs(8)
+                std::time::Duration::from_secs(8),
+                Some(500)
             ),
             Some("low_streaming_word_rate")
         );
@@ -18086,7 +18515,8 @@ mod tests {
             streaming_batch_fallback_reason(
                 "this final transcript has enough words for the duration",
                 "final",
-                std::time::Duration::from_secs(4)
+                std::time::Duration::from_secs(4),
+                None
             ),
             None
         );
@@ -19389,6 +19819,14 @@ mod tests {
     }
 
     #[test]
+    fn hotkey_time_rejects_stale_missing_and_future_events() {
+        assert_eq!(super::hotkey_delay_ms(None, 7000), None);
+        assert_eq!(super::hotkey_delay_ms(Some(1), 7000), None);
+        assert_eq!(super::hotkey_delay_ms(Some(7001), 7000), None);
+        assert_eq!(super::hotkey_delay_ms(Some(6940), 7000), Some(60));
+    }
+
+    #[test]
     fn diagnostics_measure_release_stages_and_exclude_deferred_time() -> Result<(), AppError> {
         use std::time::{Duration, Instant};
 
@@ -19405,7 +19843,10 @@ mod tests {
         metrics.audio_duration = Some(Duration::from_micros(160_700));
         metrics.stt_duration = Some(Duration::from_micros(428_800));
         metrics.cleanup_duration = Some(Duration::from_micros(6_800));
+        metrics.hotkey_ms = Some(61);
         let row = metrics.sample(Duration::from_millis(810), "pending");
+        assert_eq!(row.total_ms, 871);
+        assert_eq!(row.hotkey_ms, Some(61));
         assert_eq!(row.recording_ms, 15_000);
         assert_eq!(row.audio_ms, 160);
         assert_eq!(row.stt_ms, Some(429));
@@ -19734,6 +20175,24 @@ mod tests {
             "They has it."
         );
         app.config.llm_cleanup = CleanupMode::Auto;
+        assert_eq!(
+            app.prepare_text("they has it.", &warmup, None)?.text,
+            "They have it."
+        );
+        assert_eq!(
+            app.prepare_text("they has it.", &terminal, None)?.text,
+            "They has it."
+        );
+        app.config.local_stt = LocalSttMode::Auto;
+        let long = app.prepare_text(
+            "she has went to the market to buy some more fresh food for our dinner tonight.",
+            &warmup,
+            None,
+        )?;
+        assert!(long.text.starts_with("She has gone "));
+        assert_eq!(long.cleanup_input.as_deref(), Some(long.text.as_str()));
+        assert!(long.llm_cleanup_deferred);
+        app.config.llm_cleanup = CleanupMode::Off;
         assert_eq!(
             app.prepare_text("they has it.", &warmup, None)?.text,
             "They has it."
@@ -20257,7 +20716,7 @@ mod tests {
     }
 
     #[test]
-    fn final_refine_prefers_batch_unless_it_fails() {
+    fn final_refine_preserves_the_stream_ending() {
         let streaming = String::from("hello world today");
         let (label, text) = final_refine_choice(&streaming, Ok(String::from("hello world, today")));
         assert_eq!(
@@ -20265,12 +20724,10 @@ mod tests {
             ("final_refine_selected", "hello world, today")
         );
 
-        // Batch answering with fewer words still wins: the 134-clip harness
-        // measured whisper ahead of the stream even in that case (17 vs 8).
         let (short_label, short) = final_refine_choice(&streaming, Ok(String::from("hello")));
         assert_eq!(
             (short_label, short.as_str()),
-            ("final_refine_selected", "hello")
+            ("final_refine_kept_streaming", "hello world today")
         );
 
         // Every error path keeps the streaming text untouched, including
@@ -20403,6 +20860,7 @@ mod tests {
             sender: None,
             result: Arc::new(Mutex::new(StreamingTranscript {
                 connection,
+                audio_sent_at: Some(std::time::Instant::now()),
                 ..transcript
             })),
             _thread: std::thread::spawn(|| {}),
@@ -21986,7 +22444,7 @@ mod tests {
         // consumes its source word, the unconfigured learned pair applies.
         let cleaned = app.local_cleanup_chain(
             "meeting zzalias and zzonly done",
-            "meeting zzalias and zzonly done",
+            &DictationWarmup::default(),
         )?;
         assert_eq!(cleaned, "meeting AliasWin and LearnedOnlyRight done");
         Ok(())

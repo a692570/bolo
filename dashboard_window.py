@@ -174,7 +174,7 @@ def validate_dashboard(value):
     return out
 
 
-STAGES = (("audio_ms", "Finish audio"), ("stt_ms", "Transcribe"),
+STAGES = (("hotkey_ms", "Hotkey"), ("audio_ms", "Finish audio"), ("stt_ms", "Transcribe"),
           ("cleanup_ms", "Clean up"), ("insert_ms", "Delivery"))
 ROUTES = {"stream": "Streaming", "verified": "Stream + check", "batch": "Batch",
           "local": "On-device", "local_fallback": "Local fallback",
@@ -199,7 +199,7 @@ def latency_rows(raw):
             continue
         row = {}
         for field in ("generation", "released_ms", "recording_ms", "total_ms",
-                      "audio_ms", "stt_ms", "cleanup_ms", "insert_ms", "background_ms"):
+                      "hotkey_ms", "audio_ms", "stt_ms", "cleanup_ms", "insert_ms", "background_ms"):
             value = item.get(field)
             row[field] = value if type(value) is int and 0 <= value < 10**14 else None
         if any(row[k] is None for k in ("generation", "released_ms", "recording_ms", "total_ms", "audio_ms")):
@@ -1944,7 +1944,7 @@ def _render_diagnostics(refs, body, controller):
         _label(body, value, (MARGIN + offset, 85, width, 30),
                _mono_font(17 if offset == 384 else 22, medium=True), ink, truncate=True)
 
-    colors = [muted, pal["accent"], pal["success"], (0.34, 0.58, 0.78)]
+    colors = [(0.78, 0.51, 0.22), muted, pal["accent"], pal["success"], (0.34, 0.58, 0.78)]
     cursor = MARGIN
     for i, (key, title) in enumerate(STAGES):
         ms = selected[key]
@@ -1952,10 +1952,11 @@ def _render_diagnostics(refs, body, controller):
         if width:
             _accent_bar(body, (cursor, 132, width, 9), colors[i])
         cursor += width
-        x = MARGIN + i * 178
+        cell = INNER_W / len(STAGES)
+        x = MARGIN + i * cell
         _accent_bar(body, (x, 159, 8, 8), colors[i])
-        _label(body, title, (x + 12, 153, 150, 18), _body_font(12), muted)
-        _label(body, latency_label(ms), (x + 12, 174, 150, 21), _mono_font(15, True), ink)
+        _label(body, title, (x + 12, 153, cell - 16, 18), _body_font(12), muted)
+        _label(body, latency_label(ms), (x + 12, 174, cell - 16, 21), _mono_font(15, True), ink)
 
     columns = (("Released", 0, 90), ("Recorded", 94, 88), ("Route", 184, 140),
                ("Result", 330, 126), ("Slowest stage", 460, 130), ("Total", 592, 108))

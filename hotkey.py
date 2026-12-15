@@ -11,13 +11,11 @@ from objc import ObjCPointerWarning
 from AppKit import (
     NSApplication,
     NSApplicationActivationPolicyAccessory,
-    NSDefaultRunLoopMode,
     NSEvent,
     NSEventMaskFlagsChanged,
     NSEventMaskKeyDown,
-    NSRunLoop,
 )
-from Foundation import NSDate
+from Foundation import NSProcessInfo, NSTimer
 from Quartz import (
     CGEventSourceFlagsState,
     CGEventSourceKeyState,
@@ -82,10 +80,11 @@ state = False
 last_recheck_at = 0.0
 pending_recheck_state = None
 pending_recheck_count = 0
+pending_since_ms = None
 
 
-def emit(event):
-    sys.stdout.write(json.dumps({"event": event}) + "\n")
+def emit(event, observed_ms, source):
+    sys.stdout.write(json.dumps({"event": event, "observed_ms": observed_ms, "source": source}) + "\n")
     sys.stdout.flush()
 
 
@@ -136,22 +135,28 @@ def is_hotkey_down():
     return state
 
 
-def set_state(next_state):
+def set_state(next_state, event=None, observed_ms=None):
     global pending_recheck_count, pending_recheck_state, state
     if next_state == state:
         return
     state = next_state
     pending_recheck_state = None
     pending_recheck_count = 0
+    # NSEvent timestamps are system uptime, not wall time. Convert only
+    # the age so the runtime can include time spent waiting in both queues.
+    if event is not None:
+        age = NSProcessInfo.processInfo().systemUptime() - event.timestamp()
+        observed_ms = time.time_ns() // 1_000_000 - max(0, int(age * 1000))
+    source = "native" if event is not None else "poll"
     if ACTION == "paste_last":
         if state:
-            emit("paste_last")
+            emit("paste_last", observed_ms, source)
         return
-    emit("press" if state else "release")
+    emit("press" if state else "release", observed_ms, source)
 
 
 def recheck_os_state():
-    global last_recheck_at, pending_recheck_count, pending_recheck_state
+    global last_recheck_at, pending_recheck_count, pending_recheck_state, pending_since_ms
     now = time.monotonic()
     if now - last_recheck_at < RECHECK_INTERVAL:
         return
@@ -166,6 +171,7 @@ def recheck_os_state():
     if pending_recheck_state != actual:
         pending_recheck_state = actual
         pending_recheck_count = 1
+        pending_since_ms = time.time_ns() // 1_000_000
         return
 
     pending_recheck_count += 1
@@ -178,7 +184,7 @@ def recheck_os_state():
         file=sys.stderr,
         flush=True,
     )
-    set_state(actual)
+    set_state(actual, observed_ms=pending_since_ms)
 
 
 def parent_is_alive():
@@ -230,21 +236,20 @@ raise_scheduling_priority()
 
 app = NSApplication.sharedApplication()
 app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
-app.finishLaunching()
 
 if USE_FLAGS_CHANGED:
 
     def flags_changed(event):
         if HOTKEY == "right_option":
-            set_state(bool(event.modifierFlags() & NX_DEVICERALTKEYMASK))
+            set_state(bool(event.modifierFlags() & NX_DEVICERALTKEYMASK), event)
         elif HOTKEY == "left_option":
-            set_state(bool(event.modifierFlags() & NX_DEVICELALTKEYMASK))
+            set_state(bool(event.modifierFlags() & NX_DEVICELALTKEYMASK), event)
         elif HOTKEY == "right_control":
-            set_state(bool(event.modifierFlags() & NX_DEVICERCTLKEYMASK))
+            set_state(bool(event.modifierFlags() & NX_DEVICERCTLKEYMASK), event)
         elif HOTKEY == "right_shift":
-            set_state(bool(event.modifierFlags() & NX_DEVICERSHIFTKEYMASK))
+            set_state(bool(event.modifierFlags() & NX_DEVICERSHIFTKEYMASK), event)
         elif HOTKEY == "fn":
-            set_state(bool(event.modifierFlags() & NX_SECONDARYFNMASK))
+            set_state(bool(event.modifierFlags() & NX_SECONDARYFNMASK), event)
 
     monitor = NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(
         NSEventMaskFlagsChanged,
@@ -260,7 +265,7 @@ elif USE_KEY_EVENTS:
 
     def key_event(event):
         if event.keyCode() == TARGET_KEYCODE:
-            set_state(event.type() == NSKeyDown)
+            set_state(event.type() == NSKeyDown, event)
 
     monitor = NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(
         key_mask,
@@ -275,18 +280,24 @@ else:
 
 state = is_hotkey_down()
 
-edit_monitor = NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(
-    NSEventMaskKeyDown,
-    key_down,
-)
-if edit_monitor is None:
-    print("[hotkey] key-down monitor unavailable", file=sys.stderr, flush=True)
-
-while True:
-    if not parent_is_alive():
-        break
-    NSRunLoop.currentRunLoop().runMode_beforeDate_(
-        NSDefaultRunLoopMode,
-        NSDate.dateWithTimeIntervalSinceNow_(POLL_INTERVAL),
+# Only one helper should report edits when Paste Last is configured.
+if ACTION == "dictation":
+    edit_monitor = NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(
+        NSEventMaskKeyDown,
+        key_down,
     )
+    if edit_monitor is None:
+        print("[hotkey] key-down monitor unavailable", file=sys.stderr, flush=True)
+
+def check_parent_and_key(_timer):
+    if not parent_is_alive():
+        app.terminate_(None)
+        return
     recheck_os_state()
+
+
+# NSRunLoop by itself does not dispatch AppKit's global NSEvent monitors.
+timer = NSTimer.scheduledTimerWithTimeInterval_repeats_block_(
+    POLL_INTERVAL, True, check_parent_and_key
+)
+app.run()

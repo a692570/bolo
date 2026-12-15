@@ -48,6 +48,11 @@ fn base_verb(word: &str) -> Option<&'static str> {
         "saw" | "sees" => Some("see"),
         "had" | "has" => Some("have"),
         "ran" | "runs" => Some("run"),
+        "wrote" | "writes" => Some("write"),
+        "bought" | "buys" => Some("buy"),
+        "spoke" | "speaks" => Some("speak"),
+        "told" | "tells" => Some("tell"),
+        "thought" | "thinks" => Some("think"),
         _ => None,
     }
 }
@@ -72,12 +77,28 @@ fn correct_clause(clause: &str, result: &mut String) -> usize {
         return 0;
     };
     let subject = first.to_ascii_lowercase();
+    let third = words.clone().next();
+    // "She need not" is already grammatical.
+    if second == "need" && third == Some("not") {
+        result.push_str(clause);
+        return 0;
+    }
     let fix = agreement(&subject, second);
     let second_out = fix.unwrap_or(second);
     let verb = if (pronoun(&subject) && (second_out == "did" || negative(second_out)))
         || ((subject == "did" || negative(&subject)) && pronoun(&second.to_ascii_lowercase()))
     {
-        words.clone().next().and_then(base_verb)
+        third.and_then(base_verb)
+    } else if pronoun(&subject) && matches!(second_out, "have" | "has" | "had") {
+        match third {
+            Some("went") => Some("gone"),
+            Some("wrote") => Some("written"),
+            Some("took") => Some("taken"),
+            Some("spoke") => Some("spoken"),
+            Some("gave") => Some("given"),
+            Some("did") => Some("done"),
+            _ => None,
+        }
     } else {
         None
     };
@@ -159,6 +180,11 @@ mod tests {
                 "It doesn't work on v1.9.10 at 3.14.",
             ),
             ("They wants 1,200 units", "They want 1,200 units"),
+            (
+                "He have wrote it. They had went.",
+                "He has written it. They had gone.",
+            ),
+            ("Did you spoke to them?", "Did you speak to them?"),
         ] {
             let mut text = source.to_owned();
             assert!(correct(&mut text) > 0);
@@ -171,6 +197,9 @@ mod tests {
     fn preserve_ambiguous_or_literal_text() {
         for source in [
             "What I did worked.",
+            "She need not change it.",
+            "I have found a solution.",
+            "I had a meeting.",
             "I wish she were here.",
             "All they need is time.",
             "She said, \"he don't know.\"",
