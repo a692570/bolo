@@ -1,622 +1,336 @@
-/* Bolo site interactions:
-   1. Hold-to-talk instrument (the hero demo runs the product's real gesture)
-   2. Scroll reveals
-   The 3D voice field lives in the inline module in index.html and listens
-   for the bolo-hold / bolo-release events dispatched here. */
+"use strict";
 
-(function () {
-  "use strict";
+const $ = selector => document.querySelector(selector);
+const $$ = selector => document.querySelectorAll(selector);
+const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+const menu = $("#menu");
+function toggleMenu(open) {
+  menu.setAttribute("aria-expanded", String(open));
+  $("#navigation").classList.toggle("open", open);
+  menu.querySelector("use").setAttribute("href", "assets/icons.svg#" + (open ? "x" : "menu"));
+}
+menu.onclick = () => toggleMenu(menu.getAttribute("aria-expanded") !== "true");
+document.addEventListener("click", event => {
+  if (!menu.contains(event.target)) toggleMenu(false);
+});
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && menu.getAttribute("aria-expanded") === "true") {
+    toggleMenu(false);
+    menu.focus();
+  }
+});
 
-  var reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const examples = [
+  [$("#spoken").textContent, $("#explanation").textContent, $("#example-output").textContent],
+  ["“Actually, meet me at six.”", "Replace the last dictation while it’s still next to your cursor. Bolo leaves it alone if you’ve edited it.", "Meet me at six."],
+  ["“Bullet book the train”", "Say “bullet” before each item. Say “new paragraph” when you’re ready to move on.", "- Pack the tent\n- Book the train"],
+  ["“Bolo, polish that.”", "Ask the configured language model to tighten the previous dictation. For example, “I’ll, um, get you those notes after lunch” becomes:", "I’ll send you the notes after lunch."],
+  ["“Bolo, prompt that.”", "Turn your last dictation into a prompt for an AI assistant. Here’s an example for a weekend trip.", "Plan a two-day hike near Seattle. Include trail distances and campsites."],
+  ["“Scratch that.”", "Remove your last dictation. If the cursor moved or the text changed, Bolo leaves the document untouched.", "Dictation removed."],
+];
+function choices(selector, select) {
+  const group = $$(selector);
+  group.forEach(button => button.onclick = () => {
+    group.forEach(item => item.setAttribute("aria-pressed", String(item === button)));
+    select(button);
+  });
+}
+choices("[data-example]", button => {
+  const example = examples[button.dataset.example];
+  ["#spoken", "#explanation", "#example-output"].forEach((id, index) => {
+    $(id).textContent = example[index];
+  });
+});
+choices("[data-view]", button => {
+  $$("[data-view]").forEach(item => { item.nextElementSibling.hidden = item !== button; });
+  $("#preview").src = "assets/" + button.dataset.view + ".webp";
+  $("#preview").alt = "Bolo " + button.dataset.view + " preview with sample data";
+});
+$("#enlarge").onclick = () => {
+  $("#zoom img").src = $("#preview").src;
+  $("#zoom img").alt = $("#preview").alt;
+  $("#zoom").showModal();
+};
+$$("[data-close]").forEach(button => button.onclick = () => button.closest("dialog").close());
+$$("dialog").forEach(dialog => {
+  dialog.onclick = event => {
+    if (event.target !== dialog) return;
+    const bounds = dialog.getBoundingClientRect();
+    if (event.clientX < bounds.left || event.clientX > bounds.right ||
+        event.clientY < bounds.top || event.clientY > bounds.bottom) dialog.close();
+  };
+});
 
-  /* ---------- scroll reveals ---------- */
+let noticeTimer;
+$$("[data-copy]").forEach(button => button.onclick = async () => {
+  const source = document.getElementById(button.dataset.copy);
+  const message = button.closest("dialog") ? $("#status") : $("#notice");
+  try {
+    await navigator.clipboard.writeText(source.textContent);
+    message.textContent = "Copied";
+  } catch {
+    const range = document.createRange();
+    range.selectNodeContents(source);
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+    message.textContent = "Text selected. Copy from your browser’s Edit menu.";
+  }
+  if (message.id === "notice") {
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => { message.textContent = ""; }, 3000);
+  }
+});
 
-  var revealEls = document.querySelectorAll(".reveal");
-  if ("IntersectionObserver" in window) {
-    var io = new IntersectionObserver(function (entries) {
-      entries.forEach(function (entry) {
-        if (entry.isIntersecting) {
-          entry.target.classList.add("in");
-          io.unobserve(entry.target);
-        }
+// Keep a working DMG link even when the anonymous GitHub API is rate limited.
+async function updateRelease() {
+  try {
+    const response = await fetch("https://api.github.com/repos/a692570/bolo/releases/latest",
+      { credentials: "omit", referrerPolicy: "no-referrer" });
+    if (!response.ok) return;
+    const release = await response.json();
+    const version = release.tag_name;
+    if (!/^v\d+\.\d+\.\d+$/.test(version)) return;
+    const stem = "Bolo-" + version.slice(1);
+    const file = [stem + ".dmg", stem + "-preview.dmg"].find(name =>
+      release.assets.some(asset => asset.name === name));
+    if (!file) return;
+    $("#download").href = "https://github.com/a692570/bolo/releases/download/" + version + "/" + file;
+    $("#release").firstChild.textContent = version + (file.includes("preview") ? " preview" : "") + " · Release notes ";
+  } catch {
+    // The pinned release works without JavaScript or a successful version check.
+  }
+}
+updateRelease();
+
+const levels = [5, 10, 22, 36, 16, 48, 82, 44, 100, 67, 27, 50, 22, 12, 6];
+$$(".signal").forEach(signal => {
+  const bars = signal.closest(".meter") ? levels.concat(levels) : levels;
+  for (const level of bars) {
+    const bar = document.createElement("i");
+    bar.style.setProperty("--level", level + "%");
+    signal.append(bar);
+  }
+});
+if (!reduced.matches) {
+  $$("h1 .signal").forEach(signal => {
+    [...signal.children].forEach((bar, i) => {
+      bar.animate([{ transform: "scaleY(.6)" }, { transform: "scaleY(1)" },
+        { transform: "scaleY(.8)" }], {
+        duration: 1300 + (i % 4) * 190, delay: -i * 245, iterations: Infinity, direction: "alternate",
       });
-    }, { threshold: 0.12 });
-    revealEls.forEach(function (el) { io.observe(el); });
-  } else {
-    revealEls.forEach(function (el) { el.classList.add("in"); });
-  }
-
-  /* ---------- 2D voice-field fallback ----------
-     Runs whenever WebGL is unavailable, the three.js CDN is slow, or the
-     3D module fails. Same behavior contract: idle wave, amber surge while
-     the key is held, green pulse on release. The 3D module takes over and
-     stops this one via window.__bolo3dStop() when it initializes. */
-
-  var webglOK = (function () {
-    try {
-      var c = document.createElement("canvas");
-      return !!(c.getContext("webgl2") || c.getContext("webgl"));
-    } catch (err) { return false; }
-  })();
-
-  var fieldMode = null;
-  var cvs2d = document.getElementById("voiceField2d");
-  var ctx2d = cvs2d ? cvs2d.getContext("2d") : null;
-  var fieldRAF = null;
-  var holdLevel = 0, holdTarget = 0;
-  var pulseT2d = -1;
-  var pointerX = null;
-
-  function mixColor(a, b, k) {
-    return [
-      Math.round(a[0] + (b[0] - a[0]) * k),
-      Math.round(a[1] + (b[1] - a[1]) * k),
-      Math.round(a[2] + (b[2] - a[2]) * k)
-    ];
-  }
-  var C_IDLE = [63, 112, 88];
-  var C_AMBER = [240, 165, 63];
-  var C_GREEN = [6, 182, 106];
-
-  function size2d() {
-    if (!cvs2d) return;
-    var r = Math.min(window.devicePixelRatio || 1, 2);
-    cvs2d.width = cvs2d.clientWidth * r;
-    cvs2d.height = cvs2d.clientHeight * r;
-  }
-
-  function draw2d(now) {
-    var w = cvs2d.width, h = cvs2d.height;
-    ctx2d.clearRect(0, 0, w, h);
-    var t = now / 1000;
-    var dpr = Math.min(window.devicePixelRatio || 1, 2);
-    var barW = Math.max(2, w * 0.0022);
-    var step = barW * 4.2;
-    // Cap heights in absolute pixels so narrow, tall heroes keep body copy clear.
-    var baseH = Math.min(h * 0.16, 90 * dpr);
-    var maxH = Math.min(h * 0.52, 300 * dpr);
-    for (var x = 0; x < w; x += step) {
-      var wave = Math.sin(x * 0.012 + t * 1.25) * 0.5 + Math.sin(x * 0.004 - t * 0.65) * 0.5;
-      var hgt = baseH + (wave * 0.5 + 0.5) * baseH * 1.5;
-      if (pointerX !== null) {
-        var d = Math.abs(x - pointerX);
-        hgt += Math.exp(-(d * d) / (2 * (w * 0.06) * (w * 0.06))) * maxH * 0.55;
-      }
-      hgt *= 1 + holdLevel * 1.7 + (window.__boloVoiceLevel || 0) * 1.8;
-      if (pulseT2d >= 0) {
-        var dist = Math.abs(x - w / 2);
-        var front = pulseT2d * w * 0.7;
-        var band = Math.exp(-((dist - front) * (dist - front)) / (2 * (w * 0.07) * (w * 0.07)));
-        hgt += band * maxH * Math.max(0, 1 - pulseT2d);
-      }
-      hgt = Math.min(hgt, maxH + baseH);
-      var col = C_IDLE;
-      if (holdLevel > 0.02) col = mixColor(C_IDLE, C_AMBER, Math.min(1, holdLevel * (0.4 + (hgt / maxH) * 0.8)));
-      if (pulseT2d >= 0) col = mixColor(col, C_GREEN, Math.max(0, 1 - pulseT2d) * 0.8);
-      ctx2d.fillStyle = "rgba(" + col[0] + "," + col[1] + "," + col[2] + ",0.85)";
-      ctx2d.fillRect(x, h - hgt, barW, hgt);
-    }
-  }
-
-  function drawStaticBars() {
-    var w = cvs2d.width, h = cvs2d.height;
-    ctx2d.clearRect(0, 0, w, h);
-    var dpr = Math.min(window.devicePixelRatio || 1, 2);
-    var barW = Math.max(2, w * 0.0022);
-    var step = barW * 4.2;
-    var maxBar = Math.min(h * 0.2, 220 * dpr);
-    for (var x = 0; x < w; x += step) {
-      var wave = Math.sin(x * 0.012) * 0.5 + Math.sin(x * 0.004) * 0.5;
-      var hgt = h * 0.06 + (wave * 0.5 + 0.5) * maxBar * 0.6;
-      ctx2d.fillStyle = "rgba(63,112,88,0.5)";
-      ctx2d.fillRect(x, h - hgt, barW, hgt);
-    }
-  }
-
-  function start2dField() {
-    if (fieldMode || !ctx2d) return;
-    fieldMode = "2d";
-    cvs2d.style.display = "block";
-    size2d();
-    var staticMode = false;
-    window.addEventListener("resize", function () {
-      size2d();
-      if (staticMode) drawStaticBars();
     });
+  });
+}
 
-    if (reduced || window.matchMedia("(max-width: 760px)").matches) {
-      staticMode = true;
-      drawStaticBars();
+const demo = $("#demo");
+const listen = $("#listen");
+const sample = $("#sample");
+const statusLine = $("#status");
+const transcript = $("#transcript");
+const copyText = $('[data-copy="transcript"]');
+const bars = [...$$(".meter i")];
+const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+let current = null;
+let held = null;
+
+function showText(text, copyable = false) {
+  transcript.textContent = text;
+  transcript.scrollTop = transcript.scrollHeight;
+  copyText.hidden = !copyable;
+}
+
+function resetMeter() {
+  bars.forEach(bar => { bar.style.transform = "scaleY(.15)"; });
+}
+
+function drawMeter(session) {
+  if (reduced.matches) {
+    bars.forEach(bar => { bar.style.transform = ""; });
+    return;
+  }
+  function draw(time) {
+    if (current !== session || session.stopping) return;
+    const { analyser, bins } = session;
+    if (analyser) analyser.getByteFrequencyData(bins);
+    bars.forEach((bar, index) => {
+      const intensity = analyser ? bins[index + 1] / 255 : (1 + Math.sin(time / 104 + index * .56)) / 2;
+      bar.style.transform = "scaleY(" + (.17 + intensity * .95) + ")";
+    });
+    session.frame = requestAnimationFrame(draw);
+  }
+  session.frame = requestAnimationFrame(draw);
+}
+
+function releaseAudio(session) {
+  cancelAnimationFrame(session.frame);
+  session.stream?.getTracks().forEach(track => track.stop());
+  if (session.context && session.context.state !== "closed") session.context.close().catch(() => {});
+  session.stream = null;
+  session.context = null;
+  resetMeter();
+}
+
+function dispose() {
+  const previous = current;
+  current = null;
+  held = null;
+  if (previous) {
+    clearTimeout(previous.timer);
+    releaseAudio(previous);
+    previous.recognition?.abort();
+  }
+  listen.setAttribute("aria-pressed", "false");
+  listen.querySelector("span").textContent = "Hold to talk";
+  sample.querySelector("span").textContent = "Run sample";
+}
+
+function clean(text) {
+  const stripped = text.replace(/\b(uh+|um+|erm+|hmm+)\b[,!.?]*/gi, "")
+    .replace(/\s+/g, " ").replace(/\s+([,.!?])/g, "$1").trim();
+  if (!stripped) return "";
+  return stripped[0].toUpperCase() + stripped.slice(1) + (/[.!?]$/.test(stripped) ? "" : ".");
+}
+
+function finish(session, error) {
+  if (current !== session) return;
+  const text = clean(session.words);
+  dispose();
+  showText(text || "Your words will appear here.", Boolean(text));
+  statusLine.textContent = error || (text ? "Ready to copy" : "No words heard. Try again or run the sample.");
+}
+
+// The recognition service may deliver the final few words after stop().
+// Keep this session alive until its end event, but stop the meter immediately.
+function stopListening() {
+  const session = current;
+  if (!session || session.sample || session.stopping) return;
+  held = null;
+  if (!session.recognition) {
+    finish(session, "Hold again when microphone access is ready.");
+    return;
+  }
+  session.stopping = true;
+  releaseAudio(session);
+  listen.setAttribute("aria-pressed", "false");
+  listen.querySelector("span").textContent = "Finishing";
+  statusLine.textContent = "Waiting for the last words…";
+  session.timer = setTimeout(() => finish(session, "Browser timed out. Try again."), 4000);
+  try {
+    session.recognition.stop();
+  } catch {
+    finish(session, "Browser recognition stopped. Try again or run the sample.");
+  }
+}
+
+async function startListening(trigger) {
+  if (!demo.open || held || listen.hidden || current?.stopping) return;
+  dispose();
+  held = trigger;
+  const session = { words: "" };
+  current = session;
+  listen.setAttribute("aria-pressed", "true");
+  listen.querySelector("span").textContent = "Release";
+  statusLine.textContent = "Waiting for microphone access…";
+  showText("");
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (session !== current) {
+      stream.getTracks().forEach(track => track.stop());
       return;
     }
-
-    window.addEventListener("pointermove", function (e) {
-      var rect = cvs2d.getBoundingClientRect();
-      pointerX = (e.clientX - rect.left) * (cvs2d.width / rect.width);
-    }, { passive: true });
-    window.addEventListener("bolo-hold", function () { holdTarget = 1; });
-    window.addEventListener("bolo-release", function () { holdTarget = 0; pulseT2d = 0; });
-
-    var last = performance.now();
-    var loop = function (now) {
-      fieldRAF = requestAnimationFrame(loop);
-      var dt = Math.min((now - last) / 1000, 0.05);
-      last = now;
-      if (document.hidden) return;
-      var rect = cvs2d.getBoundingClientRect();
-      if (rect.bottom < 0 || rect.top > window.innerHeight) return;
-      holdLevel += (holdTarget - holdLevel) * Math.min(1, dt * 5);
-      if (pulseT2d >= 0) { pulseT2d += dt * 2.2; if (pulseT2d > 1.3) pulseT2d = -1; }
-      draw2d(now);
-    };
-    fieldRAF = requestAnimationFrame(loop);
-  }
-
-  window.__bolo3dStop = function () {
-    if (fieldRAF) cancelAnimationFrame(fieldRAF);
-    fieldRAF = null;
-    if (cvs2d) cvs2d.style.display = "none";
-    fieldMode = "3d";
-  };
-
-  if (webglOK) {
-    var fallbackArmed = false;
-    document.addEventListener("bolo-3d-failed", function () {
-      if (!fallbackArmed) { fallbackArmed = true; start2dField(); }
-    });
-    // If the CDN is slow or the module never reports success, take over with 2D.
-    setTimeout(function () {
-      if (!fallbackArmed && !window.__bolo3d) { fallbackArmed = true; start2dField(); }
-    }, 2000);
-  } else {
-    start2dField();
-  }
-
-  /* ---------- the instrument ---------- */
-
-  var key = document.getElementById("holdKey");
-  var chip = document.getElementById("statusChip");
-  var statusText = document.getElementById("statusText");
-  var line = document.getElementById("transcriptLine");
-  if (!key || !chip || !statusText || !line) return;
-
-  // The demo sentence: filler words and a mid-sentence self-correction,
-  // exactly the artifacts Bolo's cleanup removes. KEPT survives; AWAY and
-  // fillers strike out and fade on release.
-  var TOKENS = [
-    { t: "um ", kind: "away" },
-    { t: "let\u2019s move the sync to ", kind: "keep" },
-    { t: "September 15th", kind: "away" },
-    { t: " wait, no, ", kind: "away" },
-    { t: "actually, October 15th", kind: "keep" },
-    { t: ", um, ", kind: "away" },
-    { t: "thanks.", kind: "away" }
-  ];
-  var CLEAN_HTML =
-    "Let\u2019s move the sync to <span class=\"clean-mark\">October 15th</span>.";
-  var PLACEHOLDER = '<span class="transcript-placeholder">Your sentence shows up here, cleaned up.</span>';
-
-  /* ---------- live demo: real microphone + browser speech recognition ----------
-     The scripted sentence is the FALLBACK, shown only when the mic is
-     unavailable (denied, missing, unsupported) or a QA hook forces it.
-     When live, holding the key transcribes what the speaker actually says
-     via the browser's SpeechRecognition API; release applies a simplified
-     local cleanup. The 3D/2D fields read window.__boloVoiceLevel for real
-     amplitude, so the visual responds to the actual voice in the room. */
-
-  var demoParam = new URLSearchParams(window.location.search).get("demo");
-  var forceScripted = demoParam === "hold" || demoParam === "land";
-  var liveMode = false;
-
-  var SRClass = window.SpeechRecognition || window.webkitSpeechRecognition || null;
-
-  var mic = {
-    state: "unknown", // unknown | pending | ready | denied
-    ctx: null,
-    analyser: null,
-    buf: null,
-    raf: null,
-    stream: null,
-    rec: null,
-    recActive: false,
-    recFinal: "",
-    recInterim: "",
-    recFailedNotified: false
-  };
-
-  function micSupported() {
-    return !!SRClass && !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
-  }
-
-  function escapeHtml(text) {
-    var div = document.createElement("div");
-    div.textContent = text;
-    return div.innerHTML;
-  }
-
-  function requestMic() {
-    mic.state = "pending";
-    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
-      mic.state = "ready";
-      mic.stream = stream;
-      var Ctx = window.AudioContext || window.webkitAudioContext;
-      if (!mic.ctx && Ctx) mic.ctx = new Ctx();
-      if (mic.ctx && mic.ctx.state === "suspended") mic.ctx.resume();
-      if (mic.ctx) {
-        var source = mic.ctx.createMediaStreamSource(stream);
-        mic.analyser = mic.ctx.createAnalyser();
-        mic.analyser.fftSize = 512;
-        source.connect(mic.analyser);
-        mic.buf = new Uint8Array(mic.analyser.fftSize);
-      }
-      // Tracks stay open only while the key is held; if permission resolves
-      // after release, wait for the next hold instead of listening idle.
-      if (holding) {
-        startVoiceRaf();
-        startRecognition();
-      }
-    }).catch(function () {
-      mic.state = "denied";
-      if (holding) {
-        // Permission refused mid-hold: fall back to the scripted sentence so
-        // the demo never stalls on an empty transcript.
-        liveMode = false;
-        startScriptedTyping();
-        showDemoBadge();
-      }
-    });
-  }
-
-  function startVoiceRaf() {
-    if (!mic.analyser) return;
-    var tick = function () {
-      mic.raf = requestAnimationFrame(tick);
-      if (document.hidden || !mic.analyser) return;
-      mic.analyser.getByteTimeDomainData(mic.buf);
-      var sum = 0;
-      for (var i = 0; i < mic.buf.length; i++) {
-        var v = (mic.buf[i] - 128) / 128;
-        sum += v * v;
-      }
-      var rms = Math.sqrt(sum / mic.buf.length);
-      window.__boloVoiceLevel = Math.min(1, rms * 4.5);
-    };
-    tick();
-  }
-
-  function stopVoiceRaf() {
-    if (mic.raf) cancelAnimationFrame(mic.raf);
-    mic.raf = null;
-    window.__boloVoiceLevel = 0;
-  }
-
-  function startRecognition() {
-    if (!SRClass) return;
-    mic.rec = new SRClass();
-    mic.rec.lang = navigator.language || "en-US";
-    mic.rec.continuous = true;
-    mic.rec.interimResults = true;
-    mic.rec.onresult = function (event) {
-      var interim = "", finals = "";
-      for (var i = event.resultIndex; i < event.results.length; i++) {
-        var result = event.results[i];
-        if (result.isFinal) finals += result[0].transcript;
-        else interim += result[0].transcript;
-      }
-      if (finals) mic.recFinal = (mic.recFinal + " " + finals).trim();
-      mic.recInterim = interim;
-      if (holding) updateLiveTranscript();
-    };
-    mic.rec.onerror = function (event) {
-      var kind = event && event.error;
-      if (kind === "not-allowed" || kind === "service-not-allowed" || kind === "audio-capture") {
-        mic.recFailedNotified = true;
-        showDemoBadge();
-      }
-      // no-speech / network / aborted: the onend restart loop keeps listening.
-    };
-    mic.rec.onend = function () {
-      mic.recActive = false;
-      if (holding && mic.stream && !mic.recFailedNotified) {
-        setTimeout(function () {
-          if (holding && mic.stream) {
-            try { mic.rec.start(); mic.recActive = true; } catch (err) { /* ignore */ }
-          }
-        }, 250);
-      }
-    };
-    try { mic.rec.start(); mic.recActive = true; } catch (err) { /* already started */ }
-  }
-
-  function stopRecognition() {
-    if (mic.rec && mic.recActive) {
-      try { mic.rec.stop(); } catch (err) { /* ignore */ }
-      mic.recActive = false;
+    session.stream = stream;
+    if (window.AudioContext) {
+      session.context = new AudioContext();
+      session.analyser = session.context.createAnalyser();
+      session.analyser.fftSize = 256;
+      session.bins = new Uint8Array(session.analyser.frequencyBinCount);
+      session.context.createMediaStreamSource(stream).connect(session.analyser);
     }
+    const recognition = new Recognition();
+    session.recognition = recognition;
+    recognition.lang = "en-US";
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    recognition.onresult = event => {
+      if (current !== session) return;
+      session.words = Array.from(event.results, result => result[0].transcript.trim()).join(" ");
+      showText(session.words);
+    };
+    recognition.onerror = event => {
+      if (current !== session) return;
+      const denied = event.error === "not-allowed" || event.error === "service-not-allowed";
+      finish(session, denied ? "Speech permission denied. Try the sample." :
+        "Browser recognition stopped. Try again or run the sample.");
+    };
+    recognition.onend = () => finish(session);
+    recognition.start();
+    drawMeter(session);
+    statusLine.textContent = "Listening in English…";
+  } catch (error) {
+    finish(session, error.name === "NotAllowedError" ? "Microphone blocked. Try the sample." :
+      "Microphone unavailable. Try the sample.");
   }
+}
 
-  function releaseMic() {
-    stopVoiceRaf();
-    stopRecognition();
-    if (mic.stream) {
-      mic.stream.getTracks().forEach(function (track) { track.stop(); });
-      mic.stream = null;
-    }
-  }
-
-  function clearTranscript() {
-    line.innerHTML = "";
-    var wrap = document.createElement("span");
-    wrap.className = "typed-wrap";
-    line.appendChild(wrap);
-    var caret = document.createElement("span");
-    caret.className = "t-caret";
-    caret.setAttribute("aria-hidden", "true");
-    wrap.appendChild(caret);
-  }
-
-  function updateLiveTranscript() {
-    if (!holding || !liveMode) return;
-    var wrap = line.querySelector(".typed-wrap");
-    if (!wrap) return;
-    var spoken = (mic.recFinal + " " + mic.recInterim).replace(/\s+/g, " ").trim();
-    var caret = wrap.querySelector(".t-caret");
-    wrap.innerHTML = "";
-    if (mic.recFinal) {
-      var finalSpan = document.createElement("span");
-      finalSpan.className = "transcript-raw";
-      finalSpan.textContent = mic.recFinal;
-      wrap.appendChild(finalSpan);
-    }
-    if (mic.recInterim) {
-      var interimSpan = document.createElement("span");
-      interimSpan.className = "t-interim";
-      interimSpan.textContent = (mic.recFinal ? " " : "") + mic.recInterim;
-      wrap.appendChild(interimSpan);
-    }
-    if (!spoken) {
-      var hintSpan = document.createElement("span");
-      hintSpan.className = "t-interim";
-      hintSpan.textContent = "speak while holding the key";
-      wrap.appendChild(hintSpan);
-    }
-    if (caret) wrap.appendChild(caret);
-  }
-
-  function showDemoBadge() {
-    if (line.querySelector(".demo-badge")) return;
-    var badge = document.createElement("span");
-    badge.className = "demo-badge";
-    badge.textContent = "demo sentence \u00b7 mic unavailable";
-    line.appendChild(badge);
-  }
-
-  var FILLER_RE = /\b(uh+|um+|er+|erm+|mmm+)\b[,.!?]*\s*/gi;
-  function cleanLiveText(text) {
-    var t = (text || "").replace(/\s+/g, " ").trim();
-    if (!t) return "";
-    t = t.replace(FILLER_RE, " ").replace(/\s{2,}/g, " ").trim();
-    if (!t) return "";
-    t = t.charAt(0).toUpperCase() + t.slice(1);
-    if (!/[.!?]$/.test(t)) t += ".";
-    return t;
-  }
-
-  function scheduleReset() {
-    // In ?demo=land QA mode, keep the landed state on screen.
-    if (demoParam === "land") return;
-    resetTimer = setTimeout(function () {
-      line.innerHTML = PLACEHOLDER;
-      line.removeAttribute("data-state");
-      chip.dataset.state = "ready";
-      statusText.textContent = "Ready";
-    }, 5200);
-  }
-
-  var holding = false;
-  var typeTimer = null;
-  var resetTimer = null;
-  var tokenIndex = 0;
-  var startedAt = 0;
-
-  function setState(state, label) {
-    chip.dataset.state = state;
-    line.dataset.state = state;
-    statusText.textContent = label;
-    key.setAttribute("aria-pressed", state === "listening" ? "true" : "false");
-  }
-
-  function spanFor(token) {
-    var span = document.createElement("span");
-    span.textContent = token.t;
-    if (token.kind === "away") span.className = "t-fill";
-    else span.className = "transcript-raw";
-    return span;
-  }
-
-  function startHold() {
-    if (holding) return;
-    holding = true;
-    window.__boloHolding = true;
-    startedAt = performance.now();
-    clearTimeout(resetTimer);
-    clearInterval(typeTimer);
-    mic.recFinal = "";
-    mic.recInterim = "";
-
-    if (reduced) {
-      // No animation: jump straight to the end state on any press.
-      line.innerHTML = '<span class="typed-wrap">' + CLEAN_HTML + "</span>";
-      setState("landed", "Landed");
-      window.dispatchEvent(new CustomEvent("bolo-release"));
+function runSample() {
+  dispose();
+  const session = { sample: true, words: "" };
+  current = session;
+  const words = "um can you send me the uh trail map before Friday".split(" ");
+  statusLine.textContent = "Sample dictation";
+  sample.querySelector("span").textContent = "Replay";
+  drawMeter(session);
+  function tick() {
+    if (current !== session) return;
+    if (words.length === 0) {
+      finish(session, "Sample cleaned up");
       return;
     }
-
-    line.querySelector(".transcript-placeholder")?.remove();
-
-    // Live mode when the mic is available (or permission is in flight);
-    // scripted fallback when unavailable or forced by a QA hook.
-    liveMode = false;
-    if (!forceScripted && micSupported()) {
-      if (mic.state === "ready" || mic.state === "pending") {
-        liveMode = true;
-      } else if (mic.state === "unknown") {
-        mic.state = "pending";
-        requestMic();
-        liveMode = true; // optimistic: show the live caret while permission resolves
-      }
-    }
-
-    setState("listening", "Listening");
-    key.classList.add("is-holding");
-    window.dispatchEvent(new CustomEvent("bolo-hold", { detail: true }));
-
-    if (liveMode) {
-      clearTranscript();
-      updateLiveTranscript(); // show the "speak while holding" hint before the first result
-      if (mic.state === "ready" && !mic.recActive) startRecognition();
-      return;
-    }
-
-    startScriptedTyping();
-    if (mic.state === "denied") showDemoBadge();
+    session.words += (session.words ? " " : "") + words.shift();
+    showText(session.words);
+    session.timer = setTimeout(tick, 210);
   }
+  if (reduced.matches) {
+    session.words = words.join(" ");
+    finish(session, "Sample cleaned up");
+  } else tick();
+}
 
-  function startScriptedTyping() {
-    line.innerHTML = "";
-    var wrap = document.createElement("span");
-    wrap.className = "typed-wrap";
-    line.appendChild(wrap);
-    tokenIndex = 0;
-    var caret = document.createElement("span");
-    caret.className = "t-caret";
-    caret.setAttribute("aria-hidden", "true");
-    wrap.appendChild(caret);
-
-    typeTimer = setInterval(function () {
-      if (tokenIndex >= TOKENS.length) {
-        clearInterval(typeTimer);
-        typeTimer = null;
-        return;
-      }
-      var token = TOKENS[tokenIndex++];
-      wrap.insertBefore(spanFor(token), caret);
-    }, 135);
+function openDemo() {
+  resetMeter();
+  showText("Your words will appear here.");
+  listen.hidden = !Recognition || !navigator.mediaDevices?.getUserMedia;
+  statusLine.textContent = listen.hidden ? "Browser speech unavailable. Run the sample instead." : "Ready";
+  demo.showModal();
+}
+$$("[data-demo]").forEach(button => { button.onclick = openDemo; });
+demo.onclose = dispose;
+sample.onclick = runSample;
+listen.oncontextmenu = event => event.preventDefault();
+listen.onpointerdown = event => {
+  if (event.button !== 0 || !event.isPrimary) return;
+  event.preventDefault();
+  listen.setPointerCapture(event.pointerId);
+  startListening(event.pointerId);
+};
+function releasePointer(event) {
+  if (held === event.pointerId) stopListening();
+}
+listen.onpointerup = listen.onpointercancel = listen.onlostpointercapture = releasePointer;
+demo.onkeydown = event => {
+  const trigger = event.code;
+  if (event.ctrlKey || event.metaKey || event.repeat) return;
+  if (trigger === "AltRight" || (event.target === listen && ["Space", "Enter"].includes(trigger))) {
+    event.preventDefault();
+    startListening(trigger);
   }
-
-  function endHold() {
-    if (!holding) return;
-    holding = false;
-    window.__boloHolding = false;
-    key.classList.remove("is-holding");
-    window.dispatchEvent(new CustomEvent("bolo-release"));
-    clearInterval(typeTimer);
-    typeTimer = null;
-    releaseMic(); // tracks + analyser die with the hold; Chrome flushes finals after stop()
-
-    if (liveMode && mic.state === "ready") {
-      // Give the final recognition flush a beat or two before landing.
-      var attempts = 0;
-      var land = function () {
-        var spoken = (mic.recFinal + " " + mic.recInterim).replace(/\s+/g, " ").trim();
-        if (!spoken && attempts < 2) {
-          attempts++;
-          setTimeout(land, 220);
-          return;
-        }
-        var cleaned = cleanLiveText(spoken);
-        setState("landed", "Landed");
-        if (cleaned) {
-          line.innerHTML = '<span class="typed-wrap">' + escapeHtml(cleaned) + "</span>";
-        } else {
-          line.innerHTML = '<span class="typed-wrap"><span class="t-none">Nothing recognized. Hold the key and speak.</span></span>';
-        }
-        scheduleReset();
-      };
-      land();
-      return;
-    }
-
-    // Live hold that never got mic permission: degrade to the scripted landing
-    // so the visitor still sees the full flow.
-    if (liveMode && mic.state !== "ready") {
-      liveMode = false;
-      startScriptedTyping();
-      showDemoBadge();
-    }
-
-    var finish = function () {
-      line.innerHTML = '<span class="typed-wrap">' + CLEAN_HTML + "</span>";
-      setState("landed", "Landed");
-      scheduleReset();
-    };
-
-    if (reduced) return;
-
-    // Strike out fillers and the self-corrected phrase, then land the clean text.
-    line.querySelectorAll(".t-fill").forEach(function (el) {
-      el.classList.add("t-gone");
-    });
-    var caret = line.querySelector(".t-caret");
-    if (caret) caret.remove();
-    setState("landed", "Landed");
-    setTimeout(finish, 620);
+};
+demo.onkeyup = event => { if (held === event.code) stopListening(); };
+listen.onblur = stopListening;
+window.addEventListener("blur", stopListening);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && current) {
+    dispose();
+    statusLine.textContent = "Demo stopped";
   }
-
-  key.addEventListener("pointerdown", function (e) {
-    e.preventDefault();
-    startHold();
-  });
-  window.addEventListener("pointerup", endHold);
-  window.addEventListener("pointercancel", endHold);
-  key.addEventListener("contextmenu", function (e) { e.preventDefault(); });
-
-  key.addEventListener("keydown", function (e) {
-    if (e.repeat) return;
-    if (e.key === " " || e.key === "Enter") {
-      e.preventDefault();
-      startHold();
-    }
-  });
-  key.addEventListener("keyup", function (e) {
-    if (e.key === " " || e.key === "Enter") endHold();
-  });
-  key.addEventListener("blur", endHold);
-
-  /* ---------- real keyboard: the page does what the keycap says ----------
-     Hold SPACE or the RIGHT OPTION/ALT key anywhere while the hero is on
-     screen to run the demo. Space stays a scroll key once the hero is
-     scrolled past, so interception is scoped to hero visibility. */
-  var heroInView = true;
-  var heroEl = document.querySelector(".hero");
-  if (heroEl && "IntersectionObserver" in window) {
-    heroInView = false; // set on first observation tick
-    new IntersectionObserver(function (entries) {
-      heroInView = entries[0].isIntersecting;
-    }, { threshold: 0.15 }).observe(heroEl);
-  }
-
-  window.addEventListener("keydown", function (e) {
-    if (!heroInView) return;
-    var isOption = e.code === "AltRight" || e.code === "AltLeft";
-    if (e.code !== "Space" && !isOption) return;
-    // Do not hijack real shortcuts; altKey is inherent to the Option key
-    // itself, so it is allowed through while metaKey/ctrlKey are not.
-    if (e.metaKey || e.ctrlKey) return;
-    var tag = e.target && e.target.tagName;
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-    e.preventDefault(); // suppress the space-scroll on every repeat, not just the first
-    if (e.repeat) return;
-    startHold();
-  });
-  window.addEventListener("keyup", function (e) {
-    if (e.code !== "Space" && e.code !== "AltRight" && e.code !== "AltLeft") return;
-    endHold();
-  });
-
-  // Debug/demo affordance for visual QA: ?demo=hold keeps the key pressed,
-  // ?demo=land shows the full press-release cycle automatically. Both force
-  // the scripted demo so captures stay deterministic.
-  if (demoParam === "hold") startHold();
-  else if (demoParam === "land") { startHold(); setTimeout(endHold, 520); }
-})();
+});
