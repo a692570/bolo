@@ -12,8 +12,9 @@
   <meta property="og:url" content="https://a692570.github.io/bolo/">
   <link rel="icon" href="assets/mark.svg" type="image/svg+xml">
   <link rel="preload" href="assets/GeistMono-Variable.ttf" as="font" type="font/ttf" crossorigin>
-  <link rel="stylesheet" href="styles.css?v=valley1">
-  <script defer src="site.js?v=valley1"></script>
+  <link rel="preload" href="assets/fraunces.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="styles.css?v=valley2">
+  <script defer src="site.js?v=valley2"></script>
 </head>
 <body id="top">
   <a class="skip" href="#main">Skip to content</a>
@@ -29,28 +30,47 @@
   </header>
 
   <main id="main">
-    <section class="hero" aria-label="Bolo for Mac">
-      <picture class="valley">
-        <source media="(max-width: 720px)" srcset="assets/valley-tall.webp">
-        <img src="assets/valley.webp" alt="" fetchpriority="high">
-      </picture>
-      <div class="hero-inner">
-        <h1>
-          <span class="signal" aria-hidden="true"></span>
-          <span class="signature"><img src="assets/bolo-script.webp" width="1200" height="400" alt="Bolo"></span>
-          <span class="signal" aria-hidden="true"></span>
-        </h1>
-        <p class="pitch">Open-source dictation for Mac.</p>
-        <p class="intro">Hold a key, speak, and release to type in any app.</p>
-        <div class="actions">
-          <a class="button primary" href="#install"><svg class="icon i-apple" aria-hidden="true"><use href="assets/icons.svg#apple"/></svg> <span>Download<span class="for-mac"> for Mac</span></span></a>
-          <button class="button outline" data-demo><svg class="icon i-play" aria-hidden="true"><use href="assets/icons.svg#play"/></svg> Try it live</button>
-        </div>
-      </div>
-    </section>
+    <div class="journey">
+      <div class="stage">
+        <section class="hero" aria-label="Bolo for Mac">
+          <picture class="valley">
+            <source media="(max-width: 720px)" srcset="assets/valley-tall.webp">
+            <img src="assets/valley.webp" alt="" fetchpriority="high">
+          </picture>
+          <div class="hero-inner">
+            <h1>
+              <span class="signal" aria-hidden="true"></span>
+              <span class="signature">Bolo</span>
+              <span class="signal" aria-hidden="true"></span>
+            </h1>
+            <p class="pitch">Open-source dictation for Mac.</p>
+            <p class="intro">Hold a key, speak, and release to type in any app.</p>
+            <div class="actions">
+              <a class="button primary" href="#install"><svg class="icon i-apple" aria-hidden="true"><use href="assets/icons.svg#apple"/></svg> <span>Download<span class="for-mac"> for Mac</span></span></a>
+              <button class="button outline" data-demo><svg class="icon i-play" aria-hidden="true"><use href="assets/icons.svg#play"/></svg> Try it live</button>
+            </div>
+            <a class="scroll-cue" href="#flow" aria-label="Skip to how Bolo works"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#arrow-down"/></svg></a>
+          </div>
+          <div class="dictation-scene" aria-hidden="true">
+            <div class="take"><span class="signal"></span><span class="signal"></span><span class="signal"></span></div>
+            <div class="phrase">
+              <p class="spoken"><span class="filler">Um,</span> <span>send</span> <span>me</span> <span>the</span><br><span>trail</span> <span>map</span> <span class="filler">uh,</span> <span>please.</span></p>
+              <p class="typed">Send me the<br>trail map, please.<span class="caret"></span></p>
+            </div>
+            <div class="caption">
+              <span><kbd>⌥</kbd> Hold to speak</span>
+              <span><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#mic"/></svg> Sample dictation</span>
+              <span><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#audio-lines"/></svg> Removing fillers</span>
+              <span><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#check"/></svg> Pasted</span>
+            </div>
+          </div>
+        </section>
 
-    <div class="apps" aria-label="Examples of apps you can dictate into">
-      <span><svg class="icon i-slack" aria-hidden="true"><use href="assets/icons.svg#slack"/></svg> Slack</span><span><svg class="icon i-notion" aria-hidden="true"><use href="assets/icons.svg#notion"/></svg> Notion</span><span><svg class="icon i-gmail" aria-hidden="true"><use href="assets/icons.svg#gmail"/></svg> Gmail</span><span><svg class="icon i-whatsapp" aria-hidden="true"><use href="assets/icons.svg#whatsapp"/></svg> WhatsApp</span><span><svg class="icon i-discord" aria-hidden="true"><use href="assets/icons.svg#discord"/></svg> Discord</span>
+        <div class="apps" aria-label="Examples of apps you can dictate into">
+          <span><svg class="icon i-slack" aria-hidden="true"><use href="assets/icons.svg#slack"/></svg> Slack</span><span><svg class="icon i-notion" aria-hidden="true"><use href="assets/icons.svg#notion"/></svg> Notion</span><span><svg class="icon i-gmail" aria-hidden="true"><use href="assets/icons.svg#gmail"/></svg> Gmail</span><span><svg class="icon i-whatsapp" aria-hidden="true"><use href="assets/icons.svg#whatsapp"/></svg> WhatsApp</span><span><svg class="icon i-discord" aria-hidden="true"><use href="assets/icons.svg#discord"/></svg> Discord</span>
+        </div>
+
+      </div>
     </div>
 
     <section id="flow" class="wrap tour">

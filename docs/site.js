@@ -108,19 +108,92 @@ $$(".signal").forEach(signal => {
   for (const level of bars) {
     const bar = document.createElement("i");
     bar.style.setProperty("--level", level + "%");
+    bar.style.setProperty("--delay", -level * 21 + "ms");
     signal.append(bar);
   }
 });
-if (!reduced.matches) {
-  $$("h1 .signal").forEach(signal => {
-    [...signal.children].forEach((bar, i) => {
-      bar.animate([{ transform: "scaleY(.6)" }, { transform: "scaleY(1)" },
-        { transform: "scaleY(.8)" }], {
-        duration: 1300 + (i % 4) * 190, delay: -i * 245, iterations: Infinity, direction: "alternate",
-      });
+
+// One reversible scene, driven only by document position. No microphone,
+// scroll interception or timer is involved in the illustrated example.
+function setupJourney() {
+  const journey = $(".journey");
+  const stage = $(".stage");
+  const hero = $(".hero-inner");
+  const valley = $(".valley img");
+  const scene = $(".dictation-scene");
+  const take = $(".take");
+  const wave = $$(".take i");
+  const spoken = $(".spoken");
+  const words = $$(".spoken span");
+  const typed = $(".typed");
+  const captions = $$(".caption span");
+  const canPin = matchMedia("(min-height: 560px) and (max-aspect-ratio: 21/10)");
+  let frame, travel = 0, lastProgress = -1;
+
+  function draw() {
+    frame = null;
+    if (!travel) return;
+    const progress = Math.min(1, Math.max(0, -journey.getBoundingClientRect().top / travel));
+    if (progress === lastProgress) return;
+    lastProgress = progress;
+    function ramp(from, to) {
+      const t = Math.max(0, Math.min(1, (progress - from) / (to - from)));
+      return t * t * (3 - 2 * t);
+    }
+
+    const depart = ramp(0, .19);
+    hero.style.opacity = 1 - depart;
+    hero.style.transform = 'translateY(' + (-depart * 10) + '%) scale(' + (1 - .2 * depart) + ')';
+    hero.inert = depart > .95;
+    valley.style.transform = 'scale(' + (1 + .125 * ramp(0, 1)) + ')';
+    const enter = ramp(.12, .22);
+    scene.style.opacity = enter;
+    scene.style.transform = 'translateY(' + ((1 - enter) * 10) + '%)';
+
+    const done = ramp(.73, .86);
+    take.style.transform = 'scale(' + (1.35 - .35 * ramp(.2, .37) - .35 * done) + ')';
+    wave.forEach((bar, i) => {
+      const pulse = Math.sin(i * .49 + progress * 96);
+      bar.style.transform = 'scaleY(' + (.78 + .44 * pulse) * (1 - .87 * done) + ')';
     });
-  });
+    words.forEach((word, i) => {
+      const start = .24 + i * .046;
+      const visible = ramp(start, start + .058);
+      word.style.opacity = visible;
+      word.style.transform = 'translateY(' + ((1 - visible) * .32) + 'em)';
+    });
+    spoken.style.setProperty("--strike", ramp(.62, .7));
+    spoken.style.opacity = 1 - ramp(.73, .80);
+    spoken.style.transform = 'translateY(' + (-.26 * done) + 'em)';
+    typed.style.opacity = ramp(.78, .86);
+    typed.style.transform = 'translateY(' + ((1 - done) * .44) + 'em)';
+    const step = progress < .255 ? 0 : progress < .62 ? 1 : progress < .82 ? 2 : 3;
+    captions.forEach((label, i) => { label.style.opacity = i === step ? 1 : 0; });
+  }
+
+  function queue() {
+    if (travel && !frame) frame = requestAnimationFrame(draw);
+  }
+  function measure() {
+    const enabled = canPin.matches && !reduced.matches;
+    journey.classList.toggle("moving", enabled);
+    lastProgress = -1;
+    travel = enabled ? journey.offsetHeight - stage.offsetHeight : 0;
+    if (enabled) draw();
+    else {
+      hero.inert = false;
+      hero.style.removeProperty("transform");
+      hero.style.removeProperty("opacity");
+      valley.style.removeProperty("transform");
+    }
+  }
+  window.addEventListener("scroll", queue, { passive: true });
+  window.addEventListener("resize", measure);
+  window.addEventListener("pageshow", measure);
+  reduced.addEventListener("change", measure);
+  measure();
 }
+setupJourney();
 
 const demo = $("#demo");
 const listen = $("#listen");
