@@ -1410,12 +1410,87 @@ def build_wizard_ui(payload, preview=False):
         # weak references from AppKit, and a collected controller means
         # dead buttons even with a working event pump.
         "controller": controller,
+        "activate": wizard_should_activate(payload),
     }
     if preview:
         return ui
-    app.activateIgnoringOtherApps_(True)
-    window.makeKeyAndOrderFront_(None)
+    show_wizard_window(app, window, ui["activate"])
     return ui
+
+
+def wizard_should_activate(payload):
+    """Whether the wizard may take keyboard focus when it first shows.
+
+    The runtime sends ``wizard.activate: false`` for the launch-time
+    auto-open, which appears while the user may be dictating into another
+    app: taking focus there would send the next Cmd+V into this window.
+    Only an explicit ``False`` suppresses activation, so older runtimes
+    (no field) and the flat preview shape keep today's behavior.
+    """
+    wizard = payload.get("wizard") if isinstance(payload.get("wizard"), dict) else {}
+    return wizard.get("activate", True) is not False
+
+
+def show_wizard_window(app, window, activate):
+    """Bring the wizard on screen, taking focus only when ``activate``.
+
+    Without activation the window is ordered in front of other apps'
+    windows but the app the user was typing in keeps keyboard focus;
+    clicking the wizard activates it as usual.
+    """
+    if activate:
+        app.activateIgnoringOtherApps_(True)
+        window.makeKeyAndOrderFront_(None)
+    else:
+        window.orderFrontRegardless()
+
+
+# An activate request older than this is not the user's click any more:
+# a line that sat in the stdin buffer until the next runtime message must
+# not pull focus away from whatever the user is doing by then. Age counts
+# from the later of the send and the moment the window's event loop started
+# reading, so a request made while the window was still loading is honored.
+ACTIVATE_MAX_AGE_MS = 2000
+
+
+def apply_activate_request(app, ui, update, now_ms=None):
+    """Focus the window when the runtime relays an explicit open request.
+
+    The runtime sends ``{"type": "activate", "sent_ms": ...}`` when the
+    user asks for setup (menu, Finder launch or reopen) while this window
+    is already showing, including one first shown without focus at
+    launch. The request counts as stale once more than
+    ``ACTIVATE_MAX_AGE_MS`` has passed since the later of its send time
+    and ``ui["loop_started_ms"]`` (when this window began reading stdin).
+    Stale requests, and requests whose ``sent_ms`` is missing, malformed,
+    or more than ``ACTIVATE_MAX_AGE_MS`` in the future, are ignored: a focus request the window cannot place in
+    time must not take focus. UIs a test marks ``preview`` never activate.
+    Returns whether the window was activated.
+    """
+    if not update or update.get("type") != "activate":
+        return False
+    if ui.get("preview"):
+        return False
+    sent_ms = update.get("sent_ms")
+    if (
+        isinstance(sent_ms, bool)
+        or not isinstance(sent_ms, (int, float))
+        or sent_ms != sent_ms  # NaN
+    ):
+        return False
+    if now_ms is None:
+        now_ms = time.time() * 1000
+    if sent_ms > now_ms + ACTIVATE_MAX_AGE_MS:
+        return False
+    started_ms = ui.get("loop_started_ms")
+    reference_ms = sent_ms
+    if isinstance(started_ms, (int, float)) and not isinstance(started_ms, bool):
+        reference_ms = max(sent_ms, started_ms)
+    if now_ms - reference_ms > ACTIVATE_MAX_AGE_MS:
+        return False
+    ui["activate"] = True
+    show_wizard_window(app, ui["window"], True)
+    return True
 
 
 def practice_complete_from_update(update):
@@ -2381,8 +2456,11 @@ def _appkit_classes_cached(NSView, NSObject):
             if not self._activated:
                 self._activated = True
                 if not (ui.get("preview") or (ui.get("dashboard") and (ui.get("refs") or {}).get("preview"))):
-                    app.activateIgnoringOtherApps_(True)
-                    ui["window"].makeKeyAndOrderFront_(None)
+                    if ui.get("activate", True):
+                        app.activateIgnoringOtherApps_(True)
+                        ui["window"].makeKeyAndOrderFront_(None)
+                    # Ordered front either way; a launch-time wizard
+                    # (activate False) stays out of the keyboard's way.
                     ui["window"].orderFrontRegardless()
             ready, _, _ = select.select([sys.stdin], [], [], 0)
             if ready:
@@ -2399,6 +2477,7 @@ def _appkit_classes_cached(NSView, NSObject):
                     apply_dashboard_message(ui, update, line)
                 if update and update.get("try_it_complete"):
                     apply_try_it_complete(ui, update)
+                apply_activate_request(app, ui, update)
                 if update and update.get("type") == "trust_reply":
                     trusted, restart_needed = parse_trust_reply(line) or (
                         None,
@@ -3350,6 +3429,9 @@ def run_event_loop(ui):
 
     _appkit_classes_cached(NSView, NSObject)
     app = ui["app"]
+    # Age reference for runtime activate requests: a request sent while the
+    # window was still loading is only as old as the time since this point.
+    ui["loop_started_ms"] = time.time() * 1000
     pump = globals()["_APPKIT_PUMP_CLASS"].alloc().init()
     pump._ui = ui
     pump._app = app

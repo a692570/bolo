@@ -2820,13 +2820,22 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                     warn!("onboarding marker is unreadable; onboarding will run again");
                 }
                 if marker_status != OnboardingStatus::Complete {
-                    info!("first run: opening onboarding window");
+                    // This runs on every launch until setup is finished,
+                    // including supervisor restarts after an update, while
+                    // the user may be mid-dictation in another app. Take
+                    // focus only when the user launched Bolo themselves:
+                    // the launcher's open request says so. Consuming it here
+                    // (not just peeking) means the request poll never sends
+                    // a second, redundant activate for the same launch.
+                    let activate = consume_open_dashboard_request();
+                    info!("first run: opening onboarding window (activate={activate})");
                     open_onboarding_window(
                         &app,
                         &mut onboarding_window,
                         &mut onboarding_try_it_complete,
                         &mut onboarding_try_it_snapshot,
                         &mut onboarding_missing_key,
+                        activate,
                     );
                 }
             }
@@ -2949,6 +2958,7 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                     &mut onboarding_try_it_complete,
                     &mut onboarding_try_it_snapshot,
                     &mut onboarding_missing_key,
+                    true,
                 );
             }
             TaoEvent::UserEvent(UserEvent::ShowStatus) => {
@@ -3139,6 +3149,7 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                                     &mut onboarding_try_it_complete,
                                     &mut onboarding_try_it_snapshot,
                                     &mut onboarding_missing_key,
+                                    true,
                                 );
                             }
                         }
@@ -8872,13 +8883,21 @@ struct AppWindowPayload {
 
 /// Facts the runtime reports for the onboarding wizard: whether the
 /// required speech key is missing, the runtime's own Accessibility trust
-/// reading, the microphone count, and the dictation hotkey.
+/// reading, the microphone count, the dictation hotkey, and whether the
+/// window may take keyboard focus when it shows.
 #[derive(Debug, Serialize)]
 struct WizardSpec {
     key_missing: bool,
     accessibility_state: String,
     microphones: usize,
     hotkey: String,
+    /// Whether the wizard may take keyboard focus when it shows. A
+    /// launch-time auto-open the user did not start (login item, restart
+    /// after an update) sends `false`: that window appears while the user
+    /// may be typing elsewhere, and taking focus would send their next
+    /// dictation's Cmd+V into the wizard instead of the app they were in.
+    /// Opens the user asked for (menu, Finder launch or reopen) send `true`.
+    activate: bool,
 }
 
 /// Placement of the API-key entry field inside legacy onboarding payloads.
@@ -9876,7 +9895,11 @@ fn spawn_app_window(root_dir: &Path, payload: &str) -> Result<AppWindow, AppErro
 /// reading (the daemon or helper that performs the real paste), and the
 /// microphone count. `write_marker` comes from the marker state, and the
 /// helper refuses to write the marker unless a genuine insert completed.
-fn onboarding_window_payload(app: &App, write_marker: bool) -> Result<String, AppError> {
+fn onboarding_window_payload(
+    app: &App,
+    write_marker: bool,
+    activate: bool,
+) -> Result<String, AppError> {
     let accessibility = match accessibility_trust(&app.config.root_dir, false) {
         AccessibilityTrust::Trusted => "ok",
         AccessibilityTrust::Untrusted => "warn",
@@ -9902,6 +9925,7 @@ fn onboarding_window_payload(app: &App, write_marker: bool) -> Result<String, Ap
             accessibility_state: String::from(accessibility),
             microphones,
             hotkey: app.config.hotkey.clone(),
+            activate,
         }),
     };
     serde_json::to_string(&payload).map_err(|error| AppError::MenuBar(error.to_string()))
@@ -10116,24 +10140,44 @@ const fn should_exit_for_key_reload(
     key_pending && key_on_disk && !reload_is_busy(state) && !window_running
 }
 
-/// Open (or ignore when already open) the onboarding window. `write_marker`
-/// comes from the marker state at open time, so a manual reopen after
-/// completion never rewrites it, while an unfinished first run still can.
+/// Stdin line that asks an open onboarding window to take keyboard focus.
+/// `sent_ms` lets the window ignore a line it only reads much later (for
+/// example one that sat in its stdin buffer), so a stale request never
+/// pulls focus away from whatever the user is doing by then.
+fn onboarding_activate_line(sent_ms: u64) -> String {
+    serde_json::json!({"type": "activate", "sent_ms": sent_ms}).to_string()
+}
+
+/// Open the onboarding window, or focus it when it is already open and the
+/// user asked for it. `write_marker` comes from the marker state at open
+/// time, so a manual reopen after completion never rewrites it, while an
+/// unfinished first run still can.
 /// `missing_key` records the required speech key that was missing when the
 /// window opened (either provider's), so the event loop can restart the
-/// runtime after the window closes with that key saved.
+/// runtime after the window closes with that key saved. `activate` is
+/// `false` only for a launch-time auto-open the user did not start, which
+/// must not take keyboard focus from the app they are dictating into; an
+/// explicit open of a window that is already showing brings it forward
+/// with focus instead of doing nothing.
 fn open_onboarding_window(
     app: &App,
     window_slot: &mut Option<AppWindow>,
     try_it_complete: &mut bool,
     try_it_snapshot: &mut Option<u64>,
     missing_key: &mut Option<&'static str>,
+    activate: bool,
 ) {
     let already_running = window_slot
         .as_mut()
         .map_or(Ok(false), AppWindow::is_running)
         .unwrap_or(false);
     if already_running {
+        if activate
+            && let Some(window) = window_slot.as_mut()
+            && let Err(error) = window.send_line(&onboarding_activate_line(unix_time_ms()))
+        {
+            warn!("onboarding activate request failed: {error}");
+        }
         return;
     }
     drop(window_slot.take());
@@ -10144,7 +10188,7 @@ fn open_onboarding_window(
         .history_entries()
         .ok()
         .and_then(|entries| entries.first().map(|entry| entry.created_at_ms));
-    let result = onboarding_window_payload(app, write_marker)
+    let result = onboarding_window_payload(app, write_marker, activate)
         .and_then(|payload| spawn_app_window(&app.config.root_dir, &payload));
     match result {
         Ok(mut window) => {
@@ -16091,16 +16135,16 @@ mod tests {
         load_cleanup_prompt_file, load_learned_vocabulary, load_usage_counters_at,
         load_vocabulary_usage, load_vocabulary_with_learned, mark_stream_died_mid_session,
         microphone_labels, non_empty_transcript, normalize_microphone_value,
-        offline_preview_enabled, onboarding_status_at, onboarding_trust_reply,
-        overlay_accepts_preview, override_or_builtin_prompt_from, parse_accessibility_trust,
-        parse_command, parse_daemon_context_reply, parse_daemon_paste_reply,
-        parse_daemon_select_reply, parse_daemon_trust_reply, parse_daemon_type_reply,
-        parse_insert_method, parse_latest_release, parse_popup_copy_text, parse_release_version,
-        parse_replacements_json, parse_stt_fallbacks, parse_u64_env_value, parse_update_outcome,
-        paste_intact_in_context, preview_text_is_new, preview_trailing_window,
-        preview_trailing_window_samples, prompts_window_payload_at, read_vocabulary_file,
-        read_vocabulary_usage_file, record_learned_correction, reload_is_busy,
-        remove_bolo_env_value_at, remove_fillers, request_accessibility_daemon,
+        offline_preview_enabled, onboarding_activate_line, onboarding_status_at,
+        onboarding_trust_reply, overlay_accepts_preview, override_or_builtin_prompt_from,
+        parse_accessibility_trust, parse_command, parse_daemon_context_reply,
+        parse_daemon_paste_reply, parse_daemon_select_reply, parse_daemon_trust_reply,
+        parse_daemon_type_reply, parse_insert_method, parse_latest_release, parse_popup_copy_text,
+        parse_release_version, parse_replacements_json, parse_stt_fallbacks, parse_u64_env_value,
+        parse_update_outcome, paste_intact_in_context, preview_text_is_new,
+        preview_trailing_window, preview_trailing_window_samples, prompts_window_payload_at,
+        read_vocabulary_file, read_vocabulary_usage_file, record_learned_correction,
+        reload_is_busy, remove_bolo_env_value_at, remove_fillers, request_accessibility_daemon,
         resolve_microphone_selection, retry_failed_primary, sanitize_transcript_history,
         save_usage_counters_at, set_streaming_connection, set_streaming_error,
         should_exit_for_key_reload, speech_stats, stable_streaming_best_is_ready_elapsed,
@@ -16117,6 +16161,23 @@ mod tests {
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
     use std::{env, fs, process};
+
+    #[test]
+    fn onboarding_activate_line_names_the_type_and_send_time() -> Result<(), AppError> {
+        let parsed: serde_json::Value = serde_json::from_str(&onboarding_activate_line(1234))
+            .map_err(|error| AppError::MenuBar(error.to_string()))?;
+        // app_window.apply_activate_request matches on this type and
+        // ignores a line whose sent_ms is too old to be the user's request.
+        assert_eq!(
+            parsed.get("type").and_then(serde_json::Value::as_str),
+            Some("activate")
+        );
+        assert_eq!(
+            parsed.get("sent_ms").and_then(serde_json::Value::as_u64),
+            Some(1234)
+        );
+        Ok(())
+    }
 
     #[test]
     fn consume_open_dashboard_request_staged_paths_only() -> Result<(), AppError> {
@@ -16575,10 +16636,13 @@ mod tests {
                 accessibility_state: String::from("warn"),
                 microphones: 2,
                 hotkey: String::from("left_option"),
+                activate: false,
             }),
         };
         let json = serde_json::to_string(&payload)?;
         assert!(json.contains("\"wizard\":{\"key_missing\":true"));
+        // The launch-time auto-open tells the helper not to take focus.
+        assert!(json.contains("\"activate\":false"));
         assert!(json.contains("\"accessibility_state\":\"warn\""));
         assert!(json.contains("\"microphones\":2"));
         assert!(json.contains("\"write_marker\":true"));
