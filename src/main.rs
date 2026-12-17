@@ -11445,8 +11445,37 @@ fn parse_command(text: &str, correction_active: bool) -> Option<DictationCommand
                 rewrite_instruction,
             }
         }
+        // "Bolo, press enter" on its own. The plain forms matched above, so
+        // only Bolo-addressed ones take this arm; "(enter)" or "Enter:"
+        // keep today's behavior.
+        _ if submit_sentence_addressed_to_bolo(command_text) == Some(true) => DictationCommand {
+            kind: DictationCommandKind::PressReturn,
+            text: String::new(),
+            display: String::from("enter"),
+            replacement: None,
+            rewrite_instruction: None,
+        },
         _ if strip_trailing_submit(command_text).is_some() => {
             let submitted_text = strip_trailing_submit(command_text)?.to_owned();
+            DictationCommand {
+                kind: DictationCommandKind::InsertReturn,
+                display: format!("{submitted_text} + enter"),
+                text: submitted_text,
+                replacement: None,
+                rewrite_instruction: None,
+            }
+        }
+        // A final "Press enter." sentence sends the text before it, unless
+        // that text is itself a command ("Scratch that. Press enter",
+        // "Correct X to Y. Enter") or the whole dictation is a correction
+        // whose replacement is the word "enter" ("Correct inter to. Enter"):
+        // typing and sending command words into a chat is worse than leaving
+        // the dictation to the arms below.
+        _ if strip_final_submit_sentence(command_text)
+            .is_some_and(|before| parse_command(before, correction_active).is_none())
+            && parse_correction_command(stripped).is_none() =>
+        {
+            let submitted_text = strip_final_submit_sentence(command_text)?.to_owned();
             DictationCommand {
                 kind: DictationCommandKind::InsertReturn,
                 display: format!("{submitted_text} + enter"),
@@ -11514,6 +11543,84 @@ fn strip_trailing_submit(text: &str) -> Option<&str> {
         }
     }
     None
+}
+
+/// Enter commands that may stand as the final sentence of a longer
+/// dictation, or follow "Bolo," on their own. Narrower than the plain
+/// standalone list on purpose: "Return." and "Submit." also end ordinary
+/// sentences in notes and how-tos, and a false match there would send a
+/// chat message the user meant to keep editing. So "Bolo, submit" stays
+/// text while a bare "submit" still presses Return.
+const FINAL_SENTENCE_SUBMIT_COMMANDS: [&str; 3] = ["enter", "press enter", "hit enter"];
+
+/// Whether `sentence` is only an Enter command from
+/// `FINAL_SENTENCE_SUBMIT_COMMANDS`, optionally addressed to Bolo ("Bolo,
+/// press enter", "Hey Bolo, enter"). Case and punctuation are ignored.
+fn is_submit_sentence(sentence: &str) -> bool {
+    submit_sentence_addressed_to_bolo(sentence).is_some()
+}
+
+/// `Some(true)` when `sentence` is an Enter command addressed to Bolo,
+/// `Some(false)` when it is a bare Enter command, `None` otherwise.
+fn submit_sentence_addressed_to_bolo(sentence: &str) -> Option<bool> {
+    let normalized = normalize_for_matching(sentence);
+    let addressed = normalized
+        .strip_prefix("hey bolo ")
+        .or_else(|| normalized.strip_prefix("bolo "));
+    let command = addressed.unwrap_or(&normalized);
+    FINAL_SENTENCE_SUBMIT_COMMANDS
+        .contains(&command)
+        .then_some(addressed.is_some())
+}
+
+/// Characters that end a sentence before a final Enter command.
+const SENTENCE_TERMINATORS: [char; 7] = [
+    '.', '!', '?', '\u{2026}', '\u{3002}', '\u{FF01}', '\u{FF1F}',
+];
+
+/// Closing quotes and brackets that may follow a sentence terminator, as in
+/// `He said "go." Enter`.
+const SENTENCE_CLOSERS: [char; 11] = [
+    '"', '\'', '\u{201D}', '\u{2019}', '\u{BB}', ')', ']', '}', '\u{300D}', '\u{300F}', '\u{FF09}',
+];
+
+/// How many trailing words `strip_final_submit_sentence` considers for the
+/// command sentence; the longest form, "hey bolo press enter", has four.
+/// The scan counts whitespace characters, not words, so it allows two per
+/// word to cover a doubled space between words.
+const FINAL_SUBMIT_MAX_WORDS: usize = 4;
+
+/// The text before a final sentence that is only an Enter command, for one
+/// hold that dictates a message and sends it: "Ship it. Press enter" gives
+/// "Ship it.". The command must follow a sentence end (a terminator, any
+/// closing quotes or brackets, then whitespace), so "When the prompt
+/// appears, press enter" and "Ship it.Enter" stay ordinary text. When
+/// several splits qualify, the longest command sentence wins, so "Ship it.
+/// Bolo. Press enter" gives "Ship it.". `text` arrives with its trailing
+/// punctuation already trimmed by `parse_command`.
+fn strip_final_submit_sentence(text: &str) -> Option<&str> {
+    let mut found = None;
+    let splits = text
+        .char_indices()
+        .rev()
+        .filter(|(_, character)| character.is_whitespace())
+        .map(|(index, _)| index)
+        .take(FINAL_SUBMIT_MAX_WORDS * 2);
+    for split in splits {
+        // `split` is the byte index of a whitespace char, a char boundary.
+        let (before, last_sentence) = text.split_at(split);
+        if !is_submit_sentence(last_sentence) {
+            continue;
+        }
+        let before = before.trim_end();
+        let ends_sentence = before
+            .trim_end_matches(SENTENCE_CLOSERS)
+            .ends_with(SENTENCE_TERMINATORS);
+        if ends_sentence && before.chars().any(char::is_alphanumeric) {
+            found = Some(before);
+        }
+    }
+    found
 }
 
 fn strip_suffix_ignore_ascii_case<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
@@ -16105,8 +16212,8 @@ mod tests {
         save_usage_counters_at, set_streaming_connection, set_streaming_error,
         should_exit_for_key_reload, speech_stats, stable_streaming_best_is_ready_elapsed,
         status_rows, streaming_batch_fallback_reason, streaming_connection, streaming_preview_tail,
-        streaming_provider_from_config, streaming_status_label, strip_reasoning_tags,
-        strip_vocabulary_echo, stt_language_for_model, stt_model_config,
+        streaming_provider_from_config, streaming_status_label, strip_final_submit_sentence,
+        strip_reasoning_tags, strip_vocabulary_echo, stt_language_for_model, stt_model_config,
         telnyx_stream_engine_model_with, telnyx_stream_query, telnyx_stream_query_with,
         transcript_log_value, transcript_menu_preview, typed_dashboard_action, typing_rung_allowed,
         upsert_learned_correction, upsert_replacement, verbatim_word_mismatch, version_is_newer,
@@ -17126,6 +17233,156 @@ mod tests {
             submit.as_ref().map(|command| command.text.as_str()),
             Some("ship the message")
         );
+    }
+
+    #[test]
+    fn final_enter_sentence_submits_the_text_before_it() {
+        // One hold: the message, a sentence end, then only an Enter command.
+        for (spoken, typed) in [
+            (
+                "What we will do in this new PR. Press enter.",
+                "What we will do in this new PR.",
+            ),
+            (
+                "Follow the instructions. Enter.",
+                "Follow the instructions.",
+            ),
+            ("Can you check this? Hit enter", "Can you check this?"),
+            ("Ship it! Bolo, press enter.", "Ship it!"),
+            ("Ship it. Hey Bolo, enter", "Ship it."),
+            ("Done.  PRESS ENTER!", "Done."),
+            ("Läuft. Press enter.", "Läuft."),
+            ("He said \"go.\" Enter", "He said \"go.\""),
+            ("(ready?) Press enter", "(ready?)"),
+            ("Läuft\u{2026} Press enter", "Läuft\u{2026}"),
+            ("好的\u{3002} Press enter", "好的\u{3002}"),
+            ("First line.\nPress enter", "First line."),
+            ("Ship it. Bolo. Press enter.", "Ship it."),
+            ("Ship it. Hey Bolo, press enter", "Ship it."),
+            ("Ship it.  Hey  Bolo,  press  enter", "Ship it."),
+            ("好了\u{FF01} Enter", "好了\u{FF01}"),
+            ("好吗\u{FF1F} Enter", "好吗\u{FF1F}"),
+            (
+                "\u{300C}好的\u{3002}\u{300D} Enter",
+                "\u{300C}好的\u{3002}\u{300D}",
+            ),
+            (
+                "\u{300E}好的\u{3002}\u{300F} Enter",
+                "\u{300E}好的\u{3002}\u{300F}",
+            ),
+            (
+                "\u{FF08}好的\u{3002}\u{FF09} Enter",
+                "\u{FF08}好的\u{3002}\u{FF09}",
+            ),
+            ("\u{AB}Allez.\u{BB} Enter", "\u{AB}Allez.\u{BB}"),
+        ] {
+            let command = parse_command(spoken, false);
+            assert_eq!(
+                command.as_ref().map(|command| command.kind),
+                Some(DictationCommandKind::InsertReturn),
+                "{spoken}"
+            );
+            assert_eq!(
+                command.as_ref().map(|command| command.text.as_str()),
+                Some(typed),
+                "{spoken}"
+            );
+        }
+        // Not a separate final sentence, or not only a command: typed as is.
+        for spoken in [
+            "When the prompt appears, press enter.",
+            "Like, press enter.",
+            "Version 2.0 enter",
+            "The room you enter.",
+            "Fill in the form. Submit.",
+            "Pack the bags. Return.",
+            "Step one. Press enter twice.",
+            "Step one. Do not press enter.",
+            "Bolo. Polish. Press enter now.",
+            "Ship it.Enter",
+        ] {
+            assert!(parse_command(spoken, false).is_none(), "{spoken}");
+        }
+        // Text before the Enter sentence that is itself a command keeps its
+        // previous meaning instead of being typed into the app and sent.
+        assert_eq!(
+            parse_command("Scratch that. Press enter.", false).map(|command| command.kind),
+            None
+        );
+        let correction = parse_command("Correct tab only to Tavily. Press enter.", false);
+        assert_eq!(
+            correction.as_ref().map(|command| command.kind),
+            Some(DictationCommandKind::AddCorrection)
+        );
+        assert_eq!(
+            parse_command("Bolo, polish that. Press enter.", false).map(|command| command.kind),
+            None
+        );
+        let enter_word = parse_command("Correct inter to. Enter.", false);
+        assert_eq!(
+            enter_word.as_ref().map(|command| command.kind),
+            Some(DictationCommandKind::AddCorrection)
+        );
+        // Accepted: a message that opens with "Correct" and ends "...to." has
+        // the shape of a correction and stays one, exactly as without this
+        // rule. It cannot be told apart from "Correct inter to. Enter".
+        let ambiguous = parse_command(
+            "Correct, that's the address I sent it to. Press enter.",
+            false,
+        );
+        assert_eq!(
+            ambiguous.as_ref().map(|command| command.kind),
+            Some(DictationCommandKind::AddCorrection)
+        );
+        // Same outcomes with corrections armed.
+        assert_eq!(
+            parse_command("Scratch that. Press enter.", true).map(|command| command.kind),
+            None
+        );
+        let sent = parse_command("Ship it. Press enter.", true);
+        assert_eq!(
+            sent.as_ref().map(|command| command.display.as_str()),
+            Some("Ship it. + enter")
+        );
+    }
+
+    #[test]
+    fn strip_final_submit_sentence_requires_words_and_a_sentence_end() {
+        assert_eq!(
+            strip_final_submit_sentence("Ship it. Enter"),
+            Some("Ship it.")
+        );
+        // No whitespace after the terminator: one token, not two sentences.
+        assert_eq!(strip_final_submit_sentence("Ship it.Enter"), None);
+        // Nothing but punctuation before the command: no text to send.
+        assert_eq!(strip_final_submit_sentence("... Enter"), None);
+        assert_eq!(strip_final_submit_sentence("Ship it, enter"), None);
+        assert_eq!(strip_final_submit_sentence("enter"), None);
+    }
+
+    #[test]
+    fn bolo_addressed_enter_presses_return_on_its_own() {
+        for spoken in ["Bolo, press enter.", "Hey Bolo, enter", "bolo hit enter"] {
+            assert_eq!(
+                parse_command(spoken, false).map(|command| command.kind),
+                Some(DictationCommandKind::PressReturn),
+                "{spoken}"
+            );
+        }
+        // The narrow final-sentence list does not drop the standalone words.
+        for spoken in ["return", "submit", "press enter"] {
+            assert_eq!(
+                parse_command(spoken, false).map(|command| command.kind),
+                Some(DictationCommandKind::PressReturn),
+                "{spoken}"
+            );
+        }
+        assert!(parse_command("Bolo, submit the form", false).is_none());
+        assert!(parse_command("Bolo, submit", false).is_none());
+        // Punctuated one-word forms keep today's behavior: typed, not sent.
+        for spoken in ["(enter)", "Enter:", "\"Enter\""] {
+            assert!(parse_command(spoken, false).is_none(), "{spoken}");
+        }
     }
 
     #[test]
