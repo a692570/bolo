@@ -11395,6 +11395,30 @@ fn frame_rms(samples: &[i16]) -> f32 {
 
 fn parse_command(text: &str, correction_active: bool) -> Option<DictationCommand> {
     let stripped = text.trim();
+    if let Some(command) = parse_non_sentence_command(stripped, correction_active) {
+        return Some(command);
+    }
+
+    let before =
+        strip_final_submit_sentence(stripped.trim_end_matches(is_command_trailing_punctuation))?;
+    // Preserve existing commands and corrections. Consecutive Enter sentences
+    // also stay literal, regardless of how many times they repeat.
+    if strip_final_submit_sentence(before).is_some()
+        || parse_non_sentence_command(before, correction_active).is_some()
+    {
+        return None;
+    }
+
+    Some(DictationCommand {
+        kind: DictationCommandKind::InsertReturn,
+        text: before.to_owned(),
+        display: format!("{before} + enter"),
+        replacement: None,
+        rewrite_instruction: None,
+    })
+}
+
+fn parse_non_sentence_command(stripped: &str, correction_active: bool) -> Option<DictationCommand> {
     let command_text = stripped.trim_end_matches(is_command_trailing_punctuation);
     let lowered = command_text.to_ascii_lowercase();
     let voice_transform = parse_voice_transform_command(command_text);
@@ -11457,25 +11481,6 @@ fn parse_command(text: &str, correction_active: bool) -> Option<DictationCommand
         },
         _ if strip_trailing_submit(command_text).is_some() => {
             let submitted_text = strip_trailing_submit(command_text)?.to_owned();
-            DictationCommand {
-                kind: DictationCommandKind::InsertReturn,
-                display: format!("{submitted_text} + enter"),
-                text: submitted_text,
-                replacement: None,
-                rewrite_instruction: None,
-            }
-        }
-        // A final "Press enter." sentence sends the text before it, unless
-        // that text is itself a command ("Scratch that. Press enter",
-        // "Correct X to Y. Enter") or the whole dictation is a correction
-        // whose replacement is the word "enter" ("Correct inter to. Enter"):
-        // typing and sending command words into a chat is worse than leaving
-        // the dictation to the arms below.
-        _ if strip_final_submit_sentence(command_text)
-            .is_some_and(|before| parse_command(before, correction_active).is_none())
-            && parse_correction_command(stripped).is_none() =>
-        {
-            let submitted_text = strip_final_submit_sentence(command_text)?.to_owned();
             DictationCommand {
                 kind: DictationCommandKind::InsertReturn,
                 display: format!("{submitted_text} + enter"),
@@ -17344,6 +17349,16 @@ mod tests {
             sent.as_ref().map(|command| command.display.as_str()),
             Some("Ship it. + enter")
         );
+    }
+
+    #[test]
+    fn consecutive_enter_sentences_stay_literal() {
+        for spoken in [
+            "Ship it. Enter. Press enter.",
+            "Ship it. Enter. Press enter. Hit enter.",
+        ] {
+            assert!(parse_command(spoken, false).is_none(), "{spoken}");
+        }
     }
 
     #[test]
