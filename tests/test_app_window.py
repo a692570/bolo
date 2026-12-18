@@ -773,7 +773,8 @@ def test_appkit_action_selectors_have_single_colons():
     action names must carry exactly one trailing underscore.
     """
     source = open(os.path.join(os.path.dirname(app_window.__file__), "app_window.py")).read()
-    bad = re.findall(r"def (\w+_\w+_)\(", source)
+    # Python special methods such as RuntimeInput.__init__ are not actions.
+    bad = re.findall(r"def (?!__\w+__\()(\w+_\w+_)\(", source)
     assert bad == [], "pyobjc would read these as multi-colon selectors: {0}".format(bad)
     assert "validateKey_" in source
     assert '"validateKey:"' in source
@@ -1523,7 +1524,7 @@ def test_main_writes_marker_only_on_explicit_ready_finish(monkeypatch, tmp_path)
             return user_closed
 
         monkeypatch.setattr(
-            app_window, "read_payload", lambda: (payload, None)
+            app_window, "read_payload", lambda _: (payload, None)
         )
         monkeypatch.setattr(
             app_window,
@@ -1724,7 +1725,7 @@ def test_finish_later_does_not_write_completion_marker(monkeypatch, tmp_path):
     payload = _rust_shape(write_marker=True)
     payload["screen"] = app_window.SCREEN_ACCESSIBILITY
     build_ui = app_window.build_ui
-    monkeypatch.setattr(app_window, "read_payload", lambda: (payload, None))
+    monkeypatch.setattr(app_window, "read_payload", lambda _: (payload, None))
     monkeypatch.setattr(app_window, "build_ui", lambda p: build_ui(p, preview=True))
 
     def dismiss(ui):
@@ -1919,6 +1920,13 @@ def _quiet_stdin(monkeypatch):
 
 
 def _loop_fixtures(monkeypatch, ui):
+    class FakeRuntimeInput:
+        def read_line(self):
+            if app_window.select.select([app_window.sys.stdin], [], [], 0)[0]:
+                return app_window.sys.stdin.readline()
+            return None
+
+    ui["runtime_input"] = FakeRuntimeInput()
     fixtures = _LoopFixtures(monkeypatch, ui)
     ui["fixtures"] = fixtures
     return fixtures
@@ -2372,8 +2380,7 @@ def test_live_wizard_build_respects_activate_flag(monkeypatch):
 
 
 def test_activate_line_from_runtime_focuses_wizard_in_run_loop(monkeypatch):
-    """The runtime's activate line, arriving while the launch-time wizard
-    is open, activates the app exactly once through the real tick."""
+    """An activate line queued with the payload reaches the first tick."""
     pytest.importorskip("AppKit")
     app_window.reset_state()
     payload = _rust_shape(write_marker=True, activate=False)
@@ -2391,32 +2398,47 @@ def test_activate_line_from_runtime_focuses_wizard_in_run_loop(monkeypatch):
         def orderFrontRegardless(self):
             ordered["regardless"] += 1
 
+        def orderOut_(self, sender):
+            self.real.orderOut_(sender)
+
     ui["window"] = _OrderTrackingWindow(ui["window"])
     # Sent 10s before the loop started (the window was still loading): it
     # is honored only because run_event_loop stamps loop_started_ms, in
     # milliseconds, and the age counts from that stamp.
     early = json.dumps({"type": "activate", "sent_ms": time.time() * 1000 - 10_000})
-    lines = [early + "\n", ""]
-    monkeypatch.setattr(app_window.sys, "stdin", _LineStdin(lines))
-    ready = iter([True, True])
-
-    def fake_select(*a, **k):
-        try:
-            return ([object()] if next(ready) else [], [], [])
-        except StopIteration:
-            return ([], [], [])
-
-    monkeypatch.setattr(app_window.select, "select", fake_select)
     monkeypatch.setattr(
         app_window, "request_runtime_trust_check", lambda: None
     )
-    fixtures = _loop_fixtures(monkeypatch, ui)
-    app_window.run_event_loop(ui)
+    fixtures = _LoopFixtures(monkeypatch, ui)
+    ui["fixtures"] = fixtures
+    fixtures.app.queue = [object(), _Dismissal()]
+    monkeypatch.setattr(app_window, "build_ui", lambda payload: ui)
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, encoding="utf-8") as parent, os.fdopen(
+        write_fd, "w", encoding="utf-8"
+    ) as writer:
+        writer.write(json.dumps(payload) + "\n" + early + "\n")
+        writer.flush()
+        monkeypatch.setattr(app_window.sys, "stdin", parent)
+        assert app_window.main() == 0
     # First tick orders front without focus; the activate line then
     # activates once and makes the window key.
     assert fixtures.app.activations == 1
     assert ordered == {"key": 1, "regardless": 1}
     app_window.reset_state()
+
+
+def test_runtime_input_waits_for_a_complete_line_without_blocking():
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb") as parent, os.fdopen(write_fd, "wb") as writer:
+        runtime_input = app_window.RuntimeInput(parent)
+        writer.write(b'{"title":"Bolo"}\n{"text":"caf\xc3')
+        writer.flush()
+        assert app_window.read_payload(runtime_input) == ({"title": "Bolo"}, None)
+        assert runtime_input.read_line() is None
+        writer.write(b'\xa9"}\n')
+        writer.flush()
+        assert app_window.parse_update(runtime_input.read_line()) == {"text": "caf\u00e9"}
 
 
 def test_timer_invalidated_when_run_raises(monkeypatch):

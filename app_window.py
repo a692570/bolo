@@ -1445,9 +1445,8 @@ def show_wizard_window(app, window, activate):
         window.orderFrontRegardless()
 
 
-# An activate request older than this is not the user's click any more:
-# a line that sat in the stdin buffer until the next runtime message must
-# not pull focus away from whatever the user is doing by then. Age counts
+# An activate request older than this must not pull focus away from
+# whatever the user is doing by the time the event loop reads it. Age counts
 # from the later of the send and the moment the window's event loop started
 # reading, so a request made while the window was still loading is honored.
 ACTIVATE_MAX_AGE_MS = 2000
@@ -2173,9 +2172,36 @@ def plan_layout(payload):
     }
 
 
-def read_payload():
+class RuntimeInput:
+    """Read the startup payload and runtime updates from one pipe buffer."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.buffer = b""
+
+    def read_line(self, *, wait=False):
+        """Return a line, an empty string on EOF, or None when still waiting."""
+        fd = self.stream.fileno()
+        while b"\n" not in self.buffer and (
+            wait or select.select([fd], [], [], 0)[0]
+        ):
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                line, self.buffer = self.buffer, b""
+                return line.decode("utf-8")
+            self.buffer += chunk
+            if not wait:
+                break
+        line, newline, remaining = self.buffer.partition(b"\n")
+        if newline:
+            self.buffer = remaining
+            return (line + newline).decode("utf-8")
+        return None
+
+
+def read_payload(runtime_input):
     """Read and validate the one-line JSON payload from stdin."""
-    line = sys.stdin.readline()
+    line = runtime_input.read_line(wait=True)
     if not line.strip():
         return None, "empty payload on stdin"
     try:
@@ -2462,9 +2488,8 @@ def _appkit_classes_cached(NSView, NSObject):
                     # Ordered front either way; a launch-time wizard
                     # (activate False) stays out of the keyboard's way.
                     ui["window"].orderFrontRegardless()
-            ready, _, _ = select.select([sys.stdin], [], [], 0)
-            if ready:
-                line = sys.stdin.readline()
+            line = ui["runtime_input"].read_line()
+            if line is not None:
                 if line == "":
                     # Parent died: stop run() and never let a stale
                     # finish look like a completed session.
@@ -3518,7 +3543,8 @@ def main(marker_file=None, marker_writer=None):
     """
     if marker_file is None:
         marker_file = MARKER_FILE
-    payload, failure = read_payload()
+    runtime_input = RuntimeInput(sys.stdin)
+    payload, failure = read_payload(runtime_input)
     if failure is not None:
         print("[app-window] {0}".format(failure), file=sys.stderr)
         return 1
@@ -3528,6 +3554,7 @@ def main(marker_file=None, marker_writer=None):
     except ImportError as error:
         print("[app-window] AppKit unavailable: {0}".format(error), file=sys.stderr)
         return 1
+    ui["runtime_input"] = runtime_input
     user_closed = run_event_loop(ui)
     ui["window"].orderOut_(None)
     STATE["wizard"] = None

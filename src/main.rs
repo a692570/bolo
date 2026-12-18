@@ -10141,9 +10141,8 @@ const fn should_exit_for_key_reload(
 }
 
 /// Stdin line that asks an open onboarding window to take keyboard focus.
-/// `sent_ms` lets the window ignore a line it only reads much later (for
-/// example one that sat in its stdin buffer), so a stale request never
-/// pulls focus away from whatever the user is doing by then.
+/// `sent_ms` lets the window ignore a stale request rather than pulling
+/// focus away from whatever the user is doing by the time it reads it.
 fn onboarding_activate_line(sent_ms: u64) -> String {
     serde_json::json!({"type": "activate", "sent_ms": sent_ms}).to_string()
 }
