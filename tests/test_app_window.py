@@ -5,6 +5,7 @@ import os
 import re
 import stat
 import sys
+import time
 
 import pytest
 
@@ -772,7 +773,8 @@ def test_appkit_action_selectors_have_single_colons():
     action names must carry exactly one trailing underscore.
     """
     source = open(os.path.join(os.path.dirname(app_window.__file__), "app_window.py")).read()
-    bad = re.findall(r"def (\w+_\w+_)\(", source)
+    # Python special methods such as RuntimeInput.__init__ are not actions.
+    bad = re.findall(r"def (?!__\w+__\()(\w+_\w+_)\(", source)
     assert bad == [], "pyobjc would read these as multi-colon selectors: {0}".format(bad)
     assert "validateKey_" in source
     assert '"validateKey:"' in source
@@ -1415,7 +1417,7 @@ def test_validated_key_persists_only_on_telnyx_acceptance():
 
 
 def _rust_shape(key_missing=True, trust="warn", microphones=2, hotkey="left_option",
-                write_marker=True):
+                write_marker=True, activate=True):
     """Exact field set the Rust AppWindowPayload serializes (verified
     against onboarding_window_payload in src/main.rs): mode onboarding,
     a wizard dict, no wizard_screen key, and write_marker from the
@@ -1436,6 +1438,7 @@ def _rust_shape(key_missing=True, trust="warn", microphones=2, hotkey="left_opti
             "accessibility_state": trust,
             "microphones": microphones,
             "hotkey": hotkey,
+            "activate": activate,
         },
     }
 
@@ -1521,7 +1524,7 @@ def test_main_writes_marker_only_on_explicit_ready_finish(monkeypatch, tmp_path)
             return user_closed
 
         monkeypatch.setattr(
-            app_window, "read_payload", lambda: (payload, None)
+            app_window, "read_payload", lambda _: (payload, None)
         )
         monkeypatch.setattr(
             app_window,
@@ -1722,7 +1725,7 @@ def test_finish_later_does_not_write_completion_marker(monkeypatch, tmp_path):
     payload = _rust_shape(write_marker=True)
     payload["screen"] = app_window.SCREEN_ACCESSIBILITY
     build_ui = app_window.build_ui
-    monkeypatch.setattr(app_window, "read_payload", lambda: (payload, None))
+    monkeypatch.setattr(app_window, "read_payload", lambda _: (payload, None))
     monkeypatch.setattr(app_window, "build_ui", lambda p: build_ui(p, preview=True))
 
     def dismiss(ui):
@@ -1917,6 +1920,13 @@ def _quiet_stdin(monkeypatch):
 
 
 def _loop_fixtures(monkeypatch, ui):
+    class FakeRuntimeInput:
+        def read_line(self):
+            if app_window.select.select([app_window.sys.stdin], [], [], 0)[0]:
+                return app_window.sys.stdin.readline()
+            return None
+
+    ui["runtime_input"] = FakeRuntimeInput()
     fixtures = _LoopFixtures(monkeypatch, ui)
     ui["fixtures"] = fixtures
     return fixtures
@@ -2211,6 +2221,224 @@ def test_live_window_activates_once_on_first_tick(monkeypatch):
     assert closed is False
     assert fixtures.timer is not None and fixtures.timer.invalidated == 1
     app_window.reset_state()
+
+
+def test_wizard_should_activate_only_an_explicit_false_suppresses():
+    """Launch-time opens send activate False; everything else activates.
+
+    Older runtimes send no field and the host preview builds a flat
+    payload, so both must keep the original take-focus behavior."""
+    assert app_window.wizard_should_activate(_rust_shape(activate=False)) is False
+    assert app_window.wizard_should_activate(_rust_shape(activate=True)) is True
+    legacy = _rust_shape()
+    del legacy["wizard"]["activate"]
+    assert app_window.wizard_should_activate(legacy) is True
+    assert app_window.wizard_should_activate({"mode": "onboarding"}) is True
+    assert app_window.wizard_should_activate({"wizard": "not-a-dict"}) is True
+    # Only a real False suppresses; a falsy non-bool must not.
+    assert app_window.wizard_should_activate({"wizard": {"activate": 0}}) is True
+    assert app_window.wizard_should_activate({"wizard": {"activate": None}}) is True
+
+
+def test_show_wizard_window_without_activation_keeps_focus_elsewhere():
+    """activate False orders the window front without activating Bolo."""
+    calls = []
+
+    class _App:
+        def activateIgnoringOtherApps_(self, flag):
+            calls.append("activate")
+
+    class _Window:
+        def makeKeyAndOrderFront_(self, sender):
+            calls.append("key")
+
+        def orderFrontRegardless(self):
+            calls.append("regardless")
+
+    app_window.show_wizard_window(_App(), _Window(), False)
+    assert calls == ["regardless"]
+    calls.clear()
+    app_window.show_wizard_window(_App(), _Window(), True)
+    assert calls == ["activate", "key"]
+
+
+def test_launch_time_wizard_never_takes_focus_on_tick(monkeypatch):
+    """A wizard built from a launch-time payload (activate False) is
+    ordered front on the first tick but never activates the app or
+    becomes key, so the user's next Cmd+V still reaches their app."""
+    pytest.importorskip("AppKit")
+    app_window.reset_state()
+    payload = _rust_shape(write_marker=True, activate=False)
+    payload["screen"] = app_window.SCREEN_ACCESSIBILITY
+
+    ui = app_window.build_ui(payload, preview=True)
+    assert ui["activate"] is False
+    ordered = {"key": 0, "regardless": 0}
+
+    class _OrderTrackingWindow:
+        def __init__(self, real):
+            self.real = real
+
+        def makeKeyAndOrderFront_(self, sender):
+            ordered["key"] += 1
+
+        def orderFrontRegardless(self):
+            ordered["regardless"] += 1
+
+    ui["window"] = _OrderTrackingWindow(ui["window"])
+    lines = ["not-json\n", ""]
+    monkeypatch.setattr(app_window.sys, "stdin", _LineStdin(lines))
+    ready = iter([True, True])
+
+    def fake_select(*a, **k):
+        try:
+            return ([object()] if next(ready) else [], [], [])
+        except StopIteration:
+            return ([], [], [])
+
+    monkeypatch.setattr(app_window.select, "select", fake_select)
+    monkeypatch.setattr(
+        app_window, "request_runtime_trust_check", lambda: None
+    )
+    fixtures = _loop_fixtures(monkeypatch, ui)
+    closed = app_window.run_event_loop(ui)
+    assert fixtures.app.activations == 0
+    assert ordered == {"key": 0, "regardless": 1}
+    assert closed is False
+    app_window.reset_state()
+
+
+def test_activate_request_focuses_a_launch_time_wizard():
+    """An explicit open (menu, Finder reopen) of a wizard first shown
+    without focus brings it forward with focus; other lines do not."""
+    calls = []
+
+    class _App:
+        def activateIgnoringOtherApps_(self, flag):
+            calls.append("activate")
+
+    class _Window:
+        def makeKeyAndOrderFront_(self, sender):
+            calls.append("key")
+
+        def orderFrontRegardless(self):
+            calls.append("regardless")
+
+    ui = {"window": _Window(), "activate": False}
+    # A request that sat in the stdin buffer past the age limit is not the
+    # user's click any more and must not take focus.
+    stale = {"type": "activate", "sent_ms": 1_000}
+    assert app_window.apply_activate_request(_App(), ui, stale, now_ms=1_000 + 2_001) is False
+    assert calls == []
+    fresh = {"type": "activate", "sent_ms": 1_000}
+    assert app_window.apply_activate_request(_App(), ui, fresh, now_ms=1_000 + 1_999) is True
+    assert calls == ["activate", "key"]
+    calls.clear()
+    ui["activate"] = False
+    assert app_window.apply_activate_request(_App(), ui, {"type": "trust_reply"}) is False
+    assert app_window.apply_activate_request(_App(), ui, None) is False
+    assert calls == []
+    # A request the window cannot place in time never takes focus.
+    for bad in (None, "1000", True, float("nan"), 1_000 + 2_001 + 5_000):
+        update = {"type": "activate"} if bad is None else {"type": "activate", "sent_ms": bad}
+        assert app_window.apply_activate_request(_App(), ui, update, now_ms=1_000 + 5_000) is False
+    assert calls == []
+    # Sent while the window was still loading: age counts from when the
+    # loop started reading, so the user's open is honored...
+    ui["loop_started_ms"] = 10_000
+    loading = {"type": "activate", "sent_ms": 1_000}
+    assert app_window.apply_activate_request(_App(), ui, loading, now_ms=10_500) is True
+    assert calls == ["activate", "key"]
+    assert ui["activate"] is True
+    calls.clear()
+    # ...but the same line read long after the loop started is stale.
+    assert app_window.apply_activate_request(_App(), ui, loading, now_ms=12_001) is False
+    assert calls == []
+    preview = {"window": _Window(), "preview": True}
+    fresh_now = {"type": "activate", "sent_ms": 1_000}
+    assert app_window.apply_activate_request(_App(), preview, fresh_now, now_ms=1_000) is False
+    assert calls == []
+
+
+def test_live_wizard_build_respects_activate_flag(monkeypatch):
+    """The very first activation, at the end of a live (non-preview)
+    build, follows the payload: a launch-time wizard never takes focus."""
+    pytest.importorskip("AppKit")
+    shown = []
+    monkeypatch.setattr(
+        app_window,
+        "show_wizard_window",
+        lambda app, window, activate: shown.append(activate),
+    )
+    for activate in (False, True):
+        app_window.reset_state()
+        ui = app_window.build_ui(_rust_shape(activate=activate), preview=False)
+        assert ui["activate"] is activate
+        ui["window"].orderOut_(None)
+    assert shown == [False, True]
+    app_window.reset_state()
+
+
+def test_activate_line_from_runtime_focuses_wizard_in_run_loop(monkeypatch):
+    """An activate line queued with the payload reaches the first tick."""
+    pytest.importorskip("AppKit")
+    app_window.reset_state()
+    payload = _rust_shape(write_marker=True, activate=False)
+    payload["screen"] = app_window.SCREEN_ACCESSIBILITY
+    ui = app_window.build_ui(payload, preview=True)
+    ordered = {"key": 0, "regardless": 0}
+
+    class _OrderTrackingWindow:
+        def __init__(self, real):
+            self.real = real
+
+        def makeKeyAndOrderFront_(self, sender):
+            ordered["key"] += 1
+
+        def orderFrontRegardless(self):
+            ordered["regardless"] += 1
+
+        def orderOut_(self, sender):
+            self.real.orderOut_(sender)
+
+    ui["window"] = _OrderTrackingWindow(ui["window"])
+    # Sent 10s before the loop started (the window was still loading): it
+    # is honored only because run_event_loop stamps loop_started_ms, in
+    # milliseconds, and the age counts from that stamp.
+    early = json.dumps({"type": "activate", "sent_ms": time.time() * 1000 - 10_000})
+    monkeypatch.setattr(
+        app_window, "request_runtime_trust_check", lambda: None
+    )
+    fixtures = _LoopFixtures(monkeypatch, ui)
+    ui["fixtures"] = fixtures
+    fixtures.app.queue = [object(), _Dismissal()]
+    monkeypatch.setattr(app_window, "build_ui", lambda payload: ui)
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, encoding="utf-8") as parent, os.fdopen(
+        write_fd, "w", encoding="utf-8"
+    ) as writer:
+        writer.write(json.dumps(payload) + "\n" + early + "\n")
+        writer.flush()
+        monkeypatch.setattr(app_window.sys, "stdin", parent)
+        assert app_window.main() == 0
+    # First tick orders front without focus; the activate line then
+    # activates once and makes the window key.
+    assert fixtures.app.activations == 1
+    assert ordered == {"key": 1, "regardless": 1}
+    app_window.reset_state()
+
+
+def test_runtime_input_waits_for_a_complete_line_without_blocking():
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb") as parent, os.fdopen(write_fd, "wb") as writer:
+        runtime_input = app_window.RuntimeInput(parent)
+        writer.write(b'{"title":"Bolo"}\n{"text":"caf\xc3')
+        writer.flush()
+        assert app_window.read_payload(runtime_input) == ({"title": "Bolo"}, None)
+        assert runtime_input.read_line() is None
+        writer.write(b'\xa9"}\n')
+        writer.flush()
+        assert app_window.parse_update(runtime_input.read_line()) == {"text": "caf\u00e9"}
 
 
 def test_timer_invalidated_when_run_raises(monkeypatch):
