@@ -84,6 +84,9 @@ def test_diagnostics_exclude_non_inserts_and_drop_unexpected_fields():
     assert dashboard_window.median_insert_ms(rows[1:4]) is None
     assert dashboard_window.latency_rows([timing(0, audio_ms=True), timing(1, total_ms=1)]) == []
     assert dashboard_window.validate_dashboard({})["diagnostics"] == []
+    cancelled = dashboard_window.latency_rows([timing(6, outcome="cancelled")])
+    assert cancelled[0]["outcome"] == "cancelled"
+    assert dashboard_window.OUTCOMES["cancelled"] == "Cancelled"
     timed = dashboard_window.latency_rows([timing(2, hotkey_ms=61, total_ms=811)])
     assert timed[0]["hotkey_ms"] == 61
     assert dashboard_window.median_insert_ms(timed) == 811

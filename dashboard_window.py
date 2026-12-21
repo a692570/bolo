@@ -185,7 +185,7 @@ OUTCOMES = {"inserted": "Inserted", "inserted_local": "Inserted",
             "no_speech": "No speech", "no_samples": "No audio", "too_short": "Too short",
             "empty_text": "Empty text", "stt_failed": "STT failed",
             "audio_finalize_failed": "Audio failed", "cleanup_failed": "Cleanup failed",
-            "insert_failed": "Insert failed"}
+            "insert_failed": "Insert failed", "cancelled": "Cancelled"}
 BACKGROUND = {"off": "Not run", "pending": "Running", "updated": "History updated",
               "unchanged": "Unchanged", "rejected": "Edit rejected",
               "failed": "Failed", "unavailable": "Unavailable", "superseded": "History changed"}

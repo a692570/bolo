@@ -1,6 +1,8 @@
 """Exercise modifier polling and event callbacks without starting the event loop."""
 
 import ast
+import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -95,3 +97,128 @@ def test_native_edges_suppress_duplicates_and_poll_recovers_release():
     scope["set_state"](True, event)
     scope["set_state"](False, event)
     assert [e[0] for e in sent] == ["press", "release", "paste_last"]
+
+
+def load_escape_functions(hotkey="left_option"):
+    tree = ast.parse((Path(__file__).resolve().parents[1] / "hotkey.py").read_text())
+    names = {"ESCAPE_KEYCODE", "HELD_ESCAPE_MODIFIER"}
+    nodes = [
+        node for node in tree.body
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name)
+            and (target.id.startswith("CARBON_") or target.id in names)
+            for target in node.targets
+        )
+    ]
+    nodes.extend(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in {
+            "escape_modifier_sets", "apply_escape_arming_line", "read_escape_arming",
+            "sync_escape_hotkey", "escape_pressed",
+        }
+    )
+    sent = []
+    namespace = {
+        "HOTKEY": hotkey, "json": json, "sys": sys, "escape_wanted": False,
+        "escape_applied": False, "escape_registered": False, "escape_hotkey": None,
+        "time": SimpleNamespace(time_ns=lambda: 5_000_000),
+        "emit": lambda *args: sent.append(args),
+    }
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "hotkey.py", "exec"), namespace)
+    return namespace, sent
+
+
+class FakeEscapeHotKey:
+    def __init__(self, works=True):
+        self.works = works
+        self.calls = []
+
+    def register(self, modifier_sets):
+        self.calls.append(("register", modifier_sets))
+        return self.works
+
+    def unregister(self):
+        self.calls.append(("unregister",))
+
+
+# Carbon modifier bits checked against Apple's SDK HIToolbox/Events.h.
+@pytest.mark.parametrize("hotkey, expected", [
+    ("left_option", [0, 0x800]),
+    ("right_option", [0, 0x800]),
+    ("right_control", [0, 0x1000]),
+    ("right_shift", [0, 0x200]),
+    ("fn", [0]),
+    ("f13", [0]),
+    ("caps_lock", [0]),
+])
+def test_escape_is_taken_alone_and_with_the_held_dictation_modifier(hotkey, expected):
+    namespace, _sent = load_escape_functions(hotkey)
+    assert namespace["ESCAPE_KEYCODE"] == 0x35
+    sets = namespace["escape_modifier_sets"](hotkey)
+    assert sets == expected
+    # Command is never registered, so Command-Option-Escape stays Force Quit.
+    assert all(not modifiers & 0x100 for modifiers in sets)
+
+
+def test_escape_is_registered_only_while_the_runtime_arms_it():
+    namespace, sent = load_escape_functions()
+    fake = FakeEscapeHotKey()
+    namespace["escape_hotkey"] = fake
+
+    namespace["sync_escape_hotkey"]()
+    namespace["escape_pressed"]()
+    assert fake.calls == []
+    assert sent == []
+
+    namespace["apply_escape_arming_line"]('{"escape": true}\n')
+    namespace["sync_escape_hotkey"]()
+    namespace["sync_escape_hotkey"]()
+    assert fake.calls == [("register", [0, 0x800])]
+    namespace["escape_pressed"]()
+    assert sent == [("cancel", 5, "native")]
+
+    namespace["apply_escape_arming_line"]('{"escape": false}\n')
+    namespace["sync_escape_hotkey"]()
+    assert fake.calls[-1] == ("unregister",)
+    assert namespace["escape_registered"] is False
+    namespace["escape_pressed"]()
+    assert len(sent) == 1
+
+
+def test_bad_arming_lines_change_nothing():
+    namespace, _sent = load_escape_functions()
+    namespace["apply_escape_arming_line"]('{"escape": true}')
+    for line in ("not json", "[]", '{"escape": "yes"}', "{}"):
+        namespace["apply_escape_arming_line"](line)
+        assert namespace["escape_wanted"] is True
+
+
+def test_closed_runtime_pipe_gives_escape_back():
+    namespace, _sent = load_escape_functions()
+    fake = FakeEscapeHotKey()
+    namespace["escape_hotkey"] = fake
+    namespace["read_escape_arming"](['{"escape": true}\n'])
+    assert namespace["escape_wanted"] is False
+    namespace["apply_escape_arming_line"]('{"escape": true}')
+    namespace["sync_escape_hotkey"]()
+    namespace["read_escape_arming"]([])
+    namespace["sync_escape_hotkey"]()
+    assert fake.calls == [("register", [0, 0x800]), ("unregister",)]
+
+
+def test_failed_registration_is_tried_once_per_arming_and_never_emits():
+    namespace, sent = load_escape_functions()
+    fake = FakeEscapeHotKey(works=False)
+    namespace["escape_hotkey"] = fake
+    namespace["apply_escape_arming_line"]('{"escape": true}')
+    namespace["sync_escape_hotkey"]()
+    namespace["sync_escape_hotkey"]()
+    namespace["escape_pressed"]()
+    assert sent == []
+    assert namespace["escape_registered"] is False
+    assert fake.calls == [("register", [0, 0x800])]
+    namespace["apply_escape_arming_line"]('{"escape": false}')
+    namespace["sync_escape_hotkey"]()
+    namespace["apply_escape_arming_line"]('{"escape": true}')
+    namespace["sync_escape_hotkey"]()
+    assert fake.calls[-1] == ("register", [0, 0x800])

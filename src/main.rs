@@ -59,7 +59,10 @@ use accessibility_recovery::{
 };
 use audio_conditioning::AudioConditioner;
 use local_whisper::{LocalSttMode, LocalWhisper, ModelStatus as LocalModelStatus};
-use recording_fsm::{Command as RecordingCommand, Event as RecordingEvent, RecordingFsm};
+use recording_fsm::{
+    Command as RecordingCommand, Event as RecordingEvent, RecordingFsm,
+    Standing as RecordingStanding,
+};
 use resample::mean_sample;
 
 const LOG_FILE: &str = "/tmp/bolo.log";
@@ -178,6 +181,8 @@ const EMPTY_RETRY_MIN_DURATION_MS: u64 = 1_200;
 const UPDATE_RESTART_EXIT_CODE: i32 = 42;
 const POST_INSERT_EDIT_MAX: Duration = Duration::from_secs(15);
 const POST_INSERT_OVERLAY_HOLD: Duration = Duration::from_millis(300);
+/// How long the overlay shows its cancelled phase after Escape.
+const CANCEL_OVERLAY_HOLD: Duration = Duration::from_millis(700);
 /// Quiet time after the last backspace before the edit-learning capture reads
 /// the caret context once, so a burst of consecutive backspaces collapses
 /// into a single diff instead of one diff per keystroke.
@@ -512,9 +517,9 @@ struct EditLearningClaim {
 
 #[derive(Debug, Default)]
 struct AppState {
-    // A new accepted press supersedes older pipeline and repair jobs.
-    generation: u64,
     active: Option<ActiveRecording>,
+    // Owns the dictation generation: a new accepted press supersedes older
+    // pipeline and repair jobs, and Escape cancels the active one.
     recording_fsm: RecordingFsm,
     last_result: Option<String>,
     correction_until: Option<Instant>,
@@ -573,7 +578,6 @@ impl AppState {
     #[cfg(test)]
     fn default_test_state() -> Self {
         Self {
-            generation: 0,
             active: None,
             recording_fsm: RecordingFsm::default(),
             last_result: None,
@@ -1066,13 +1070,20 @@ impl StreamingRecording {
 
     #[cfg(test)]
     fn finish(self) -> Option<StreamingText> {
-        self.finish_with_backstop(None, || {})
+        self.finish_with_backstop(None, || {}, || false)
     }
 
+    /// Drains the stream's final transcript. `cancelled` is polled every
+    /// tick, so Escape ends the wait at once and skips the slow backstop.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one drain loop owns the stability, backstop and cancel checks"
+    )]
     fn finish_with_backstop(
         mut self,
         quiet_since: Option<Instant>,
         on_slow: impl FnOnce(),
+        cancelled: impl Fn() -> bool,
     ) -> Option<StreamingText> {
         drop(self.sender.take());
         // A session whose handshake never completed has no transcript to
@@ -1092,6 +1103,10 @@ impl StreamingRecording {
         let mut last_best_change = started;
         let mut backstop = Some(on_slow);
         while Instant::now() < deadline {
+            if cancelled() {
+                info!("[stt] streaming_drain_cancelled");
+                return None;
+            }
             if started.elapsed() >= Duration::from_millis(900)
                 && let Some(start) = backstop.take()
             {
@@ -1816,6 +1831,9 @@ struct App {
     /// a dead runtime never leaves an orphan. The reader thread owns the
     /// child handle and reaps it on EOF.
     copy_prompt: Mutex<Option<ChildStdin>>,
+    /// The dictation hotkey helper's stdin, which arms Escape while a
+    /// dictation is active. Locked before `state`, never after it.
+    escape_hotkey: Mutex<EscapeHotkey>,
     /// Cumulative successful dictations since tracking began in 1.9. Loaded
     /// from `~/.bolo/usage.json` at startup and incremented once per completed
     /// dictation pipeline, never on history refreshes or deferred cleanup, so
@@ -1832,6 +1850,39 @@ struct App {
     /// by a model re-download) and the flag guarding the tray menu's
     /// download item against double-clicks.
     local_whisper: LocalWhisperHandle,
+}
+
+/// Escape arming for the dictation hotkey helper. The helper registers
+/// Escape as a system hot key only while it is told to, so the frontmost
+/// app keeps Escape the rest of the time.
+#[derive(Debug, Default)]
+struct EscapeHotkey {
+    stdin: Option<ChildStdin>,
+    /// The last arming the helper was sent, so unchanged state is not resent.
+    sent: Option<bool>,
+}
+
+/// One arming line for the hotkey helper's stdin.
+fn escape_hotkey_line(armed: bool) -> String {
+    serde_json::json!({"escape": armed}).to_string()
+}
+
+/// Sends `armed` to the helper unless it already has it. A failed write
+/// means the helper is gone; its listener loop attaches the next one.
+fn write_escape_arming(helper: &mut EscapeHotkey, armed: bool) {
+    if helper.sent == Some(armed) {
+        return;
+    }
+    let Some(stdin) = helper.stdin.as_mut() else {
+        return;
+    };
+    match writeln!(stdin, "{}", escape_hotkey_line(armed)).and_then(|()| stdin.flush()) {
+        Ok(()) => helper.sent = Some(armed),
+        Err(error) => {
+            warn!("escape hotkey arming failed: {error}");
+            *helper = EscapeHotkey::default();
+        }
+    }
 }
 
 /// Interior-mutable offline-tier state owned by the App, kept out of the
@@ -2011,6 +2062,8 @@ enum OverlayPhase {
     Inserting,
     Copied,
     Error,
+    /// Escape threw the dictation away; nothing is pasted.
+    Cancelled,
 }
 
 impl OverlayPhase {
@@ -2021,6 +2074,7 @@ impl OverlayPhase {
             Self::Inserting => "Bolo Inserting",
             Self::Copied => "Bolo Copied",
             Self::Error => "Bolo Error",
+            Self::Cancelled => "Bolo Cancelled",
         }
     }
 
@@ -2032,6 +2086,7 @@ impl OverlayPhase {
             Self::Inserting => "inserting",
             Self::Copied => "copied",
             Self::Error => "error",
+            Self::Cancelled => "cancelled",
         }
     }
 }
@@ -2660,12 +2715,17 @@ fn run_hotkey_helper(
         .hotkey(app)
         .ok_or_else(|| AppError::MenuBar(String::from("hotkey action is not configured")))?;
     let script = root_dir.join("hotkey.py");
+    // Only the dictation helper owns Escape, armed over its stdin.
+    let stdin_mode = match action {
+        HotkeyAction::Dictation => Stdio::piped(),
+        HotkeyAction::PasteLast => Stdio::null(),
+    };
     let mut child = Command::new(python_helper_executable())
         .arg(script)
         .env("BOLO_PARENT_PID", std::process::id().to_string())
         .env("BOLO_HOTKEY", hotkey)
         .env("BOLO_HOTKEY_ACTION", action.env_value())
-        .stdin(Stdio::null())
+        .stdin(stdin_mode)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
@@ -2675,6 +2735,9 @@ fn run_hotkey_helper(
         .take()
         .ok_or_else(|| AppError::MenuBar(String::from("hotkey stdout unavailable")))?;
     info!("hotkey helper started for {action:?}");
+    if let Some(stdin) = child.stdin.take() {
+        app.attach_escape_hotkey(stdin);
+    }
 
     let reader = BufReader::new(stdout);
     for line in reader.lines() {
@@ -2707,6 +2770,12 @@ fn run_hotkey_helper(
                     error!("{error}");
                 }
             }
+            Some("cancel") => {
+                info!("[hotkey] cancel");
+                if let Err(error) = app.cancel_dictation() {
+                    error!("{error}");
+                }
+            }
             Some("post_insert_edit") => {
                 if let Some(edit_action) = message.get("action").and_then(serde_json::Value::as_str)
                     && let Err(error) = app.handle_post_insert_edit(edit_action)
@@ -2719,6 +2788,9 @@ fn run_hotkey_helper(
         }
     }
 
+    if matches!(action, HotkeyAction::Dictation) {
+        app.detach_escape_hotkey();
+    }
     let status = child.wait()?;
     warn!("hotkey helper exited for {action:?}: {status}");
     Ok(())
@@ -3219,6 +3291,7 @@ impl App {
                 ..AppState::default()
             }),
             copy_prompt: Mutex::new(None),
+            escape_hotkey: Mutex::new(EscapeHotkey::default()),
             usage: Mutex::new(load_usage_counters()),
             dashboard_restart_pending: Mutex::new(false),
             event_proxy: Mutex::new(None),
@@ -3241,12 +3314,12 @@ impl App {
             {
                 return Ok(());
             }
-            state.generation = state.generation.wrapping_add(1);
             (
                 state.selected_microphone_id.clone(),
                 state.selected_microphone.clone(),
             )
         };
+        self.sync_escape_hotkey();
         // Capture is the first meaningful action at press: the measured gap
         // from hotkey to first captured frame was ~220ms, and every wire
         // consumer used to open before the input stream was built, so any
@@ -3267,6 +3340,7 @@ impl App {
                     warn!("unexpected start failure command: {command:?}");
                 }
                 drop(state);
+                self.sync_escape_hotkey();
                 return Err(error);
             }
         };
@@ -3318,6 +3392,66 @@ impl App {
         self.finish_active_recording(RecordingEvent::WatchdogTimeout, None)
     }
 
+    /// Escape from the hotkey helper: throw the active dictation away. A
+    /// recording is dropped before any transcription starts. A dictation
+    /// that is already transcribing stops at its pipeline's next check, and
+    /// the insert gate drops any text it still produces.
+    fn cancel_dictation(&self) -> Result<(), AppError> {
+        let (command, recording, generation) = {
+            let mut state = self.lock_state()?;
+            let command = state.recording_fsm.handle(RecordingEvent::Cancel);
+            let recording = if command == RecordingCommand::DiscardRecording {
+                state.active.take()
+            } else {
+                None
+            };
+            (command, recording, state.recording_fsm.generation())
+        };
+        self.sync_escape_hotkey();
+        let stage = match command {
+            RecordingCommand::DiscardRecording => "recording",
+            RecordingCommand::DiscardTranscription => "transcribing",
+            RecordingCommand::StartRecording
+            | RecordingCommand::FinishRecording
+            | RecordingCommand::Insert
+            | RecordingCommand::Retain
+            | RecordingCommand::Drop
+            | RecordingCommand::Ignore => return Ok(()),
+        };
+        // Dropping the capture stops the microphone, closes the streaming
+        // socket's audio feed and restores quiet audio.
+        drop(recording);
+        info!(
+            "[cancel] dictation_cancelled {}",
+            serde_json::json!({"stage": stage, "generation": generation})
+        );
+        self.send_user_event(UserEvent::Overlay(OverlayPhase::Cancelled));
+        self.send_user_event(UserEvent::HideOverlayAfter(CANCEL_OVERLAY_HOLD));
+        Ok(())
+    }
+
+    /// Whether Escape cancelled `generation` (or a newer dictation). The
+    /// pipeline checks this between its slow steps so a cancelled
+    /// dictation stops waiting on work nobody will use.
+    fn dictation_cancelled(&self, generation: u64) -> bool {
+        self.lock_state().is_ok_and(|state| {
+            state.recording_fsm.standing(generation) == RecordingStanding::Cancelled
+        })
+    }
+
+    /// Sends an overlay update from the pipeline unless Escape cancelled
+    /// its dictation. The check and the send share the state lock, so a
+    /// cancel can never be painted over by a late pipeline phase.
+    fn send_unless_cancelled(&self, generation: u64, event: UserEvent) -> Result<bool, AppError> {
+        let state = self.lock_state()?;
+        if state.recording_fsm.standing(generation) == RecordingStanding::Cancelled {
+            return Ok(false);
+        }
+        self.send_user_event(event);
+        drop(state);
+        Ok(true)
+    }
+
     fn finish_active_recording(
         self: &Arc<Self>,
         event: RecordingEvent,
@@ -3325,21 +3459,25 @@ impl App {
     ) -> Result<(), AppError> {
         let recording = {
             let mut state = self.lock_state()?;
-            let taken = if state.recording_fsm.handle(event) == RecordingCommand::FinishRecording {
-                state.active.take()
-            } else {
-                None
-            };
+            let finish = state.recording_fsm.handle(event) == RecordingCommand::FinishRecording;
+            let taken = if finish { state.active.take() } else { None };
+            let generation = state.recording_fsm.generation();
             if taken.is_some() {
                 // The pipeline thread below owns the job once spawned;
                 // count it under the same lock so the watchdog's idle
                 // check can never miss the in-flight window.
                 state.processing_jobs = state.processing_jobs.saturating_add(1);
+            } else if finish {
+                // No capture to transcribe means no pipeline will end this
+                // dictation, so end it here and give Escape back.
+                let _ = state
+                    .recording_fsm
+                    .handle(RecordingEvent::PipelineEnded(generation));
             }
-            let generation = state.generation;
             drop(state);
             taken.map(|recording| (recording, generation))
         };
+        self.sync_escape_hotkey();
         if let Some((recording, generation)) = recording {
             let app = Arc::clone(self);
             let released_at = Instant::now();
@@ -3357,10 +3495,9 @@ impl App {
                         delay_ms,
                     ) {
                         error!("{error}");
-                        if app
-                            .lock_state()
-                            .is_ok_and(|state| state.generation == generation)
-                        {
+                        if app.lock_state().is_ok_and(|state| {
+                            state.recording_fsm.standing(generation) == RecordingStanding::Current
+                        }) {
                             app.send_user_event(UserEvent::Overlay(OverlayPhase::Error));
                             app.send_user_event(UserEvent::HideOverlayAfter(
                                 Duration::from_millis(1_200),
@@ -3372,14 +3509,22 @@ impl App {
                     // error paths both land here after the work is done.
                     if let Ok(mut state) = app.lock_state() {
                         state.processing_jobs = state.processing_jobs.saturating_sub(1);
+                        let _ = state
+                            .recording_fsm
+                            .handle(RecordingEvent::PipelineEnded(generation));
                     }
+                    app.sync_escape_hotkey();
                 });
             if spawn_result.is_err() {
                 // Spawn failed: the job never ran, so roll the counter
                 // back or the idle gate would stay blocked forever.
                 if let Ok(mut state) = self.lock_state() {
                     state.processing_jobs = state.processing_jobs.saturating_sub(1);
+                    let _ = state
+                        .recording_fsm
+                        .handle(RecordingEvent::PipelineEnded(generation));
                 }
+                self.sync_escape_hotkey();
                 return Err(AppError::MenuBar(String::from(
                     "pipeline thread failed to start",
                 )));
@@ -3408,7 +3553,7 @@ impl App {
             released_at,
         );
         metrics.hotkey_ms = delay_ms;
-        let trailing = capture_trailing_audio(&recording)?;
+        let trailing = capture_trailing_audio(&recording, || self.dictation_cancelled(generation))?;
         let elapsed = recording.started_at.elapsed();
         // Drain the conditioner's sub-10 ms tail into both consumers while
         // the hub still exists (it dies with the audio callback's captures
@@ -3439,6 +3584,13 @@ impl App {
                 "floor_rms": trailing.floor_rms,
             })
         );
+        // Escape after release: the capture is already torn down above, so
+        // stop before any transcription work starts.
+        if self.dictation_cancelled(generation) {
+            metrics.outcome = "cancelled";
+            info!("[cancel] pipeline_stopped stage=audio");
+            return Ok(());
+        }
         if elapsed < MIN_RECORDING {
             metrics.outcome = "too_short";
             info!("recording ignored because it was too short");
@@ -3470,11 +3622,16 @@ impl App {
             );
             // Quiet audio is discarded, so say so: a silent hide reads as a
             // hang. The Error phase blocks late stream previews too.
-            self.send_user_event(UserEvent::Overlay(OverlayPhase::Error));
-            self.send_user_event(UserEvent::HideOverlayAfter(Duration::from_millis(1_200)));
+            if self.send_unless_cancelled(generation, UserEvent::Overlay(OverlayPhase::Error))? {
+                self.send_user_event(UserEvent::HideOverlayAfter(Duration::from_millis(1_200)));
+            }
             return Ok(());
         }
-        self.send_user_event(UserEvent::Overlay(OverlayPhase::Thinking));
+        if !self.send_unless_cancelled(generation, UserEvent::Overlay(OverlayPhase::Thinking))? {
+            metrics.outcome = "cancelled";
+            info!("[cancel] pipeline_stopped stage=audio");
+            return Ok(());
+        }
         metrics.outcome = "audio_finalize_failed";
         info!(
             "recording stopped; samples={}, sample_rate={}",
@@ -3524,7 +3681,10 @@ impl App {
                 // A dropped socket does not imply that the REST API is down.
                 // New installs usually have no local weights to fall back to.
                 info!("[stt] stream_died_mid_session");
-                self.send_user_event(UserEvent::OverlayRecovery(String::from("Recovering")));
+                let _ = self.send_unless_cancelled(
+                    generation,
+                    UserEvent::OverlayRecovery(String::from("Recovering")),
+                )?;
                 if let Some(text) =
                     self.local_stt_auto_attempt(&samples, recording.sample_rate, elapsed)
                 {
@@ -3548,9 +3708,21 @@ impl App {
                         .spawn(move || app.verify_streaming_transcript(&payload))
                 };
                 let mut batch = self.config.final_refine.then(start_batch);
-                let result = streaming.finish_with_backstop(trailing.quiet_since, || {
-                    let _ = batch.get_or_insert_with(start_batch);
-                });
+                let result = streaming.finish_with_backstop(
+                    trailing.quiet_since,
+                    || {
+                        let _ = batch.get_or_insert_with(start_batch);
+                    },
+                    || self.dictation_cancelled(generation),
+                );
+                // Escape during the drain: skip the fallback upload. A
+                // refine already in flight finishes on its own thread and
+                // its result is never read.
+                if self.dictation_cancelled(generation) {
+                    metrics.outcome = "cancelled";
+                    info!("[cancel] pipeline_stopped stage=stream");
+                    return Ok(());
+                }
                 let verify = || {
                     metrics.route = "verified";
                     batch
@@ -3582,6 +3754,12 @@ impl App {
             match batch {
                 Ok(result) => result,
                 Err(error) => {
+                    // A cancelled dictation keeps no failed audio on disk.
+                    if self.dictation_cancelled(generation) {
+                        metrics.outcome = "cancelled";
+                        info!("[cancel] pipeline_stopped stage=batch");
+                        return Ok(());
+                    }
                     // Auto is the offline tier's rung on the ladder: when
                     // the batch path failed outright, the captured audio
                     // gets one on-device attempt before the original
@@ -3606,6 +3784,11 @@ impl App {
         // or cloud. A session the stream-death flag already rescued is
         // excluded: its offline ladder answered once above, and with the
         // same local ladder should not run twice.
+        if self.dictation_cancelled(generation) {
+            metrics.outcome = "cancelled";
+            info!("[cancel] pipeline_stopped stage=stt");
+            return Ok(());
+        }
         let stt =
             if empty_retry_engages(stream_died_mid_session, stt.text.trim().is_empty(), elapsed) {
                 self.local_stt_auto_attempt(&samples, recording.sample_rate, elapsed)
@@ -3636,6 +3819,11 @@ impl App {
         metrics.outcome = "cleanup_failed";
         let prepared = self.prepare_text(&stt.text, &recording.warmup, None)?;
         metrics.cleanup_duration = Some(cleanup_started.elapsed());
+        if self.dictation_cancelled(generation) {
+            metrics.outcome = "cancelled";
+            info!("[cancel] pipeline_stopped stage=cleanup");
+            return Ok(());
+        }
         metrics.llm_cleanup_ran = prepared.llm_cleanup_ran;
         metrics.llm_cleanup_deferred = prepared.llm_cleanup_deferred;
         if prepared.text.is_empty() {
@@ -3651,8 +3839,29 @@ impl App {
         let current = read_accessibility_context(&self.config.root_dir);
         let moved = target_changed(press_context.as_ref(), current.as_ref());
         let command = {
-            let state = self.lock_state()?;
-            let superseded = state.generation != generation;
+            let mut state = self.lock_state()?;
+            // The insert gate: the state machine decides under one lock
+            // whether this text goes in, stays in history only, or was
+            // cancelled and leaves no trace. Past an Insert answer the
+            // text is committed and Escape no longer applies.
+            let superseded = match state
+                .recording_fsm
+                .handle(RecordingEvent::Deliver(generation))
+            {
+                RecordingCommand::Drop => {
+                    drop(state);
+                    metrics.outcome = "cancelled";
+                    info!("[cancel] pipeline_stopped stage=insert");
+                    return Ok(());
+                }
+                RecordingCommand::Retain => true,
+                RecordingCommand::Insert
+                | RecordingCommand::StartRecording
+                | RecordingCommand::FinishRecording
+                | RecordingCommand::DiscardRecording
+                | RecordingCommand::DiscardTranscription
+                | RecordingCommand::Ignore => false,
+            };
             if superseded || moved {
                 drop(state);
                 self.retain_uninserted(&stt.text, &prepared.text, released_ms)?;
@@ -3670,6 +3879,7 @@ impl App {
             }
             parse_command(&prepared.text, correction_active(&state))
         };
+        self.sync_escape_hotkey();
         self.send_user_event(UserEvent::Overlay(OverlayPhase::Inserting));
         metrics.outcome = "insert_failed";
         // Set when the dictation took the Willow-style manual-copy fallback
@@ -5336,12 +5546,13 @@ impl App {
             && current.is_some()
             && !target_changed(context, current.as_ref())
             && self.lock_state().is_ok_and(|state| {
-                state.generation == generation && state.last_result.as_deref() == Some(pasted)
+                state.recording_fsm.generation() == generation
+                    && state.last_result.as_deref() == Some(pasted)
             });
         // Re-aim learning before the swap; restore it if the swap fails.
         let aim_learning = |text: &str| {
             if let Ok(mut state) = self.lock_state()
-                && state.generation == generation
+                && state.recording_fsm.generation() == generation
                 && let Some(learning) = state.edit_learning.as_mut()
                 && !learning.captured
             {
@@ -5365,7 +5576,7 @@ impl App {
             .unwrap_or(false);
         if swapped
             && let Ok(mut state) = self.lock_state()
-            && state.generation == generation
+            && state.recording_fsm.generation() == generation
         {
             state.last_result = Some(repaired);
         }
@@ -5638,7 +5849,7 @@ impl App {
             return Ok(());
         }
         let current = read_accessibility_context(&self.config.root_dir);
-        if self.lock_state()?.generation != generation
+        if self.lock_state()?.recording_fsm.generation() != generation
             || target_changed(Some(&context), current.as_ref())
             || !select_text_before_caret(&self.config.root_dir, &previous)?
         {
@@ -5966,7 +6177,7 @@ impl App {
     ) -> Result<bool, AppError> {
         {
             let mut state = self.lock_state()?;
-            if state.generation != generation {
+            if state.recording_fsm.generation() != generation {
                 return Ok(false);
             }
             let Some(first) = state.history.front_mut() else {
@@ -6114,7 +6325,7 @@ impl App {
             return Ok(());
         }
         let current = read_accessibility_context(&self.config.root_dir);
-        if self.lock_state()?.generation != generation
+        if self.lock_state()?.recording_fsm.generation() != generation
             || target_changed(Some(&context), current.as_ref())
             || current
                 .as_ref()
@@ -6263,6 +6474,37 @@ impl App {
         *stored = Some(proxy);
         drop(stored);
         Ok(())
+    }
+
+    /// Tells the hotkey helper whether Escape cancels right now. The helper
+    /// lock is held while the state machine is read, so threads that race
+    /// here always leave the helper with the newest answer.
+    fn sync_escape_hotkey(&self) {
+        let Ok(mut helper) = self.escape_hotkey.lock() else {
+            return;
+        };
+        let armed = self
+            .lock_state()
+            .is_ok_and(|state| state.recording_fsm.escape_armed());
+        write_escape_arming(&mut helper, armed);
+    }
+
+    /// Hands a freshly started dictation helper its stdin and sends it the
+    /// current arming, which matters when the helper restarts mid-dictation.
+    fn attach_escape_hotkey(&self, stdin: ChildStdin) {
+        if let Ok(mut helper) = self.escape_hotkey.lock() {
+            *helper = EscapeHotkey {
+                stdin: Some(stdin),
+                sent: None,
+            };
+        }
+        self.sync_escape_hotkey();
+    }
+
+    fn detach_escape_hotkey(&self) {
+        if let Ok(mut helper) = self.escape_hotkey.lock() {
+            *helper = EscapeHotkey::default();
+        }
     }
 
     fn send_user_event(&self, event: UserEvent) {
@@ -8143,7 +8385,7 @@ fn rewrite_selected_from_menu(app: Arc<App>) {
     let join_handle = std::thread::Builder::new()
         .name(String::from("bolo-rewrite-selected"))
         .spawn(move || {
-            let Ok(generation) = app.lock_state().map(|s| s.generation) else {
+            let Ok(generation) = app.lock_state().map(|s| s.recording_fsm.generation()) else {
                 return;
             };
             if let Err(error) = app.rewrite_selected_text(None, generation) {
@@ -11335,7 +11577,10 @@ fn quiet_tail_start(frames: &[f32], threshold: f32) -> Option<Instant> {
 /// latency at all. If it was still hot, keep listening until
 /// `TRAILING_QUIET_TO_STOP` of quiet or `TRAILING_CAPTURE_CAP`, whichever lands
 /// first.
-fn capture_trailing_audio(recording: &ActiveRecording) -> Result<TrailingCaptureReport, AppError> {
+fn capture_trailing_audio(
+    recording: &ActiveRecording,
+    cancelled: impl Fn() -> bool,
+) -> Result<TrailingCaptureReport, AppError> {
     std::thread::sleep(AUDIO_RELEASE_DRAIN);
     let sample_rate = recording.sample_rate;
     let release_window = frame_len_for(sample_rate).saturating_mul(6);
@@ -11381,6 +11626,12 @@ fn capture_trailing_audio(recording: &ActiveRecording) -> Result<TrailingCapture
     let started = Instant::now();
     loop {
         std::thread::sleep(TRAILING_POLL_INTERVAL);
+        // Escape after release: stop listening for a tail nobody will use.
+        if cancelled() {
+            report.stop_reason = "cancelled";
+            report.extra = started.elapsed();
+            return Ok(report);
+        }
         let chunk = {
             let samples = recording
                 .samples
@@ -16222,13 +16473,14 @@ mod tests {
         BatchRetry, CLEANUP_PROMPT_CAP_CHARS, CleanupMode, CleanupProfile, CleanupPromptCache,
         CleanupPromptEntry, CleanupPromptFile, Config, CorrectionOutcome, DashboardAction,
         DashboardRequestLine, DictationCommandKind, DictationWarmup, EMPTY_RETRY_MIN_DURATION_MS,
-        EchoVerdict, EditLearningClaim, InsertMethod, KeyEntrySpec, LEARNING_UNREADABLE_LINE,
-        LaunchRequestAction, LearnedPair, LearnedVocabulary, LocalSttMode, LocalWhisperHandle,
-        LockMeta, MicrophoneDescriptor, MicrophoneSelection, ONBOARDING_MARKER_VERSION,
-        OnboardingStatus, OverlayPhase, PreparedText, PromptBinding, STREAMING_DRAIN_MIN,
-        STT_RETRY_SAMPLE_RATE, StreamingConnectionState, StreamingProvider, StreamingRecording,
-        StreamingTranscript, SttFallback, SttResult, TRANSCRIPT_HISTORY_LIMIT, TextReplacement,
-        TranscriptHistoryEntry, UpdateNotice, UpdateOutcome, UsageCounters, WindowRow, WizardSpec,
+        EchoVerdict, EditLearningClaim, EscapeHotkey, InsertMethod, KeyEntrySpec,
+        LEARNING_UNREADABLE_LINE, LaunchRequestAction, LearnedPair, LearnedVocabulary,
+        LocalSttMode, LocalWhisperHandle, LockMeta, MicrophoneDescriptor, MicrophoneSelection,
+        ONBOARDING_MARKER_VERSION, OnboardingStatus, OverlayPhase, PreparedText, PromptBinding,
+        RecordingCommand, RecordingEvent, RecordingFsm, STREAMING_DRAIN_MIN, STT_RETRY_SAMPLE_RATE,
+        StreamingConnectionState, StreamingProvider, StreamingRecording, StreamingTranscript,
+        SttFallback, SttResult, TRANSCRIPT_HISTORY_LIMIT, TextReplacement, TranscriptHistoryEntry,
+        UpdateNotice, UpdateOutcome, UsageCounters, WindowRow, WizardSpec,
         accessibility_fix_detail, aligned_span_score, apply_text_replacements,
         apply_vocabulary_corrections_with_matches, arbitrate, batch_retry_plan,
         batch_transcript_after_echo, build_cleanup_user_content, build_rewrite_user_content,
@@ -16238,24 +16490,25 @@ mod tests {
         content_words, dashboard_accessibility_state, dashboard_cleanup_mode, dashboard_payload,
         dashboard_provider_label, derive_word_correction, downsample_wav_16k_mono, edit_distance,
         edit_learning_context_diverged, empty_retry_engages, empty_transcript_error,
-        enforce_learned_vocabulary_cap, fallback_reason_after_trust_recheck, final_refine_choice,
-        final_streaming_result_is_ready_elapsed, finalize_accessibility_context,
-        format_transcript_style, handle_dashboard_action, handle_launch_request_for_state,
-        handshake_with_deadline, insert_fallback_reason, is_blocklisted_correction,
-        is_known_no_speech_transcript, is_supported_hotkey, learning_window_payload_at,
-        load_cleanup_prompt_file, load_learned_vocabulary, load_usage_counters_at,
-        load_vocabulary_usage, load_vocabulary_with_learned, mark_stream_died_mid_session,
-        microphone_labels, non_empty_transcript, normalize_microphone_value,
-        offline_preview_enabled, onboarding_activate_line, onboarding_status_at,
-        onboarding_trust_reply, overlay_accepts_preview, override_or_builtin_prompt_from,
-        parse_accessibility_trust, parse_command, parse_daemon_context_reply,
-        parse_daemon_paste_reply, parse_daemon_select_reply, parse_daemon_trust_reply,
-        parse_daemon_type_reply, parse_insert_method, parse_latest_release, parse_popup_copy_text,
-        parse_release_version, parse_replacements_json, parse_stt_fallbacks, parse_u64_env_value,
-        parse_update_outcome, paste_intact_in_context, preview_text_is_new,
-        preview_trailing_window, preview_trailing_window_samples, prompts_window_payload_at,
-        read_vocabulary_file, read_vocabulary_usage_file, record_learned_correction,
-        reload_is_busy, remove_bolo_env_value_at, remove_fillers, request_accessibility_daemon,
+        enforce_learned_vocabulary_cap, escape_hotkey_line, fallback_reason_after_trust_recheck,
+        final_refine_choice, final_streaming_result_is_ready_elapsed,
+        finalize_accessibility_context, format_transcript_style, handle_dashboard_action,
+        handle_launch_request_for_state, handshake_with_deadline, insert_fallback_reason,
+        is_blocklisted_correction, is_known_no_speech_transcript, is_supported_hotkey,
+        learning_window_payload_at, load_cleanup_prompt_file, load_learned_vocabulary,
+        load_usage_counters_at, load_vocabulary_usage, load_vocabulary_with_learned,
+        mark_stream_died_mid_session, microphone_labels, non_empty_transcript,
+        normalize_microphone_value, offline_preview_enabled, onboarding_activate_line,
+        onboarding_status_at, onboarding_trust_reply, overlay_accepts_preview,
+        override_or_builtin_prompt_from, parse_accessibility_trust, parse_command,
+        parse_daemon_context_reply, parse_daemon_paste_reply, parse_daemon_select_reply,
+        parse_daemon_trust_reply, parse_daemon_type_reply, parse_insert_method,
+        parse_latest_release, parse_popup_copy_text, parse_release_version,
+        parse_replacements_json, parse_stt_fallbacks, parse_u64_env_value, parse_update_outcome,
+        paste_intact_in_context, preview_text_is_new, preview_trailing_window,
+        preview_trailing_window_samples, prompts_window_payload_at, read_vocabulary_file,
+        read_vocabulary_usage_file, record_learned_correction, reload_is_busy,
+        remove_bolo_env_value_at, remove_fillers, request_accessibility_daemon,
         resolve_microphone_selection, retry_failed_primary, sanitize_transcript_history,
         save_usage_counters_at, set_streaming_connection, set_streaming_error,
         should_exit_for_key_reload, speech_stats, stable_streaming_best_is_ready_elapsed,
@@ -17027,9 +17280,104 @@ mod tests {
     }
 
     #[test]
+    fn escape_hotkey_is_armed_only_while_a_dictation_is_active() -> Result<(), AppError> {
+        // `cat` echoes every arming line the helper would have received.
+        let mut helper = process::Command::new("cat")
+            .stdin(process::Stdio::piped())
+            .stdout(process::Stdio::piped())
+            .spawn()?;
+        let stdin = helper
+            .stdin
+            .take()
+            .ok_or_else(|| AppError::MenuBar(String::from("cat stdin")))?;
+        let app = plain_test_app();
+        app.attach_escape_hotkey(stdin);
+        let command = app
+            .lock_state()?
+            .recording_fsm
+            .handle(RecordingEvent::Press);
+        assert_eq!(command, RecordingCommand::StartRecording);
+        app.sync_escape_hotkey();
+        app.sync_escape_hotkey();
+        app.cancel_dictation()?;
+        // Escape outside a dictation changes nothing and sends nothing.
+        app.cancel_dictation()?;
+        app.sync_escape_hotkey();
+        app.detach_escape_hotkey();
+        let mut echoed = String::new();
+        let read = std::io::Read::read_to_string(
+            &mut helper
+                .stdout
+                .take()
+                .ok_or_else(|| AppError::MenuBar(String::from("cat stdout")))?,
+            &mut echoed,
+        )?;
+        assert!(read > 0);
+        assert!(helper.wait()?.success());
+        let expected = [false, true, false].map(escape_hotkey_line).join("\n");
+        assert_eq!(echoed.trim_end(), expected);
+        assert_eq!(escape_hotkey_line(true), r#"{"escape":true}"#);
+        Ok(())
+    }
+
+    #[test]
+    fn release_after_escape_cancel_starts_no_transcription() -> Result<(), AppError> {
+        let app = Arc::new(plain_test_app());
+        let command = app
+            .lock_state()?
+            .recording_fsm
+            .handle(RecordingEvent::Press);
+        assert_eq!(command, RecordingCommand::StartRecording);
+        app.cancel_dictation()?;
+
+        app.finish_active_recording(RecordingEvent::Release, None)?;
+
+        let state = app.lock_state()?;
+        assert_eq!(state.processing_jobs, 0);
+        assert!(!state.recording_fsm.escape_armed());
+        assert!(state.history.is_empty());
+        drop(state);
+        Ok(())
+    }
+
+    #[test]
+    fn escape_while_transcribing_drops_the_late_result() -> Result<(), AppError> {
+        let app = plain_test_app();
+        let mut state = app.lock_state()?;
+        assert_eq!(
+            state.recording_fsm.handle(RecordingEvent::Press),
+            RecordingCommand::StartRecording
+        );
+        assert_eq!(
+            state.recording_fsm.handle(RecordingEvent::Release),
+            RecordingCommand::FinishRecording
+        );
+        drop(state);
+        let generation = app.lock_state()?.recording_fsm.generation();
+        assert!(!app.dictation_cancelled(generation));
+
+        app.cancel_dictation()?;
+
+        assert!(app.dictation_cancelled(generation));
+        assert!(!app.send_unless_cancelled(generation, super::UserEvent::HideOverlay)?);
+        let mut after = app.lock_state()?;
+        assert!(!after.recording_fsm.escape_armed());
+        assert_eq!(
+            after
+                .recording_fsm
+                .handle(RecordingEvent::Deliver(generation)),
+            RecordingCommand::Drop
+        );
+        assert!(after.history.is_empty());
+        assert!(after.last_result.is_none());
+        drop(after);
+        Ok(())
+    }
+
+    #[test]
     fn late_result_preserves_newer_paste_and_rejects_stale_cleanup() -> Result<(), AppError> {
         let app = plain_test_app();
-        app.lock_state()?.generation = 2;
+        app.lock_state()?.recording_fsm = RecordingFsm::at_generation(2);
         app.remember_result("second raw", "second", None)?;
         app.retain_uninserted("first raw", "first", 1)?;
         assert_eq!(app.latest_transcript()?.as_deref(), Some("second"));
@@ -18441,7 +18789,7 @@ mod tests {
         let frames = super::frame_rms_series(&audio.samples, audio.sample_rate);
         let quiet = super::quiet_tail_start(&frames, super::TRAILING_SPEECH_RMS_THRESHOLD);
         let result = stream
-            .finish_with_backstop(quiet, || {})
+            .finish_with_backstop(quiet, || {}, || false)
             .ok_or_else(|| AppError::Transcription("empty stream".into()))?;
         assert!(quiet.is_some() || !result.confirmed_tail);
         let check = |stage: &str, text: &str| {
@@ -18668,7 +19016,7 @@ mod tests {
             );
         });
         let quiet = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(400));
-        let text = recording.finish_with_backstop(quiet, || {});
+        let text = recording.finish_with_backstop(quiet, || {}, || false);
         assert!(worker.join().is_ok());
         assert_eq!(
             text.map(|v| (v.text, v.confirmed_tail)),
@@ -19619,6 +19967,7 @@ mod tests {
             latest_release: Mutex::new(None),
             prompt_bindings: Mutex::new(Vec::new()),
             copy_prompt: Mutex::new(None),
+            escape_hotkey: Mutex::new(EscapeHotkey::default()),
             vocabulary_usage: Mutex::new(usage),
             vocabulary_usage_path: usage_path.clone(),
             state: Mutex::new(AppState::default()),
@@ -19670,6 +20019,7 @@ mod tests {
             latest_release: Mutex::new(None),
             prompt_bindings: Mutex::new(Vec::new()),
             copy_prompt: Mutex::new(None),
+            escape_hotkey: Mutex::new(EscapeHotkey::default()),
             vocabulary_usage: Mutex::new(HashMap::new()),
             vocabulary_usage_path: temp_vocabulary_usage_path(),
             state: Mutex::new(AppState::default()),
@@ -19727,6 +20077,7 @@ mod tests {
             latest_release: Mutex::new(None),
             prompt_bindings: Mutex::new(Vec::new()),
             copy_prompt: Mutex::new(None),
+            escape_hotkey: Mutex::new(EscapeHotkey::default()),
             vocabulary_usage: Mutex::new(HashMap::new()),
             vocabulary_usage_path: temp_vocabulary_usage_path(),
             state: Mutex::new(AppState::default()),
@@ -19804,6 +20155,7 @@ mod tests {
             latest_release: Mutex::new(None),
             prompt_bindings: Mutex::new(Vec::new()),
             copy_prompt: Mutex::new(None),
+            escape_hotkey: Mutex::new(EscapeHotkey::default()),
             vocabulary_usage: Mutex::new(HashMap::new()),
             vocabulary_usage_path: temp_vocabulary_usage_path(),
             state: Mutex::new(AppState::default()),
@@ -19866,6 +20218,7 @@ mod tests {
             latest_release: Mutex::new(None),
             prompt_bindings: Mutex::new(Vec::new()),
             copy_prompt: Mutex::new(None),
+            escape_hotkey: Mutex::new(EscapeHotkey::default()),
             vocabulary_usage: Mutex::new(HashMap::new()),
             vocabulary_usage_path: temp_vocabulary_usage_path(),
             state: Mutex::new(AppState::default()),
@@ -19941,6 +20294,7 @@ mod tests {
             latest_release: Mutex::new(None),
             prompt_bindings: Mutex::new(Vec::new()),
             copy_prompt: Mutex::new(None),
+            escape_hotkey: Mutex::new(EscapeHotkey::default()),
             vocabulary_usage: Mutex::new(HashMap::new()),
             vocabulary_usage_path: temp_vocabulary_usage_path(),
             state: Mutex::new(AppState::default()),
@@ -20637,6 +20991,7 @@ mod tests {
             latest_release: Mutex::new(None),
             prompt_bindings: Mutex::new(Vec::new()),
             copy_prompt: Mutex::new(None),
+            escape_hotkey: Mutex::new(EscapeHotkey::default()),
             vocabulary_usage: Mutex::new(HashMap::new()),
             vocabulary_usage_path: temp_vocabulary_usage_path(),
             state: Mutex::new(AppState::default()),
@@ -20702,6 +21057,7 @@ mod tests {
             latest_release: Mutex::new(None),
             prompt_bindings: Mutex::new(Vec::new()),
             copy_prompt: Mutex::new(None),
+            escape_hotkey: Mutex::new(EscapeHotkey::default()),
             vocabulary_usage: Mutex::new(HashMap::new()),
             vocabulary_usage_path: temp_vocabulary_usage_path(),
             state: Mutex::new(AppState::default()),
@@ -22162,6 +22518,7 @@ mod tests {
             cleanup_prompts: Mutex::new(CleanupPromptCache::default()),
             prompt_bindings: Mutex::new(Vec::new()),
             copy_prompt: Mutex::new(None),
+            escape_hotkey: Mutex::new(EscapeHotkey::default()),
             vocabulary_usage: Mutex::new(HashMap::new()),
             vocabulary_usage_path: temp_vocabulary_usage_path(),
             state: Mutex::new(AppState::default()),
