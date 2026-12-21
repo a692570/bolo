@@ -3,6 +3,7 @@
 mod accessibility_recovery;
 mod audio_conditioning;
 mod entity_repair;
+mod failed_audio;
 mod grammar;
 mod local_whisper;
 mod parakeet_sidecar;
@@ -58,6 +59,7 @@ use accessibility_recovery::{
     watch_until_trusted,
 };
 use audio_conditioning::AudioConditioner;
+use failed_audio::{FailedAudioMeta, FailedAudioStore};
 use local_whisper::{LocalSttMode, LocalWhisper, ModelStatus as LocalModelStatus};
 use recording_fsm::{Command as RecordingCommand, Event as RecordingEvent, RecordingFsm};
 use resample::mean_sample;
@@ -163,8 +165,6 @@ const OFFLINE_PREVIEW_INTERVAL: Duration = Duration::from_secs(1);
 /// speaker just said. Release still transcribes the whole clip through
 /// the offline ladder, and that result wins over every preview.
 const OFFLINE_PREVIEW_WINDOW: Duration = Duration::from_secs(4);
-/// How many failed dictations keep their audio on disk before the oldest is dropped.
-const FAILED_AUDIO_KEEP: usize = 5;
 /// Share of the request budget an attempt must burn before a retry is judged
 /// pointless. Below this the request failed fast and is worth one more try.
 const RETRY_BUDGET_SHARE: f32 = 0.9;
@@ -535,6 +535,45 @@ struct AppState {
     /// starts, so `active.is_none()` alone would let the watchdog exit
     /// mid-processing; the counter closes that gap.
     processing_jobs: u32,
+    /// Audio of dictations whose pipeline is still transcribing, so a quit
+    /// mid-transcription can keep it. Each pipeline removes its own entry
+    /// on every exit.
+    in_flight_audio: Vec<PendingAudio>,
+    /// Ids of kept recordings a retry is working on, so a second click or
+    /// a Delete cannot race it.
+    retrying_audio: HashSet<String>,
+}
+
+/// A finished recording the pipeline has not turned into text yet.
+#[derive(Clone, Debug)]
+struct PendingAudio {
+    generation: u64,
+    wav: Arc<[u8]>,
+    meta: FailedAudioMeta,
+}
+
+/// Removes a pipeline's in-flight audio entry when the pipeline returns.
+#[derive(Debug)]
+struct InFlightAudio<'app> {
+    app: &'app App,
+    generation: u64,
+}
+
+impl Drop for InFlightAudio<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.app.lock_state() {
+            state
+                .in_flight_audio
+                .retain(|pending| pending.generation != self.generation);
+        }
+    }
+}
+
+/// What a successful retry of kept audio did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FailedAudioRetry {
+    /// Whether the transcript reached the clipboard.
+    copied: bool,
 }
 
 impl AppState {
@@ -587,6 +626,8 @@ impl AppState {
             post_insert_watch: None,
             edit_learning: None,
             processing_jobs: 0,
+            in_flight_audio: Vec::new(),
+            retrying_audio: HashSet::new(),
         }
     }
 
@@ -1975,6 +2016,12 @@ enum UserEvent {
     DashboardAction(DashboardAction),
     DashboardInvalid(String),
     DashboardRestart,
+    /// A retry of a kept failed recording finished; the dashboard shows
+    /// `message` beside the list.
+    FailedAudioRetried {
+        ok: bool,
+        message: String,
+    },
     /// The copy-transcript popup's Copy button was clicked: put the
     /// dictation's transcript back on the clipboard (the popup's whole
     /// job), show the existing Copied cue, and let the popup close itself.
@@ -2174,6 +2221,7 @@ fn main() -> Result<(), AppError> {
     ensure_python_helpers_at_startup()?;
     run_onboarding_if_needed();
     let app = Arc::new(App::new()?);
+    apply_failed_audio_launch_policy();
     info!(
         "Bolo Rust runtime started. Hold {} to dictate.",
         human_readable_hotkey(&app.config.hotkey),
@@ -2981,6 +3029,14 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                     warn!("dashboard action reply failed: {error}");
                 }
             }
+            TaoEvent::UserEvent(UserEvent::FailedAudioRetried { ok, message }) => {
+                if let Some(window) = dashboard_window.as_mut() {
+                    let reply = failed_audio_reply(&app, ok, &message);
+                    if let Err(error) = window.send_line(&reply.to_string()) {
+                        warn!("dashboard retry reply failed: {error}");
+                    }
+                }
+            }
             TaoEvent::UserEvent(UserEvent::DashboardInvalid(message)) => {
                 // Validation failed before any persistence: reply ok:false so
                 // the window can surface the message and keep its current
@@ -3481,7 +3537,21 @@ impl App {
             samples.len(),
             recording.sample_rate
         );
-        let wav = wav_bytes(&samples, recording.sample_rate)?;
+        let wav: Arc<[u8]> = wav_bytes(&samples, recording.sample_rate)?.into();
+        // From here until this function returns, the audio is registered as
+        // in flight: a quit mid-transcription keeps it, and a failure below
+        // keeps it through the same slot so it is never written twice.
+        let _in_flight = self.register_in_flight_audio(PendingAudio {
+            generation,
+            wav: Arc::clone(&wav),
+            meta: FailedAudioMeta {
+                created_at_ms: released_ms,
+                duration_ms: audio_duration_ms(samples.len(), recording.sample_rate),
+                language: self.stt_language().ok(),
+                target_bundle_id: press_bundle_id(&recording.warmup),
+                reason: None,
+            },
+        })?;
         info!(
             "[pipeline] audio_finalized {}",
             serde_json::json!({
@@ -3541,7 +3611,7 @@ impl App {
                 // Overlap verification only for explicit refinement or a slow stream.
                 // A healthy final should never require a second audio upload.
                 let start_batch = || {
-                    let payload = downsample_wav_16k_mono(&wav).unwrap_or_else(|| wav.clone());
+                    let payload = downsample_wav_16k_mono(&wav).unwrap_or_else(|| wav.to_vec());
                     let app = Arc::clone(self);
                     std::thread::Builder::new()
                         .name(String::from("bolo-final-refine"))
@@ -3589,7 +3659,7 @@ impl App {
                     let Some(text) =
                         self.local_stt_auto_attempt(&samples, recording.sample_rate, elapsed)
                     else {
-                        save_failed_audio(&wav);
+                        self.keep_in_flight_audio(generation, failure_reason(&error));
                         return Err(error);
                     };
                     SttResult::verbatim_local(text)
@@ -3614,7 +3684,7 @@ impl App {
                 stt
             };
         if stt.text.trim().is_empty() {
-            save_failed_audio(&wav);
+            self.keep_in_flight_audio(generation, EMPTY_TRANSCRIPT_REASON);
             return Err(AppError::Transcription(String::from(
                 "STT returned empty transcript",
             )));
@@ -5675,6 +5745,211 @@ impl App {
         }
         self.send_user_event(UserEvent::HistoryChanged);
         Ok(())
+    }
+
+    /// Register a pipeline's finished audio as in flight. The returned guard
+    /// removes the entry when the pipeline returns, on every path.
+    fn register_in_flight_audio(
+        &self,
+        pending: PendingAudio,
+    ) -> Result<InFlightAudio<'_>, AppError> {
+        let generation = pending.generation;
+        self.lock_state()?.in_flight_audio.push(pending);
+        Ok(InFlightAudio {
+            app: self,
+            generation,
+        })
+    }
+
+    /// Keep a failed dictation's audio unless the off switch is set.
+    fn keep_in_flight_audio(&self, generation: u64, reason: &str) {
+        if failed_audio_enabled() {
+            drop(self.keep_in_flight_audio_in(&failed_audio_store(), generation, reason));
+        }
+    }
+
+    /// Take one pipeline's in-flight audio and keep it with `reason`. Taking
+    /// it under the state lock means a quit and a failure racing each other
+    /// write it once.
+    fn keep_in_flight_audio_in(
+        &self,
+        store: &FailedAudioStore,
+        generation: u64,
+        reason: &str,
+    ) -> Option<String> {
+        let pending = {
+            let mut state = self.lock_state().ok()?;
+            let index = state
+                .in_flight_audio
+                .iter()
+                .position(|pending| pending.generation == generation)?;
+            state.in_flight_audio.swap_remove(index)
+        };
+        self.keep_pending_audio(store, pending, reason)
+    }
+
+    fn keep_pending_audio(
+        &self,
+        store: &FailedAudioStore,
+        pending: PendingAudio,
+        reason: &str,
+    ) -> Option<String> {
+        let mut meta = pending.meta;
+        meta.reason = Some(reason.to_owned());
+        match store.keep(&pending.wav, &meta, unix_time_ms()) {
+            Ok(id) => {
+                info!(
+                    "[stt] failed_audio_saved {}",
+                    serde_json::json!({
+                        "id": id,
+                        "bytes": pending.wav.len(),
+                        "duration_ms": meta.duration_ms,
+                    })
+                );
+                self.send_user_event(UserEvent::HistoryChanged);
+                Some(id)
+            }
+            Err(error) => {
+                warn!("[stt] failed_audio_write_error {error}");
+                None
+            }
+        }
+    }
+
+    /// Keep the audio of dictations a quit interrupted: every pipeline still
+    /// transcribing, and the recording still being captured if it holds
+    /// speech. Runs on the event loop before it exits.
+    fn keep_audio_for_quit(&self) {
+        if failed_audio_enabled() {
+            let started = Instant::now();
+            let kept = self.keep_audio_for_quit_in(&failed_audio_store());
+            info!(
+                "[stt] failed_audio_quit {}",
+                serde_json::json!({
+                    "kept": kept,
+                    "duration_ms": started.elapsed().as_millis(),
+                })
+            );
+        }
+    }
+
+    fn keep_audio_for_quit_in(&self, store: &FailedAudioStore) -> usize {
+        let Ok(mut state) = self.lock_state() else {
+            return 0;
+        };
+        let in_flight = std::mem::take(&mut state.in_flight_audio);
+        let recording = state.active.as_ref().and_then(|recording| {
+            let samples = recording.samples.lock().ok()?.clone();
+            Some((
+                samples,
+                recording.sample_rate,
+                recording.started_at.elapsed(),
+                press_bundle_id(&recording.warmup),
+            ))
+        });
+        drop(state);
+        let mut kept = 0;
+        for pending in in_flight {
+            if self
+                .keep_pending_audio(store, pending, QUIT_TRANSCRIBING_REASON)
+                .is_some()
+            {
+                kept += 1;
+            }
+        }
+        if let Some((samples, sample_rate, elapsed, target_bundle_id)) = recording
+            && let Some(wav) = quit_recording_audio(&samples, sample_rate, elapsed)
+        {
+            let pending = PendingAudio {
+                generation: 0,
+                wav: wav.into(),
+                meta: FailedAudioMeta {
+                    created_at_ms: unix_time_ms(),
+                    duration_ms: audio_duration_ms(samples.len(), sample_rate),
+                    language: self.stt_language().ok(),
+                    target_bundle_id,
+                    reason: None,
+                },
+            };
+            if self
+                .keep_pending_audio(store, pending, QUIT_RECORDING_REASON)
+                .is_some()
+            {
+                kept += 1;
+            }
+        }
+        kept
+    }
+
+    /// Transcribe a kept recording again through the speech settings in
+    /// force now, then finish it like a dictation that could not paste:
+    /// history plus clipboard, never a paste, because the original target
+    /// is gone. The recording is deleted only after the text is saved.
+    fn retry_failed_audio_in(
+        &self,
+        store: &FailedAudioStore,
+        id: &str,
+        copy: impl FnOnce(&str) -> Result<(), AppError>,
+    ) -> Result<FailedAudioRetry, AppError> {
+        let wav = store.read(id)?;
+        let audio = parse_wav_pcm16(&wav).ok_or_else(|| {
+            AppError::Transcription(String::from("the kept recording is not a readable WAV"))
+        })?;
+        let duration =
+            Duration::from_millis(audio_duration_ms(audio.samples.len(), audio.sample_rate));
+        info!(
+            "[stt] failed_audio_retry_started {}",
+            serde_json::json!({
+                "id": id,
+                "duration_ms": duration.as_millis(),
+                "local_only": matches!(self.config.local_stt, LocalSttMode::On),
+            })
+        );
+        let stt = retry_transcript(
+            self.config.local_stt,
+            || {
+                self.transcribe(&wav, &DictationWarmup::default())
+                    .map(|result| result.text)
+            },
+            || self.local_stt_attempt(&audio.samples, audio.sample_rate, duration),
+        )?;
+        self.finish_failed_audio_retry(store, id, &stt.text, copy)
+    }
+
+    /// The retry's success half: clean the transcript, save it in history,
+    /// copy it, and delete the recording.
+    fn finish_failed_audio_retry(
+        &self,
+        store: &FailedAudioStore,
+        id: &str,
+        raw: &str,
+        copy: impl FnOnce(&str) -> Result<(), AppError>,
+    ) -> Result<FailedAudioRetry, AppError> {
+        let prepared = self.prepare_text(raw, &DictationWarmup::default(), None)?;
+        if prepared.text.is_empty() {
+            return Err(AppError::Transcription(String::from(
+                "the transcript was empty after cleanup",
+            )));
+        }
+        self.retain_uninserted(raw, &prepared.text, unix_time_ms())?;
+        let copied = match copy(&prepared.text) {
+            Ok(()) => true,
+            Err(error) => {
+                warn!("[stt] failed_audio_retry_copy_error {error}");
+                false
+            }
+        };
+        let removed = store.remove(id);
+        info!(
+            "[stt] failed_audio_retry_succeeded {}",
+            serde_json::json!({
+                "id": id,
+                "chars": prepared.text.chars().count(),
+                "copied": copied,
+                "removed": removed,
+            })
+        );
+        Ok(FailedAudioRetry { copied })
     }
 
     fn remember_result(
@@ -7811,6 +8086,7 @@ fn handle_menu_event(
 ) {
     let event_id = event.id().as_ref();
     if event_id == tray_ui.quit_item.id().as_ref() {
+        app.keep_audio_for_quit();
         quiet_audio::restore_before_exit();
         *control_flow = ControlFlow::Exit;
         return;
@@ -9298,6 +9574,20 @@ struct DashboardSpec {
     learned_words_count: usize,
     suggested_words_count: usize,
     usage: DashboardUsage,
+    /// Kept recordings of failed dictations, newest first.
+    failed_audio: Vec<DashboardFailedAudio>,
+}
+
+/// One kept failed recording for the Dictations window: its opaque id,
+/// when it happened, how long it is and why it failed. No path and no
+/// transcript, because none exists.
+#[derive(Debug, Serialize)]
+struct DashboardFailedAudio {
+    id: String,
+    created_at_ms: u64,
+    duration_ms: u64,
+    reason: Option<String>,
+    retrying: bool,
 }
 
 /// One retained dictation in the dashboard history, newest first. Only the
@@ -9347,6 +9637,10 @@ enum DashboardAction {
     OpenSetup,
     OpenLearned,
     OpenPrompts,
+    /// Transcribe a kept failed recording again.
+    RetryFailedAudio(String),
+    /// Delete a kept failed recording.
+    DeleteFailedAudio(String),
 }
 
 /// A raw dashboard request line before validation.
@@ -9356,6 +9650,7 @@ struct DashboardRequestLine {
     hotkey: Option<String>,
     microphone: Option<String>,
     cleanup_mode: Option<String>,
+    id: Option<String>,
 }
 
 /// Parse one dashboard stdout line into its raw request. Anything that is not
@@ -9380,6 +9675,10 @@ fn parse_dashboard_request_line(line: &str) -> Option<DashboardRequestLine> {
             .get("cleanup_mode")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned),
+        id: value
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
     })
 }
 
@@ -9397,6 +9696,20 @@ fn typed_dashboard_action(
         "open_setup" => Ok(DashboardAction::OpenSetup),
         "open_learned" => Ok(DashboardAction::OpenLearned),
         "open_prompts" => Ok(DashboardAction::OpenPrompts),
+        "retry_failed_audio" | "delete_failed_audio" => {
+            let Some(id) = request
+                .id
+                .as_deref()
+                .filter(|id| failed_audio::is_valid_id(id))
+            else {
+                return Err(String::from("Unknown recording."));
+            };
+            if request.action == "retry_failed_audio" {
+                Ok(DashboardAction::RetryFailedAudio(id.to_owned()))
+            } else {
+                Ok(DashboardAction::DeleteFailedAudio(id.to_owned()))
+            }
+        }
         "save_settings" => {
             if let Some(hotkey) = request.hotkey.as_deref()
                 && !is_supported_hotkey(hotkey)
@@ -9620,6 +9933,7 @@ fn dashboard_payload_with_microphones(
         dashboard_accessibility_state(accessibility_trust(&app.config.root_dir, false));
     let usage =
         DashboardUsage::from_counters(app.usage.lock().map(|usage| *usage).unwrap_or_default());
+    let failed_audio = dashboard_failed_audio(app, &failed_audio_store(), failed_audio_enabled());
     let payload = DashboardPayload {
         mode: String::from("dashboard"),
         title: String::from("Bolo"),
@@ -9656,9 +9970,37 @@ fn dashboard_payload_with_microphones(
             learned_words_count: learned_count,
             suggested_words_count: pairs.len() - learned_count,
             usage,
+            failed_audio,
         },
     };
     serde_json::to_string(&payload).map_err(|error| AppError::MenuBar(error.to_string()))
+}
+
+/// The kept failed recordings as the dashboard shows them. With the off
+/// switch set nothing is listed, even before the next launch deletes it.
+fn dashboard_failed_audio(
+    app: &App,
+    store: &FailedAudioStore,
+    enabled: bool,
+) -> Vec<DashboardFailedAudio> {
+    if !enabled {
+        return Vec::new();
+    }
+    let retrying = app
+        .lock_state()
+        .map(|state| state.retrying_audio.clone())
+        .unwrap_or_default();
+    store
+        .list()
+        .into_iter()
+        .map(|item| DashboardFailedAudio {
+            retrying: retrying.contains(&item.id),
+            id: item.id,
+            created_at_ms: item.meta.created_at_ms,
+            duration_ms: item.meta.duration_ms,
+            reason: item.meta.reason,
+        })
+        .collect()
 }
 
 /// Open (or keep) the dashboard window slot. When the window is already
@@ -9739,6 +10081,10 @@ fn refresh_dashboard_window(app: &App, window_slot: &mut Option<AppWindow>) {
 /// loop serializes to the window's stdin. Every settings value has already
 /// been validated by the event loop before this runs, and validation errors
 /// reply ok:false without touching any persistence.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one dispatcher answers every dashboard action in order"
+)]
 fn handle_dashboard_action(app: &Arc<App>, action: DashboardAction) -> serde_json::Value {
     match action {
         DashboardAction::Refresh | DashboardAction::SaveSettings { .. } => {
@@ -9842,6 +10188,104 @@ fn handle_dashboard_action(app: &Arc<App>, action: DashboardAction) -> serde_jso
         DashboardAction::OpenSetup => open_dashboard_panel(app, UserEvent::ShowOnboarding),
         DashboardAction::OpenLearned => open_dashboard_panel(app, UserEvent::ShowLearned),
         DashboardAction::OpenPrompts => open_dashboard_panel(app, UserEvent::ShowPrompts),
+        DashboardAction::RetryFailedAudio(id) => start_failed_audio_retry(app, &id),
+        DashboardAction::DeleteFailedAudio(id) => {
+            delete_failed_audio(app, &failed_audio_store(), &id)
+        }
+    }
+}
+
+/// A reply about kept recordings. `scope` tells the window to show the
+/// message in Dictations, not in Settings.
+fn failed_audio_reply(app: &App, ok: bool, message: &str) -> serde_json::Value {
+    let mut reply = serde_json::json!({
+        "type": "dashboard_action_reply",
+        "scope": "failed_audio",
+        "ok": ok,
+        "message": message,
+    });
+    match dashboard_update_payload(app) {
+        Ok(update) => {
+            let value: serde_json::Value = serde_json::from_str(&update).unwrap_or_default();
+            reply["dashboard"] = value.get("dashboard").cloned().unwrap_or_default();
+        }
+        Err(error) => warn!("dashboard refresh payload failed: {error}"),
+    }
+    reply
+}
+
+/// Start a retry on a worker thread and answer at once. The worker reports
+/// back through [`UserEvent::FailedAudioRetried`].
+fn start_failed_audio_retry(app: &Arc<App>, id: &str) -> serde_json::Value {
+    let store = failed_audio_store();
+    if store.get(id).is_none() {
+        return failed_audio_reply(app, false, "That recording is no longer kept.");
+    }
+    let claimed = app
+        .lock_state()
+        .is_ok_and(|mut state| state.retrying_audio.insert(id.to_owned()));
+    if !claimed {
+        return failed_audio_reply(app, false, "This recording is already being retried.");
+    }
+    let worker = Arc::clone(app);
+    let worker_id = id.to_owned();
+    let spawned = std::thread::Builder::new()
+        .name(String::from("bolo-failed-audio-retry"))
+        .spawn(move || {
+            let result = worker.retry_failed_audio_in(&store, &worker_id, copy_to_clipboard);
+            if let Ok(mut state) = worker.lock_state() {
+                let _was_retrying = state.retrying_audio.remove(&worker_id);
+            }
+            let (ok, message) = match result {
+                Ok(FailedAudioRetry { copied: true }) => (
+                    true,
+                    "Transcribed. Copied to the clipboard and saved in Dictations.",
+                ),
+                Ok(FailedAudioRetry { copied: false }) => (
+                    true,
+                    "Transcribed and saved in Dictations. Copying to the clipboard failed.",
+                ),
+                Err(error) => {
+                    warn!("[stt] failed_audio_retry_failed {error}");
+                    let reason = failure_reason(&error);
+                    if let Err(sidecar_error) = store.set_reason(&worker_id, reason) {
+                        warn!("[stt] failed_audio_sidecar_error {sidecar_error}");
+                    }
+                    (false, "Retry failed. The recording is still kept.")
+                }
+            };
+            show_notification("Bolo", message);
+            worker.send_user_event(UserEvent::FailedAudioRetried {
+                ok,
+                message: message.to_owned(),
+            });
+        });
+    if let Err(error) = spawned {
+        warn!("failed audio retry thread failed to start: {error}");
+        if let Ok(mut state) = app.lock_state() {
+            let _was_retrying = state.retrying_audio.remove(id);
+        }
+        return failed_audio_reply(app, false, "Bolo could not start the retry.");
+    }
+    failed_audio_reply(app, true, "Retrying.")
+}
+
+/// Delete one kept recording, unless a retry is working on it.
+fn delete_failed_audio(app: &App, store: &FailedAudioStore, id: &str) -> serde_json::Value {
+    let retrying = app
+        .lock_state()
+        .is_ok_and(|state| state.retrying_audio.contains(id));
+    if retrying {
+        return failed_audio_reply(app, false, "Wait for the retry to finish.");
+    }
+    if store.remove(id) {
+        info!(
+            "[stt] failed_audio_deleted {}",
+            serde_json::json!({"id": id})
+        );
+        failed_audio_reply(app, true, "Deleted.")
+    } else {
+        failed_audio_reply(app, false, "That recording is no longer kept.")
     }
 }
 
@@ -16103,62 +16547,126 @@ fn exhausted_request_budget(elapsed: Duration) -> bool {
     elapsed >= STT_REQUEST_TIMEOUT.mul_f32(RETRY_BUDGET_SHARE)
 }
 
-/// Hold on to audio that STT could not turn into text. A dictation costs the
-/// speaker real time, and dropping the recording on a transient network failure
-/// makes that time unrecoverable. Best effort: a failure to save is logged and
-/// never masks the transcription error that got us here.
-fn save_failed_audio(wav: &[u8]) {
-    if !load_bool_env("BOLO_SAVE_FAILED_AUDIO", false) {
-        return;
+/// Reason kept with a recording when every speech path came back without words.
+const EMPTY_TRANSCRIPT_REASON: &str = "No transcript came back from speech recognition.";
+/// Reason kept with a recording whose transcription was still running at quit.
+const QUIT_TRANSCRIBING_REASON: &str = "Bolo quit before this dictation finished transcribing.";
+/// Reason kept with a recording that was still being recorded at quit.
+const QUIT_RECORDING_REASON: &str = "Bolo quit while this dictation was recording.";
+
+/// A plain-language reason for the Dictations window. Raw error text can
+/// carry URLs and response bodies, so it stays in the log.
+fn failure_reason(error: &AppError) -> &'static str {
+    if let AppError::Http(error) = error {
+        if error.is_timeout() {
+            "The speech service timed out."
+        } else {
+            "Bolo could not reach the speech service."
+        }
+    } else if matches!(error, AppError::RateLimited) {
+        "The speech service was rate limited."
+    } else if matches!(error, AppError::TranscriptionStatus { .. }) {
+        "The speech service returned an error."
+    } else if matches!(error, AppError::EmptyTranscriptWithAudio { .. }) {
+        EMPTY_TRANSCRIPT_REASON
+    } else {
+        "Transcription failed."
     }
-    let dir = home_path(".bolo/failed-audio");
-    if let Err(error) = fs::create_dir_all(&dir) {
-        warn!("[stt] failed_audio_dir_error {error}");
-        return;
-    }
-    let path = dir.join(format!("{}.wav", unix_time_ms()));
-    if let Err(error) = File::options()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .and_then(|mut file| file.write_all(wav))
-    {
-        warn!("[stt] failed_audio_write_error {error}");
-        return;
-    }
-    info!(
-        "[stt] failed_audio_saved {}",
-        serde_json::json!({
-            "path": path.display().to_string(),
-            "bytes": wav.len(),
-        })
-    );
-    prune_failed_audio(&dir, FAILED_AUDIO_KEEP);
 }
 
-/// Keep only the newest `keep` recordings so the directory cannot grow without
-/// bound during a sustained outage.
-fn prune_failed_audio(dir: &Path, keep: usize) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut wavs: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "wav"))
-        .collect();
-    if wavs.len() <= keep {
-        return;
+/// Where failed-dictation audio lives. Test builds use a per-process temp
+/// folder so no test can touch the real `~/.bolo`.
+fn failed_audio_store() -> FailedAudioStore {
+    #[cfg(test)]
+    let dir = env::temp_dir().join(format!("bolo-test-failed-audio-{}", std::process::id()));
+    #[cfg(not(test))]
+    let dir = home_path(".bolo/failed-audio");
+    FailedAudioStore::new(dir)
+}
+
+/// `BOLO_SAVE_FAILED_AUDIO` is on unless set to an off value.
+fn failed_audio_enabled() -> bool {
+    failed_audio::enabled_from(load_env_value("BOLO_SAVE_FAILED_AUDIO").as_deref())
+}
+
+/// Apply the off switch or the retention limits once at launch.
+fn apply_failed_audio_launch_policy() {
+    let enabled = failed_audio_enabled();
+    let removed = failed_audio_store().apply_launch_policy(enabled, unix_time_ms());
+    info!(
+        "[stt] failed_audio_launch {}",
+        serde_json::json!({
+            "enabled": enabled,
+            "removed": removed,
+        })
+    );
+}
+
+/// Only a recording long enough to be deliberate and with audible speech is
+/// worth keeping: a quick tap is how a dictation gets abandoned, and silence
+/// has nothing to retry.
+fn audio_worth_keeping(elapsed: Duration, speech: SpeechStats) -> bool {
+    elapsed >= MIN_RECORDING && speech.has_speech()
+}
+
+/// Length of mono PCM audio in milliseconds.
+fn audio_duration_ms(samples: usize, sample_rate: u32) -> u64 {
+    if sample_rate == 0 {
+        return 0;
     }
-    // Names are millisecond stamps, so lexical order is chronological order.
-    wavs.sort();
-    let drop_count = wavs.len() - keep;
-    for path in wavs.into_iter().take(drop_count) {
-        if let Err(error) = fs::remove_file(&path) {
-            warn!("[stt] failed_audio_prune_error {error}");
+    let samples = u64::try_from(samples).unwrap_or(u64::MAX);
+    samples.saturating_mul(1_000) / u64::from(sample_rate)
+}
+
+/// Bundle ID of the app focused at press, when the press-time read is done.
+fn press_bundle_id(warmup: &DictationWarmup) -> Option<String> {
+    match warmup.accessibility_context() {
+        WarmupValue::Ready(Some(context)) if !context.bundle_id.is_empty() => {
+            Some(context.bundle_id)
         }
+        WarmupValue::Ready(_) | WarmupValue::Pending => None,
     }
+}
+
+/// The recording a quit interrupted, as a WAV ready to keep, or `None` when
+/// it was a tap or silence.
+fn quit_recording_audio(samples: &[i16], sample_rate: u32, elapsed: Duration) -> Option<Vec<u8>> {
+    if !audio_worth_keeping(elapsed, speech_stats(samples, sample_rate)) {
+        return None;
+    }
+    wav_bytes(samples, sample_rate)
+        .map_err(|error| warn!("[stt] failed_audio_quit_encode_error {error}"))
+        .ok()
+}
+
+/// Turn kept audio into a transcript with the speech settings in force now.
+/// Local-only mode never reaches `cloud`; `auto` tries the cloud first and
+/// the offline ladder second, like a live dictation; `off` never runs the
+/// offline ladder.
+fn retry_transcript(
+    local_stt: LocalSttMode,
+    cloud: impl FnOnce() -> Result<String, AppError>,
+    local: impl FnOnce() -> Option<String>,
+) -> Result<SttResult, AppError> {
+    if matches!(local_stt, LocalSttMode::On) {
+        return local()
+            .filter(|text| !text.trim().is_empty())
+            .map(SttResult::verbatim_local)
+            .ok_or_else(|| {
+                AppError::Transcription(String::from("on-device transcription returned nothing"))
+            });
+    }
+    let cloud_error = match cloud() {
+        Ok(text) if !text.trim().is_empty() => return Ok(SttResult::verbatim(text)),
+        Ok(_) => AppError::Transcription(String::from("STT returned empty transcript")),
+        Err(error) => error,
+    };
+    if matches!(local_stt, LocalSttMode::Auto)
+        && let Some(text) = local().filter(|text| !text.trim().is_empty())
+    {
+        return Ok(SttResult::verbatim_local(text));
+    }
+    Err(cloud_error)
 }
 
 fn home_path(relative: &str) -> PathBuf {
@@ -20281,6 +20789,7 @@ mod tests {
             "saved_words",
             "learned_words_count",
             "usage",
+            "failed_audio",
         ] {
             assert!(dashboard.get(key).is_some(), "missing contract key {key}");
         }
@@ -20326,6 +20835,7 @@ mod tests {
                     .get("cleanup_mode")
                     .and_then(|v| v.as_str())
                     .map(str::to_owned),
+                id: None,
             })
         };
         let bad_hotkey =
@@ -21112,39 +21622,6 @@ mod tests {
         assert_eq!(&wav[8..12], b"WAVE");
         assert_eq!(&wav[36..40], b"data");
         assert_eq!(wav.len(), 50);
-    }
-
-    #[test]
-    fn pruning_failed_audio_keeps_the_newest_recordings() {
-        let dir = env::temp_dir().join(format!("bolo-prune-{}", super::unix_time_ms()));
-        assert!(fs::create_dir_all(&dir).is_ok());
-        // Names are millisecond stamps, written oldest first.
-        for stamp in ["100", "200", "300", "400"] {
-            assert!(fs::write(dir.join(format!("{stamp}.wav")), b"x").is_ok());
-        }
-        assert!(fs::write(dir.join("notes.txt"), b"x").is_ok());
-
-        super::prune_failed_audio(&dir, 2);
-
-        assert!(!dir.join("100.wav").exists());
-        assert!(!dir.join("200.wav").exists());
-        assert!(dir.join("300.wav").exists());
-        assert!(dir.join("400.wav").exists());
-        // Anything that is not a recording is left alone.
-        assert!(dir.join("notes.txt").exists());
-        drop(fs::remove_dir_all(&dir));
-    }
-
-    #[test]
-    fn pruning_failed_audio_leaves_a_short_directory_alone() {
-        let dir = env::temp_dir().join(format!("bolo-prune-short-{}", super::unix_time_ms()));
-        assert!(fs::create_dir_all(&dir).is_ok());
-        assert!(fs::write(dir.join("100.wav"), b"x").is_ok());
-
-        super::prune_failed_audio(&dir, 5);
-
-        assert!(dir.join("100.wav").exists());
-        drop(fs::remove_dir_all(&dir));
     }
 
     #[test]
@@ -23585,6 +24062,368 @@ mod tests {
         );
         assert!(matches!(normalize_microphone_value("uid:offline-id", &[]),
             Ok(MicrophoneSelection::Device(descriptor)) if descriptor.id.as_deref() == Some("offline-id")));
+        Ok(())
+    }
+
+    // ---- Failed-dictation audio: keeping, quitting and retrying.
+
+    fn temp_failed_store(name: &str) -> super::FailedAudioStore {
+        let dir = env::temp_dir().join(format!("bolo-failed-audio-app-{}-{name}", process::id()));
+        drop(fs::remove_dir_all(&dir));
+        super::FailedAudioStore::new(dir.join("failed-audio"))
+    }
+
+    fn remove_temp_failed_store(store: &super::FailedAudioStore) {
+        if let Some(parent) = store.dir().parent() {
+            drop(fs::remove_dir_all(parent));
+        }
+    }
+
+    fn speech_wav() -> Result<Vec<u8>, AppError> {
+        wav_bytes(&vec![250_i16; 16_000], 16_000)
+    }
+
+    fn pending(generation: u64) -> Result<super::PendingAudio, AppError> {
+        Ok(super::PendingAudio {
+            generation,
+            wav: speech_wav()?.into(),
+            meta: super::FailedAudioMeta {
+                created_at_ms: 1_800_000_000_000,
+                duration_ms: 1_000,
+                language: Some(String::from("en-US")),
+                target_bundle_id: Some(String::from("com.apple.Notes")),
+                reason: None,
+            },
+        })
+    }
+
+    #[test]
+    fn retry_in_local_only_mode_never_calls_the_cloud() {
+        let cloud_called = std::cell::Cell::new(false);
+        let cloud = || {
+            cloud_called.set(true);
+            Ok(String::from("from the cloud"))
+        };
+        let result = super::retry_transcript(LocalSttMode::On, cloud, || {
+            Some(String::from("from the laptop"))
+        });
+        assert!(
+            result
+                .as_ref()
+                .is_ok_and(|stt| stt.from_local && stt.text == "from the laptop")
+        );
+        // Even when the offline ladder has nothing, local-only stays local.
+        let failed = super::retry_transcript(
+            LocalSttMode::On,
+            || {
+                cloud_called.set(true);
+                Ok(String::from("from the cloud"))
+            },
+            || None,
+        );
+        assert!(failed.is_err());
+        assert!(!cloud_called.get(), "local-only retry reached the cloud");
+    }
+
+    #[test]
+    fn retry_in_auto_mode_tries_the_cloud_then_the_offline_ladder() {
+        let local_called = std::cell::Cell::new(false);
+        let cloud_first = super::retry_transcript(
+            LocalSttMode::Auto,
+            || Ok(String::from("cloud words")),
+            || {
+                local_called.set(true);
+                Some(String::from("local words"))
+            },
+        );
+        assert!(cloud_first.is_ok_and(|stt| !stt.from_local && stt.text == "cloud words"));
+        assert!(!local_called.get());
+        let fallback = super::retry_transcript(
+            LocalSttMode::Auto,
+            || Err(AppError::RateLimited),
+            || Some(String::from("local words")),
+        );
+        assert!(fallback.is_ok_and(|stt| stt.from_local && stt.text == "local words"));
+        let empty_cloud = super::retry_transcript(
+            LocalSttMode::Auto,
+            || Ok(String::from("  ")),
+            || Some(String::from("local words")),
+        );
+        assert!(empty_cloud.is_ok_and(|stt| stt.from_local));
+        // Off never consults the offline ladder and keeps the cloud error.
+        let off = super::retry_transcript(
+            LocalSttMode::Off,
+            || Err(AppError::RateLimited),
+            || {
+                local_called.set(true);
+                Some(String::from("local words"))
+            },
+        );
+        assert!(matches!(off, Err(AppError::RateLimited)));
+        assert!(!local_called.get());
+    }
+
+    #[test]
+    fn a_successful_retry_saves_history_copies_and_deletes_the_recording()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = temp_failed_store("retry-success");
+        let app = provider_cleanup_test_app(CleanupMode::Off);
+        let id = store.keep(
+            &speech_wav()?,
+            &super::FailedAudioMeta::default(),
+            1_800_000_000_000,
+        )?;
+        let copied = std::cell::RefCell::new(Vec::new());
+        let outcome = app.finish_failed_audio_retry(&store, &id, "ship the fix today", |text| {
+            copied.borrow_mut().push(text.to_owned());
+            Ok(())
+        })?;
+        assert!(outcome.copied);
+        // The local replacement rule (ship -> send) ran: this is the normal
+        // cleanup path, not the raw transcript.
+        assert_eq!(copied.borrow().as_slice(), ["send the fix today"]);
+        assert!(
+            store.list().is_empty(),
+            "the retried recording must be deleted"
+        );
+        let history = app.history_entries()?;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].text, "send the fix today");
+        assert_eq!(history[0].raw, "ship the fix today");
+        remove_temp_failed_store(&store);
+        Ok(())
+    }
+
+    #[test]
+    fn a_retry_whose_copy_fails_still_saves_and_deletes() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let store = temp_failed_store("retry-copy-fails");
+        let app = provider_cleanup_test_app(CleanupMode::Off);
+        let id = store.keep(
+            &speech_wav()?,
+            &super::FailedAudioMeta::default(),
+            1_800_000_000_000,
+        )?;
+        let outcome = app.finish_failed_audio_retry(&store, &id, "hello there", |_| {
+            Err(AppError::Clipboard(String::from("busy")))
+        })?;
+        assert!(!outcome.copied);
+        assert!(store.list().is_empty());
+        assert_eq!(app.history_entries()?.len(), 1);
+        remove_temp_failed_store(&store);
+        Ok(())
+    }
+
+    #[test]
+    fn a_retry_of_a_missing_recording_changes_nothing() -> Result<(), Box<dyn std::error::Error>> {
+        let store = temp_failed_store("retry-missing");
+        let app = provider_cleanup_test_app(CleanupMode::Off);
+        let kept = store.keep(
+            &speech_wav()?,
+            &super::FailedAudioMeta::default(),
+            1_800_000_000_000,
+        )?;
+        let result = app.retry_failed_audio_in(&store, "1700000000000", |_| Ok(()));
+        assert!(result.is_err());
+        assert_eq!(store.list().len(), 1);
+        assert_eq!(store.list()[0].id, kept);
+        assert!(app.history_entries()?.is_empty());
+        remove_temp_failed_store(&store);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_pipeline_audio_is_kept_once_with_its_reason() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let store = temp_failed_store("in-flight");
+        let app = plain_test_app();
+        let guard = app.register_in_flight_audio(pending(7)?)?;
+        let id = app.keep_in_flight_audio_in(&store, 7, super::EMPTY_TRANSCRIPT_REASON);
+        assert!(id.is_some());
+        // A quit racing the failure finds nothing left to write.
+        assert_eq!(app.keep_audio_for_quit_in(&store), 0);
+        assert!(app.keep_in_flight_audio_in(&store, 7, "again").is_none());
+        let listed = store.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0].meta.reason.as_deref(),
+            Some(super::EMPTY_TRANSCRIPT_REASON)
+        );
+        assert_eq!(
+            listed[0].meta.target_bundle_id.as_deref(),
+            Some("com.apple.Notes")
+        );
+        assert_eq!(listed[0].meta.language.as_deref(), Some("en-US"));
+        drop(guard);
+        assert!(app.lock_state()?.in_flight_audio.is_empty());
+        remove_temp_failed_store(&store);
+        Ok(())
+    }
+
+    #[test]
+    fn a_pipeline_that_succeeds_leaves_nothing_behind() -> Result<(), Box<dyn std::error::Error>> {
+        let store = temp_failed_store("in-flight-success");
+        let app = plain_test_app();
+        {
+            let _guard = app.register_in_flight_audio(pending(3)?)?;
+            let _other = app.register_in_flight_audio(pending(4)?)?;
+            assert_eq!(app.lock_state()?.in_flight_audio.len(), 2);
+        }
+        assert!(app.lock_state()?.in_flight_audio.is_empty());
+        assert_eq!(app.keep_audio_for_quit_in(&store), 0);
+        assert!(store.list().is_empty());
+        remove_temp_failed_store(&store);
+        Ok(())
+    }
+
+    #[test]
+    fn quitting_mid_transcription_keeps_the_audio() -> Result<(), Box<dyn std::error::Error>> {
+        let store = temp_failed_store("quit");
+        let app = plain_test_app();
+        let _first = app.register_in_flight_audio(pending(1)?)?;
+        let _second = app.register_in_flight_audio(pending(2)?)?;
+        assert_eq!(app.keep_audio_for_quit_in(&store), 2);
+        let listed = store.list();
+        assert_eq!(listed.len(), 2);
+        assert!(
+            listed
+                .iter()
+                .all(|item| item.meta.reason.as_deref() == Some(super::QUIT_TRANSCRIBING_REASON))
+        );
+        remove_temp_failed_store(&store);
+        Ok(())
+    }
+
+    #[test]
+    fn taps_and_silence_are_never_kept() {
+        let speech = vec![250_i16; 16_000];
+        let silence = vec![0_i16; 32_000];
+        // A tap shorter than the minimum recording is an abandoned dictation.
+        assert!(
+            super::quit_recording_audio(&speech, 16_000, std::time::Duration::from_millis(400))
+                .is_none()
+        );
+        // Silence has nothing to retry.
+        assert!(
+            super::quit_recording_audio(&silence, 16_000, std::time::Duration::from_secs(2))
+                .is_none()
+        );
+        assert!(
+            super::quit_recording_audio(&speech, 16_000, std::time::Duration::from_secs(1))
+                .is_some()
+        );
+        assert!(!super::audio_worth_keeping(
+            std::time::Duration::from_millis(999),
+            speech_stats(&speech, 16_000)
+        ));
+        assert!(!super::audio_worth_keeping(
+            std::time::Duration::from_secs(5),
+            speech_stats(&silence, 16_000)
+        ));
+    }
+
+    #[test]
+    fn failure_reasons_never_carry_raw_error_text() {
+        let status = AppError::TranscriptionStatus {
+            status: 502,
+            message: String::from("upstream https://example.invalid/secret"),
+        };
+        assert_eq!(
+            super::failure_reason(&status),
+            "The speech service returned an error."
+        );
+        assert_eq!(
+            super::failure_reason(&AppError::RateLimited),
+            "The speech service was rate limited."
+        );
+        assert_eq!(
+            super::failure_reason(&AppError::Transcription(String::from("x"))),
+            "Transcription failed."
+        );
+    }
+
+    #[test]
+    fn audio_duration_is_derived_from_samples() {
+        assert_eq!(super::audio_duration_ms(48_000, 48_000), 1_000);
+        assert_eq!(super::audio_duration_ms(24_000, 16_000), 1_500);
+        assert_eq!(super::audio_duration_ms(10, 0), 0);
+    }
+
+    #[test]
+    fn failed_audio_actions_require_a_valid_id() -> Result<(), Box<dyn std::error::Error>> {
+        let raw = |line: &str| {
+            super::parse_dashboard_request_line(line).ok_or("request line did not parse")
+        };
+        let retry = raw(
+            r#"{"type":"dashboard_action","action":"retry_failed_audio","id":"1800000000000"}"#,
+        )?;
+        assert_eq!(
+            typed_dashboard_action(&retry, &[]),
+            Ok(DashboardAction::RetryFailedAudio(String::from(
+                "1800000000000"
+            )))
+        );
+        let delete = raw(
+            r#"{"type":"dashboard_action","action":"delete_failed_audio","id":"1800000000000-2"}"#,
+        )?;
+        assert_eq!(
+            typed_dashboard_action(&delete, &[]),
+            Ok(DashboardAction::DeleteFailedAudio(String::from(
+                "1800000000000-2"
+            )))
+        );
+        for bad in [
+            r#"{"type":"dashboard_action","action":"retry_failed_audio"}"#,
+            r#"{"type":"dashboard_action","action":"retry_failed_audio","id":"../../env"}"#,
+            r#"{"type":"dashboard_action","action":"delete_failed_audio","id":""}"#,
+        ] {
+            assert!(
+                typed_dashboard_action(&raw(bad)?, &[]).is_err(),
+                "{bad} must be rejected"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delete_waits_for_a_running_retry() -> Result<(), Box<dyn std::error::Error>> {
+        let store = temp_failed_store("delete");
+        let app = plain_test_app();
+        let id = store.keep(
+            &speech_wav()?,
+            &super::FailedAudioMeta::default(),
+            1_800_000_000_000,
+        )?;
+        let _claimed = app.lock_state()?.retrying_audio.insert(id.clone());
+        let listed = super::dashboard_failed_audio(&app, &store, true);
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].retrying);
+        let refused = super::delete_failed_audio(&app, &store, &id);
+        assert_eq!(refused["ok"], false);
+        assert_eq!(refused["scope"], "failed_audio");
+        assert_eq!(store.list().len(), 1);
+        let _released = app.lock_state()?.retrying_audio.remove(&id);
+        let deleted = super::delete_failed_audio(&app, &store, &id);
+        assert_eq!(deleted["ok"], true);
+        assert!(store.list().is_empty());
+        let again = super::delete_failed_audio(&app, &store, &id);
+        assert_eq!(again["ok"], false);
+        remove_temp_failed_store(&store);
+        Ok(())
+    }
+
+    #[test]
+    fn the_dashboard_lists_nothing_when_keeping_is_off() -> Result<(), Box<dyn std::error::Error>> {
+        let store = temp_failed_store("dashboard-off");
+        let app = plain_test_app();
+        let _id = store.keep(
+            &speech_wav()?,
+            &super::FailedAudioMeta::default(),
+            1_800_000_000_000,
+        )?;
+        assert_eq!(super::dashboard_failed_audio(&app, &store, true).len(), 1);
+        assert!(super::dashboard_failed_audio(&app, &store, false).is_empty());
+        remove_temp_failed_store(&store);
         Ok(())
     }
 }

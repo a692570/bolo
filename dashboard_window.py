@@ -22,6 +22,7 @@ stats use monospaced tabular digits; body stays 13pt; metadata 11/12.
 """
 
 import json
+import re
 import statistics
 import sys
 import time
@@ -66,7 +67,12 @@ KNOWN_HOTKEYS = (
     "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10",
     "f11", "f12", "f13", "f14", "f15", "f16", "f17", "f18", "f19",
 )
-ACTIONS = ("refresh", "save_settings", "restart", "open_setup", "open_learned", "open_prompts")
+ACTIONS = ("refresh", "save_settings", "restart", "open_setup", "open_learned", "open_prompts",
+           "retry_failed_audio", "delete_failed_audio")
+# Kept failed recordings are named by the runtime with a millisecond stamp
+# and an optional duplicate counter; nothing else is ever sent back.
+FAILED_AUDIO_ACTIONS = ("retry_failed_audio", "delete_failed_audio")
+FAILED_AUDIO_ID = re.compile(r"^[0-9]{1,20}(-[0-9]{1,4})?$")
 
 # Mutable module state: the window renderer stores its refs here so the
 # single AppKit controller can reach them from any action callback.
@@ -161,6 +167,7 @@ def validate_dashboard(value):
             }
         )
     out["history"] = history
+    out["failed_audio"] = failed_audio_rows(value.get("failed_audio"))
     out["diagnostics"] = latency_rows(value.get("diagnostics"))
     out["saved_dictations"] = count("saved_dictations")
     out["saved_words"] = count("saved_words")
@@ -189,6 +196,46 @@ OUTCOMES = {"inserted": "Inserted", "inserted_local": "Inserted",
 BACKGROUND = {"off": "Not run", "pending": "Running", "updated": "History updated",
               "unchanged": "Unchanged", "rejected": "Edit rejected",
               "failed": "Failed", "unavailable": "Unavailable", "superseded": "History changed"}
+
+
+def failed_audio_rows(raw):
+    """Kept failed recordings, newest first, with only the contract fields.
+
+    Rows without a valid id are dropped: the id is the only thing the
+    window ever sends back, so it must be one the runtime could have made.
+    """
+    rows = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        recording_id = item.get("id")
+        if not isinstance(recording_id, str) or not FAILED_AUDIO_ID.match(recording_id):
+            continue
+        created = item.get("created_at_ms")
+        duration = item.get("duration_ms")
+        reason = item.get("reason")
+        rows.append(
+            {
+                "id": recording_id,
+                "created_at_ms": created
+                if isinstance(created, int) and not isinstance(created, bool)
+                else 0,
+                "duration_ms": duration
+                if isinstance(duration, int) and not isinstance(duration, bool) and duration >= 0
+                else 0,
+                "reason": reason if isinstance(reason, str) and reason else None,
+                "retrying": item.get("retrying") is True,
+            }
+        )
+    return rows
+
+
+def duration_label(ms):
+    """A recording length as m:ss, the way audio players show it."""
+    if not isinstance(ms, int) or isinstance(ms, bool) or ms < 0:
+        ms = 0
+    seconds = (ms + 500) // 1000
+    return "{0}:{1:02d}".format(seconds // 60, seconds % 60)
 
 
 def latency_rows(raw):
@@ -350,16 +397,22 @@ def _recorded_label(dashboard):
     return "{0}m".format(minutes)
 
 
-def build_action(action, hotkey=None, microphone=None, cleanup_mode=None):
+def build_action(action, hotkey=None, microphone=None, cleanup_mode=None,
+                 recording_id=None):
     """One contract request object, or None when values fail validation.
 
-    save_settings carries all three values; every other action carries
-    none. Settings values are validated here, before anything is ever
-    emitted to the runtime.
+    save_settings carries all three values; the failed-recording actions
+    carry the recording id; every other action carries none. Values are
+    validated here, before anything is ever emitted to the runtime.
     """
     if action not in ACTIONS:
         return None
     request = {"type": "dashboard_action", "action": action}
+    if action in FAILED_AUDIO_ACTIONS:
+        if not isinstance(recording_id, str) or not FAILED_AUDIO_ID.match(recording_id):
+            return None
+        request["id"] = recording_id
+        return request
     if action == "save_settings":
         if not isinstance(hotkey, str) or not hotkey:
             return None
@@ -645,6 +698,15 @@ def apply_dashboard_update(refs, value):
     selected = refs.get("selected_index")
     if selected is not None and not 0 <= selected < len(dashboard["history"]):
         refs["selected_index"] = 0 if dashboard["history"] else None
+    failed_id = refs.get("selected_failed_id")
+    if failed_id is not None and not any(
+        row["id"] == failed_id for row in dashboard["failed_audio"]
+    ):
+        # The recording was retried or deleted: fall back to the newest
+        # dictation, which is where a successful retry lands.
+        refs["selected_failed_id"] = None
+        refs["selected_index"] = 0 if dashboard["history"] else None
+        refs["failed_status"] = None
     render_body(refs)
     return True
 
@@ -654,6 +716,19 @@ def apply_dashboard_action_reply(refs, reply):
     if not isinstance(reply, dict) or reply.get("type") != "dashboard_action_reply":
         return False
     ok = bool(reply.get("ok"))
+    if reply.get("scope") == "failed_audio":
+        # Retry and Delete answers belong to the Dictations page; they
+        # never touch the Settings status or the pending restart.
+        message = reply.get("message")
+        if not isinstance(message, str) or not message:
+            message = "Done." if ok else "That did not work."
+        refs["failed_status"] = {"text": message, "ok": ok}
+        dashboard = reply.get("dashboard")
+        if isinstance(dashboard, dict):
+            apply_dashboard_update(refs, dashboard)
+        else:
+            render_body(refs)
+        return True
     restart_needed = reply.get("restart_needed")
     # A reply without restart_needed carries no verdict on the pending
     # restart: keep whatever flag is already showing (None means no
@@ -821,6 +896,7 @@ def _controller_class_cached(NSObject):
                 if doc is not None:
                     refs["list_scroll_offset"] = scroll.contentView().bounds().origin.y
             refs["selected_index"] = index
+            refs["selected_failed_id"] = None
             render_body(refs)
 
         def recentDictation_(self, sender):
@@ -834,10 +910,51 @@ def _controller_class_cached(NSObject):
             if not 0 <= index < len(history):
                 return
             refs["selected_index"] = index
+            refs["selected_failed_id"] = None
             refs.pop("list_scroll_offset", None)
             refs["tab"] = "dictations"
             restyle_nav(refs)
             render_body(refs)
+
+        def _failed_row(self, sender):
+            refs = self._refs()
+            try:
+                index = int(sender.tag()) if sender is not None else 0
+            except (TypeError, ValueError):
+                return refs, None
+            rows = (refs.get("dashboard") or {}).get("failed_audio") or []
+            if not 0 <= index < len(rows):
+                return refs, None
+            return refs, rows[index]
+
+        def selectFailed_(self, sender):
+            refs, row = self._failed_row(sender)
+            if row is None:
+                return
+            scroll = refs.get("history_scroll")
+            if scroll is not None:
+                refs["list_scroll_offset"] = scroll.contentView().bounds().origin.y
+            if refs.get("selected_failed_id") != row["id"]:
+                refs["failed_status"] = None
+            refs["selected_failed_id"] = row["id"]
+            render_body(refs)
+
+        def _failed_action(self, sender, action, pending_text):
+            refs, row = self._failed_row(sender)
+            if row is None:
+                return
+            request = build_action(action, recording_id=row["id"])
+            if request is None:
+                return
+            refs["failed_status"] = {"text": pending_text, "ok": None}
+            self._emit_(request)
+            render_body(refs)
+
+        def retryFailed_(self, sender):
+            self._failed_action(sender, "retry_failed_audio", "Retrying.")
+
+        def deleteFailed_(self, sender):
+            self._failed_action(sender, "delete_failed_audio", "Deleting.")
 
         def toggleRaw_(self, sender):
             refs = self._refs()
@@ -1770,7 +1887,9 @@ def _small_font():
 
 def _render_dictations(refs, body, controller):
     """Master-detail on one surface: a scrolling list beside the full
-    transcript, a hairline between them, Copy and Raw in the toolbar."""
+    transcript, a hairline between them, Copy and Raw in the toolbar.
+    Kept recordings that were never transcribed lead the list, and their
+    detail offers Retry and Delete instead of a transcript."""
     import app_window
 
     from AppKit import NSMakeRect, NSScrollView
@@ -1779,6 +1898,7 @@ def _render_dictations(refs, body, controller):
     dark = refs["dark"]
     dashboard = refs["dashboard"]
     history = dashboard["history"]
+    failed = dashboard.get("failed_audio") or []
     height = body.bounds().size.height or HEIGHT
     x = MARGIN
     w = INNER_W
@@ -1791,7 +1911,7 @@ def _render_dictations(refs, body, controller):
     list_y = 64
     list_h = height - list_y - 24
 
-    if not history:
+    if not history and not failed:
         # A composed, centered empty state: the voice accent, one
         # headline, and the real instruction for the first dictation.
         WaveformView = _dashboard_classes_cached()[1]
@@ -1819,15 +1939,21 @@ def _render_dictations(refs, body, controller):
 
     detail_x = x + list_width + 28
     detail_w = x + w - detail_x
+    failed_ids = [row["id"] for row in failed]
+    selected_failed = refs.get("selected_failed_id")
+    if selected_failed not in failed_ids:
+        selected_failed = None
+    if selected_failed is None and not history:
+        selected_failed = failed_ids[0]
+    refs["selected_failed_id"] = selected_failed
     selected = refs.get("selected_index")
-    if selected is None or not 0 <= selected < len(history):
+    if history and (selected is None or not 0 <= selected < len(history)):
         selected = 0
         refs["selected_index"] = 0
-    entry = history[selected]
 
-    # A real scroll view so every history entry stays reachable even when
-    # ten rows exceed the visible height. Rows sit straight on the
-    # canvas, separated by hairlines, no box around them.
+    # A real scroll view so every entry stays reachable even when the
+    # rows exceed the visible height. Rows sit straight on the canvas,
+    # separated by hairlines, no box around them.
     scroll = NSScrollView.alloc().initWithFrame_(
         NSMakeRect(list_x, list_y, list_width, list_h)
     )
@@ -1838,17 +1964,17 @@ def _render_dictations(refs, body, controller):
 
     FlippedView = app_window._APPKIT_CLASSES[0]
     doc = FlippedView.alloc().initWithFrame_(
-        NSMakeRect(0, 0, list_width, len(history) * HOME_ROW_H)
+        NSMakeRect(0, 0, list_width, (len(failed) + len(history)) * HOME_ROW_H)
     )
     scroll.setDocumentView_(doc)
     for index, item in enumerate(history):
-        row_top = index * HOME_ROW_H
-        is_selected = index == selected
+        row_top = (len(failed) + index) * HOME_ROW_H
+        is_selected = selected_failed is None and index == selected
         row = FlippedView.alloc().initWithFrame_(
             NSMakeRect(0, row_top, list_width, HOME_ROW_H)
         )
         doc.addSubview_(row)
-        if index:
+        if index or failed:
             _hairline(row, (16, 0, list_width - 32, 1), dark)
         if is_selected:
             # Selection reads as a clay leading bar plus medium-weight
@@ -1869,38 +1995,75 @@ def _render_dictations(refs, body, controller):
             controller, refs, row, "selectDictation:",
             0, 0, list_width, HOME_ROW_H, tag=index,
         )
+    # Failed rows come after the history rows in the view tree (tests
+    # and accessibility read history rows first) but sit above them.
+    for index, item in enumerate(failed):
+        row_top = index * HOME_ROW_H
+        is_selected = item["id"] == selected_failed
+        row = FlippedView.alloc().initWithFrame_(
+            NSMakeRect(0, row_top, list_width, HOME_ROW_H)
+        )
+        doc.addSubview_(row)
+        if index:
+            _hairline(row, (16, 0, list_width - 32, 1), dark)
+        if is_selected:
+            _accent_bar(row, (0, 10, 3, 42), pal["accent"])
+        _label(
+            row, timestamp_label(item["created_at_ms"]),
+            (14, 10, list_width - 26, 14), _small_font(), pal["muted"],
+        )
+        _label(
+            row, "Not transcribed · {0}".format(duration_label(item["duration_ms"])),
+            (14, 30, list_width - 26, 18),
+            _body_font(BODY_SIZE, medium=is_selected), pal["error"],
+            truncate=True,
+        )
+        _overlay_button(
+            controller, refs, row, "selectFailed:",
+            0, 0, list_width, HOME_ROW_H, tag=index,
+        )
 
     # The hairline seam between the list and the detail column.
     _hairline(body, (list_x + list_width + 12, list_y, 1, list_h), dark)
 
-    # Detail toolbar: real metadata left, the quiet actions right. The
-    # cluster sits on the first list row's timestamp line so the two
-    # columns share one optical top line.
-    meta = "{0} · {1} words".format(
-        timestamp_label(entry["created_at_ms"]), len(entry["text"].split())
-    )
-    if entry["edited_after_insert"]:
-        meta += " · edited"
-    _label(
-        body, meta, (detail_x, list_y + 9, 240, 16),
-        _small_font(), pal["muted"], truncate=True,
-    )
-    _text_button(
-        controller, refs, body,
-        "Show raw" if not refs.get("show_raw") else "Show clean",
-        detail_x + detail_w - 136, list_y + 4, 92, 24, "toggleRaw:", size=12,
-    )
-    _copy_cluster(
-        controller, refs, body, detail_x + detail_w - 30, list_y + 3,
-        "copyText:", tag=selected, color=pal["text"],
-    )
-    shown = entry["raw"] if refs.get("show_raw") else entry["text"]
-    detail_scroll, _ = _text_view(
-        body, shown,
-        (detail_x, list_y + 36, detail_w, list_h - 36),
-        _body_font(BODY_SIZE), pal["text"], dark,
-    )
-    refs["detail_scroll"] = detail_scroll
+    if selected_failed is not None:
+        failed_index = failed_ids.index(selected_failed)
+        _render_failed_detail(
+            refs, body, controller, failed[failed_index], failed_index,
+            detail_x, detail_w, list_y,
+        )
+        selected_row = failed_index
+    else:
+        entry = history[selected]
+        # Detail toolbar: real metadata left, the quiet actions right. The
+        # cluster sits on the first list row's timestamp line so the two
+        # columns share one optical top line.
+        meta = "{0} · {1} words".format(
+            timestamp_label(entry["created_at_ms"]), len(entry["text"].split())
+        )
+        if entry["edited_after_insert"]:
+            meta += " · edited"
+        _label(
+            body, meta, (detail_x, list_y + 9, 240, 16),
+            _small_font(), pal["muted"], truncate=True,
+        )
+        _text_button(
+            controller, refs, body,
+            "Show raw" if not refs.get("show_raw") else "Show clean",
+            detail_x + detail_w - 136, list_y + 4, 92, 24, "toggleRaw:", size=12,
+        )
+        _copy_cluster(
+            controller, refs, body, detail_x + detail_w - 30, list_y + 3,
+            "copyText:", tag=selected, color=pal["text"],
+        )
+        shown = entry["raw"] if refs.get("show_raw") else entry["text"]
+        detail_scroll, _ = _text_view(
+            body, shown,
+            (detail_x, list_y + 36, detail_w, list_h - 36),
+            _body_font(BODY_SIZE), pal["text"], dark,
+        )
+        refs["detail_scroll"] = detail_scroll
+        selected_row = len(failed) + selected
     refs["history_scroll"] = scroll
     # Keep the selected row visible: a full re-render recreates the
     # scroll view, so restore the scroll offset the selection was at and
@@ -1908,12 +2071,66 @@ def _render_dictations(refs, body, controller):
     previous = refs.get("list_scroll_offset")
     if previous is not None:
         doc.scrollPoint_((0.0, previous))
-    row_top = selected * HOME_ROW_H
+    row_top = selected_row * HOME_ROW_H
     row_bottom = row_top + HOME_ROW_H
     visible_top = scroll.contentView().bounds().origin.y
     visible_bottom = visible_top + scroll.contentView().bounds().size.height
     if row_top < visible_top or row_bottom > visible_bottom:
         doc.scrollPoint_((0.0, max(0.0, row_top - 8)))
+
+
+def _render_failed_detail(refs, body, controller, row, index, detail_x,
+                          detail_w, top):
+    """The detail column for a kept recording: when, how long, why it
+    failed, and Retry and Delete. A retry never pastes."""
+    from AppKit import NSFont
+
+    pal = refs["palette"]()
+    _label(
+        body,
+        "{0} · {1} recording".format(
+            timestamp_label(row["created_at_ms"]), duration_label(row["duration_ms"])
+        ),
+        (detail_x, top + 9, detail_w, 16), _small_font(), pal["muted"], truncate=True,
+    )
+    _label(
+        body, "Not transcribed", (detail_x, top + 36, detail_w, 22),
+        _body_font(15, medium=True), pal["text"],
+    )
+    reason = row["reason"] or "Bolo could not transcribe this dictation and kept its audio."
+    refs["failed_reason_label"] = _label(
+        body, reason, (detail_x, top + 64, detail_w, 36),
+        _body_font(BODY_SIZE), pal["muted"], wrap=True,
+    )
+    _label(
+        body,
+        "Retry transcribes this audio with your current speech settings, saves "
+        "the text here and copies it to the clipboard. Nothing is pasted.",
+        (detail_x, top + 106, detail_w, 58),
+        _body_font(BODY_SIZE), pal["text"], wrap=True,
+    )
+    button_y = top + 172
+    retrying = row["retrying"]
+    retry = _filled_button(
+        controller, refs, body, "Retrying…" if retrying else "Retry",
+        detail_x, button_y, 104, 30, "retryFailed:",
+    )
+    retry.setTag_(index)
+    retry.setEnabled_(not retrying)
+    delete = _text_button(
+        controller, refs, body, "Delete", detail_x + 120, button_y + 3, 70, 24,
+        "deleteFailed:", tag=index,
+    )
+    delete.setEnabled_(not retrying)
+    refs["failed_retry_button"] = retry
+    refs["failed_delete_button"] = delete
+    # The disabled "Retrying…" button already says what is happening.
+    status = {} if retrying else (refs.get("failed_status") or {})
+    color = {True: pal["success"], False: pal["error"]}.get(status.get("ok"), pal["muted"])
+    refs["failed_status_label"] = _label(
+        body, status.get("text") or "", (detail_x, button_y + 44, detail_w, 36),
+        NSFont.systemFontOfSize_(12), color, wrap=True,
+    )
 
 
 def _render_diagnostics(refs, body, controller):

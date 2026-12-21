@@ -100,7 +100,25 @@ TEN_HISTORY = HISTORY + [
 ]
 
 
-def fixture(history=None, accessibility="ok"):
+FAILED = [
+    {
+        "id": str(TS[0] + 60000),
+        "created_at_ms": TS[0] + 60000,
+        "duration_ms": 14200,
+        "reason": "Bolo could not reach the speech service.",
+        "retrying": False,
+    },
+    {
+        "id": str(TS[2] + 60000),
+        "created_at_ms": TS[2] + 60000,
+        "duration_ms": 6800,
+        "reason": "No transcript came back from speech recognition.",
+        "retrying": False,
+    },
+]
+
+
+def fixture(history=None, accessibility="ok", failed_audio=None):
     """Explicitly synthetic dashboard payload; nothing here is real data."""
     empty = not (history if history is not None else HISTORY)
     return {
@@ -128,6 +146,7 @@ def fixture(history=None, accessibility="ok"):
             "saved_words": sum(len(item["text"].split()) for item in (HISTORY if history is None else history)),
             "learned_words_count": 0 if empty else 4,
             "history": HISTORY if history is None else history,
+            "failed_audio": failed_audio or [],
         },
     }
 
@@ -142,6 +161,12 @@ def shots():
         ("dictations-long", fixture(history=HISTORY), "dictations", False),
         ("dictations-long-bottom", fixture(history=HISTORY), "dictations", False),
         ("dictations-ten", fixture(history=TEN_HISTORY), "dictations", False),
+        ("dictations-failed", fixture(failed_audio=FAILED), "dictations", False),
+        ("dictations-failed-retrying",
+         fixture(failed_audio=[dict(FAILED[0], retrying=True)] + FAILED[1:]),
+         "dictations", False),
+        ("dictations-failed-only", fixture(history=[], failed_audio=FAILED[1:]),
+         "dictations", False),
         ("settings", fixture(), "settings", False),
     ]
 
@@ -163,6 +188,13 @@ def main():
                 # the raw variant for contrast.
                 refs["selected_index"] = 2
                 refs["show_raw"] = True
+                dashboard_window.select_tab(refs, tab)
+            if name in ("dictations-failed", "dictations-failed-retrying"):
+                # Select the newest kept recording so the shot shows its
+                # reason and the Retry and Delete actions.
+                refs["selected_failed_id"] = FAILED[0]["id"]
+                if name.endswith("retrying"):
+                    refs["failed_status"] = {"text": "Retrying.", "ok": None}
                 dashboard_window.select_tab(refs, tab)
             if name == "dictations-long-bottom":
                 from Foundation import NSMakeRange
