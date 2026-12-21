@@ -469,7 +469,7 @@ Bolo is a free open source alternative with similar push-to-talk mechanics. Both
 
 Cloud dictation sends audio to your configured transcription service. Bolo stores the ten most recent transcripts in `~/.bolo/transcripts.json`.
 
-Bolo keeps the audio of a failed dictation by default, so you can retry it from Dictations. A dictation counts as failed when streaming, the offline tier and cloud batch all come back without a transcript. Quitting Bolo from the menu while a dictation is recording or transcribing keeps that audio too. Taps shorter than a second and recordings with no speech are never kept.
+Bolo keeps the audio of a failed dictation by default, so you can retry it from Dictations. A dictation counts as failed when streaming, the offline tier and cloud batch all come back without a transcript. If a dictation is still recording or transcribing when you choose Quit Bolo, or when Check for Updates installs an update and restarts Bolo, its audio is kept too. Taps shorter than a second and recordings with no speech are never kept.
 
 Kept audio lives in `~/.bolo/failed-audio` as WAV files. The folder is readable only by your macOS account and is excluded from Time Machine backups. At launch and after each new failure, Bolo deletes recordings older than 7 days, then the oldest ones beyond 20 recordings or 1 GB in total. The recording that just failed is never the one deleted. A recording is also deleted once its retry succeeds. Each recording has a small JSON file with its time, length, language hint, the bundle ID of the app you were dictating into and the failure reason. There is no transcript in it, because none exists.
 

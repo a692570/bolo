@@ -8464,6 +8464,7 @@ fn check_for_updates_from_menu(app: &Arc<App>) {
         return;
     }
     let root_dir = app.config.root_dir.clone();
+    let updater_app = Arc::clone(app);
     show_notification("Bolo Update", "Checking for updates.");
     let join_handle = std::thread::Builder::new()
         .name(String::from("bolo-updater"))
@@ -8472,6 +8473,9 @@ fn check_for_updates_from_menu(app: &Arc<App>) {
                 info!("Bolo update installed, restarting runtime");
                 show_notification("Bolo Updated", "Restarting Bolo now.");
                 std::thread::sleep(Duration::from_millis(300));
+                // The restart is a quit as far as a dictation in progress
+                // is concerned, so its audio is kept the same way.
+                updater_app.keep_audio_for_quit();
                 exit_runtime(UPDATE_RESTART_EXIT_CODE);
             }
             Ok(UpdateOutcome::Current) => {
