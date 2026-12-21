@@ -18,6 +18,7 @@ use std::env;
 use std::fs::{self, File};
 use std::future::Future;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::ops::Range;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -176,7 +177,13 @@ const RETRY_BUDGET_SHARE: f32 = 0.9;
 /// with room for the fastest single word.
 const EMPTY_RETRY_MIN_DURATION_MS: u64 = 1_200;
 const UPDATE_RESTART_EXIT_CODE: i32 = 42;
+/// How long after a paste the first edit still marks the history entry as
+/// edited for the quality telemetry.
 const POST_INSERT_EDIT_MAX: Duration = Duration::from_secs(15);
+/// How long after a paste the edit-learning watch stays armed. Fixing a
+/// name often means reading the paste back first, so learning watches twice
+/// as long as the quality telemetry does.
+const EDIT_LEARNING_WINDOW: Duration = Duration::from_secs(30);
 const POST_INSERT_OVERLAY_HOLD: Duration = Duration::from_millis(300);
 /// Quiet time after the last backspace before the edit-learning capture reads
 /// the caret context once, so a burst of consecutive backspaces collapses
@@ -184,7 +191,7 @@ const POST_INSERT_OVERLAY_HOLD: Duration = Duration::from_millis(300);
 const EDIT_LEARNING_QUIET: Duration = Duration::from_millis(1_500);
 /// Poll cadence of the caret-context probe the edit-learning watcher runs
 /// when the hotkey helper's key events are unavailable (no Input Monitoring
-/// grant). Each dictation's 15-second observation window gets at most six
+/// grant). Each dictation's 30-second observation window gets at most twelve
 /// probes; each probe is one accessibility read.
 const EDIT_LEARNING_PROBE_INTERVAL: Duration = Duration::from_millis(2_500);
 /// Cap on learned corrections persisted in `~/.bolo/learned_vocabulary.json`.
@@ -469,7 +476,7 @@ impl PostInsertWatch {
 }
 
 /// One armed edit-learning observation: the text Bolo just pasted, held for
-/// `POST_INSERT_EDIT_MAX` so a user correction right after the paste can be
+/// `EDIT_LEARNING_WINDOW` so a user correction right after the paste can be
 /// diffed against the caret context and learned. A newer dictation replaces
 /// the observation; Cmd+A cancels it.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -3770,7 +3777,7 @@ impl App {
                             // wins whenever the helper's key events do
                             // arrive.
                             let app = Arc::clone(self);
-                            let expiry = Instant::now() + POST_INSERT_EDIT_MAX;
+                            let expiry = Instant::now() + EDIT_LEARNING_WINDOW;
                             if let Err(error) = std::thread::Builder::new()
                                 .name(String::from("bolo-edit-learning-poll"))
                                 .spawn(move || app.run_edit_learning_capture(expiry))
@@ -3914,7 +3921,7 @@ impl App {
             // misheard-word correction when the text diverges, and are
             // pid-gated to the popup by the stamp above.
             let app = Arc::clone(self);
-            let expiry = Instant::now() + POST_INSERT_EDIT_MAX;
+            let expiry = Instant::now() + EDIT_LEARNING_WINDOW;
             if let Err(error) = std::thread::Builder::new()
                 .name(String::from("bolo-edit-learning-poll"))
                 .spawn(move || app.run_edit_learning_capture(expiry))
@@ -5751,7 +5758,7 @@ impl App {
             }
             let mut clear_learning = false;
             if let Some(learning) = state.edit_learning.as_mut() {
-                if learning.inserted_at.elapsed() > POST_INSERT_EDIT_MAX || action == "cmd_a" {
+                if learning.inserted_at.elapsed() > EDIT_LEARNING_WINDOW || action == "cmd_a" {
                     // The observation window is over, or the user retyped a
                     // whole selection, which is too noisy to learn from.
                     clear_learning = true;
@@ -5794,7 +5801,7 @@ impl App {
     /// arms when its key events are visible, and periodic caret-context
     /// probes that detect the edit without any key-event monitoring, so
     /// learning works on machines without the Input Monitoring grant. Both
-    /// end when the observation expires at `POST_INSERT_EDIT_MAX`; the
+    /// end when the observation expires at `EDIT_LEARNING_WINDOW`; the
     /// `captured` handshake keeps the two paths from double-learning.
     #[expect(
         clippy::too_many_lines,
@@ -5835,7 +5842,7 @@ impl App {
                                 true,
                             )
                         }
-                        None if learning.inserted_at.elapsed() >= POST_INSERT_EDIT_MAX => {
+                        None if learning.inserted_at.elapsed() >= EDIT_LEARNING_WINDOW => {
                             (Tick::Done, true)
                         }
                         None => (Tick::Probe, false),
@@ -13600,8 +13607,10 @@ const LEARNED_CORRECTION_STOPWORDS: &[&str] = &[
 /// A learned pair must be a term-like fix: both sides non-empty, the corrected
 /// side at least three characters and vowel-bearing (ASCII sense; non-Latin
 /// scripts such as Devanagari pass the vowel gate), either side matching no
-/// common word, and the sides more than a case, punctuation, prefix, or
-/// suffix variant of each other.
+/// common word, a multi-word misheard side holding at least one uncommon
+/// word, and the sides more than a punctuation, prefix, or suffix variant of
+/// each other. A case-only pair is kept only when the corrected casing is
+/// distinctive ("posthog" -> "`PostHog`").
 fn is_valid_learned_pair(misheard: &str, corrected: &str) -> bool {
     let misheard = misheard.trim();
     let corrected = corrected.trim();
@@ -13621,14 +13630,45 @@ fn is_valid_learned_pair(misheard: &str, corrected: &str) -> bool {
     if !corrected_has_vowel {
         return false;
     }
-    // Covers the no-op pair too: equal normalized forms are a trivial variant.
-    if is_trivial_word_variant(misheard, corrected) {
+    // Covers the no-op pair too: equal normalized forms are a trivial
+    // variant unless they differ in distinctive casing.
+    if is_trivial_word_variant(misheard, corrected) && !is_distinctive_case_fix(misheard, corrected)
+    {
+        return false;
+    }
+    let misheard_words = word_tokens(misheard);
+    if misheard_words.len() > 1 && misheard_words.iter().all(|word| is_common_word(word)) {
         return false;
     }
     let misheard_key = misheard.to_ascii_lowercase();
     let corrected_key = corrected.to_ascii_lowercase();
     !LEARNED_CORRECTION_STOPWORDS.contains(&misheard_key.as_str())
         && !LEARNED_CORRECTION_STOPWORDS.contains(&corrected_key.as_str())
+}
+
+/// Whether `word` is on either common-word list: the learned-pair stopwords
+/// or the everyday-word blocklist.
+fn is_common_word(word: &str) -> bool {
+    let key = word.trim().to_ascii_lowercase();
+    LEARNED_CORRECTION_STOPWORDS.contains(&key.as_str())
+        || CORRECTION_BLOCKLIST.contains(&key.as_str())
+}
+
+/// Whether `text` carries casing a dictation would not produce on its own:
+/// an uppercase letter after the first character of a word, as in `PostHog`,
+/// `iPhone` or `OpenAI`. Title case ("Open Chamber") is not distinctive.
+fn has_distinctive_casing(text: &str) -> bool {
+    word_tokens(text)
+        .iter()
+        .any(|word| word.chars().skip(1).any(char::is_uppercase))
+}
+
+/// A case-only fix worth keeping: the two sides are the same words, the
+/// strings differ, and the corrected side has distinctive casing.
+fn is_distinctive_case_fix(misheard: &str, corrected: &str) -> bool {
+    misheard.trim() != corrected.trim()
+        && normalize_for_matching(misheard) == normalize_for_matching(corrected)
+        && has_distinctive_casing(corrected)
 }
 
 /// Upsert one correction. The same misheard->corrected pair bumps the count; a
@@ -13779,13 +13819,17 @@ fn word_tokens(text: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Whether `word` occurs in `text` as a standalone, case-sensitive word. This
-/// is the "the user typed it" proof for the replacement.
-fn contains_word_verbatim(text: &str, word: &str) -> bool {
-    !word.is_empty()
-        && word_pieces(text)
-            .into_iter()
-            .any(|piece| &text[piece.start..piece.end] == word)
+/// Whether `phrase` (one word or several) occurs in `text` as consecutive,
+/// case-sensitive whole words. This is the "the user typed it" proof for the
+/// replacement.
+fn contains_word_verbatim(text: &str, phrase: &str) -> bool {
+    let needle = word_tokens(phrase);
+    if needle.is_empty() {
+        return false;
+    }
+    word_tokens(text)
+        .windows(needle.len())
+        .any(|window| window == needle.as_slice())
 }
 
 // ==== User-editable cleanup prompts ====
@@ -13916,61 +13960,146 @@ fn edit_distance(a: &str, b: &str) -> usize {
     dp[a.len()][b.len()]
 }
 
-/// Word-level LCS alignment (ported from `OpenWhispr`'s `findSubstitutions`,
-/// MIT): case-insensitively match the words the user left alone, then read
-/// each consecutive [orig, nothing] + [nothing, edited] run as one
-/// substitution pair.
-fn find_word_substitutions<'a, 'b>(
-    orig_words: &[&'a str],
-    edited_words: &[&'b str],
-) -> Vec<(&'a str, &'b str)> {
-    let m = orig_words.len();
-    let n = edited_words.len();
-    let mut dp = vec![vec![0usize; n + 1]; m + 1];
-    for i in 1..=m {
-        for j in 1..=n {
-            if orig_words[i - 1].eq_ignore_ascii_case(edited_words[j - 1]) {
-                dp[i][j] = dp[i - 1][j - 1] + 1;
-            } else {
-                dp[i][j] = dp[i - 1][j].max(dp[i][j - 1]);
-            }
-        }
-    }
-    let mut aligned: Vec<(Option<&'a str>, Option<&'b str>)> = Vec::new();
-    let (mut i, mut j) = (m, n);
-    while i > 0 || j > 0 {
-        if i > 0 && j > 0 && orig_words[i - 1].eq_ignore_ascii_case(edited_words[j - 1]) {
-            aligned.push((Some(orig_words[i - 1]), Some(edited_words[j - 1])));
-            i -= 1;
-            j -= 1;
-        } else if j > 0 && (i == 0 || dp[i][j - 1] >= dp[i - 1][j]) {
-            aligned.push((None, Some(edited_words[j - 1])));
-            j -= 1;
-        } else {
-            aligned.push((Some(orig_words[i - 1]), None));
-            i -= 1;
-        }
-    }
-    aligned.reverse();
-    let mut substitutions = Vec::new();
-    for window in aligned.windows(2) {
-        if let ((Some(orig_word), None), (None, Some(edited_word))) = (&window[0], &window[1]) {
-            substitutions.push((*orig_word, *edited_word));
-        }
-    }
-    substitutions
+/// Longest run of words either side of a learned pair may cover. Three words
+/// fit names and product terms ("Prakash Joshi Pax", "hyper frames" ->
+/// "`HyperFrames`"); a longer changed run is a rephrase, not a mishearing.
+const LEARNED_MAX_SPAN_WORDS: usize = 3;
+
+/// A text split into word pieces. Keeping the byte offsets shows what sits
+/// between two words, so a learned span never crosses punctuation.
+#[derive(Debug)]
+struct WordSpans<'a> {
+    text: &'a str,
+    pieces: Vec<WordPiece>,
 }
 
-/// Locate the slice of the caret context that corresponds to the pasted
+impl<'a> WordSpans<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            pieces: word_pieces(text),
+        }
+    }
+
+    const fn len(&self) -> usize {
+        self.pieces.len()
+    }
+
+    fn word(&self, index: usize) -> &'a str {
+        let piece = self.pieces[index];
+        &self.text[piece.start..piece.end]
+    }
+
+    fn words(&self) -> Vec<&'a str> {
+        (0..self.len()).map(|index| self.word(index)).collect()
+    }
+
+    /// Whether only whitespace separates word `index` from word `index + 1`.
+    fn spaced(&self, index: usize) -> bool {
+        self.text[self.pieces[index].end..self.pieces[index + 1].start]
+            .chars()
+            .all(char::is_whitespace)
+    }
+
+    /// The words of `range` joined by single spaces, or `None` when the
+    /// range is empty or punctuation sits between two of its words.
+    fn phrase(&self, range: &Range<usize>) -> Option<String> {
+        if range.is_empty() || (range.start..range.end - 1).any(|index| !self.spaced(index)) {
+            return None;
+        }
+        Some(
+            range
+                .clone()
+                .map(|index| self.word(index))
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    }
+
+    /// Whether word `index` opens a sentence: the first word, or a word
+    /// right after sentence-ending punctuation. Its capital letter says
+    /// nothing about whether it is a name.
+    fn sentence_initial(&self, index: usize) -> bool {
+        index == 0
+            || self.text[..self.pieces[index].start]
+                .trim_end()
+                .ends_with(['.', '!', '?'])
+    }
+}
+
+/// One differing run of the word alignment: the paste words in `heard` were
+/// replaced by the context words in `corrected`. Either side may be empty
+/// (a pure insertion or deletion).
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ChangedRun {
+    heard: Range<usize>,
+    corrected: Range<usize>,
+}
+
+/// Word-level LCS alignment, adapted from `BetterWispr`'s
+/// `CorrectionLearner` (Apache-2.0): match the words the user left alone,
+/// case included, so a casing fix such as "Posthog" -> "`PostHog`" still
+/// shows as a change. Returns the matched `(paste, context)` index pairs and
+/// every maximal run of unmatched words between them, in order.
+fn align_word_runs(heard: &[&str], edited: &[&str]) -> (Vec<(usize, usize)>, Vec<ChangedRun>) {
+    let m = heard.len();
+    let n = edited.len();
+    let mut lcs = vec![vec![0usize; n + 1]; m + 1];
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            lcs[i][j] = if heard[i] == edited[j] {
+                lcs[i + 1][j + 1] + 1
+            } else {
+                lcs[i + 1][j].max(lcs[i][j + 1])
+            };
+        }
+    }
+    let mut matches = Vec::new();
+    let mut runs = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    let (mut run_i, mut run_j) = (0, 0);
+    while i < m || j < n {
+        if heard
+            .get(i)
+            .zip(edited.get(j))
+            .is_some_and(|(left, right)| left == right)
+        {
+            if run_i < i || run_j < j {
+                runs.push(ChangedRun {
+                    heard: run_i..i,
+                    corrected: run_j..j,
+                });
+            }
+            matches.push((i, j));
+            i += 1;
+            j += 1;
+            run_i = i;
+            run_j = j;
+        } else if j < n && (i == m || lcs[i][j + 1] > lcs[i + 1][j]) {
+            j += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if run_i < m || run_j < n {
+        runs.push(ChangedRun {
+            heard: run_i..m,
+            corrected: run_j..n,
+        });
+    }
+    (matches, runs)
+}
+
+/// Locate the words of the caret context that correspond to the pasted
 /// text (ported from `OpenWhispr`'s `findEditedRegion`, MIT, adapted to the
 /// caret-context tail). The paste sits inside the context; when the context
 /// is longer, the window of the paste's own word count with the best
 /// case-insensitive overlap marks the edited region. A window overlapping
-/// less than 30% gives up and leaves the whole context, which the rewrite
-/// guard then rejects.
-fn locate_edited_region<'a>(observed: &[&str], context: &'a [&'a str]) -> &'a [&'a str] {
+/// less than 30% gives up and returns the whole context, which the rewrite
+/// guard then rejects unless the alignment still finds the paste.
+fn locate_edited_region(observed: &[&str], context: &[&str]) -> Range<usize> {
     if context.len() <= observed.len() {
-        return context;
+        return 0..context.len();
     }
     let window = observed.len();
     let mut best_start = 0;
@@ -13988,64 +14117,204 @@ fn locate_edited_region<'a>(observed: &[&str], context: &'a [&'a str]) -> &'a [&
         }
     }
     if best_matches * 10 < window * 3 {
-        return context;
+        return 0..context.len();
     }
-    &context[best_start..best_start + window]
+    best_start..best_start + window
 }
 
-/// Guard one extracted pair: `Ok` learns it, the `Err` reason is the logged
-/// skip cause. Every guard from the single-word era stays (typed verbatim,
-/// minimum length, trivial variant) alongside the two `OpenWhispr` guards
-/// (everyday-word blocklist, phonetic edit distance).
+/// Letters and digits of `text`, lowercased, with spaces and punctuation
+/// removed, so a join ("hyper frames" -> "`HyperFrames`") compares as equal.
+fn compact_letters(text: &str) -> String {
+    normalize_for_matching(text).split_whitespace().collect()
+}
+
+/// Edit distance between the compact letters of two phrases, with the
+/// longer compact length: the normalized distance is `distance / longest`.
+fn compact_distance(heard: &str, corrected: &str) -> (usize, usize) {
+    let heard = compact_letters(heard);
+    let corrected = compact_letters(corrected);
+    let longest = heard.chars().count().max(corrected.chars().count());
+    (edit_distance(&heard, &corrected), longest)
+}
+
+/// Guard one extracted pair of changed words: `Ok` means it looks like a
+/// mishearing, the `Err` reason is the logged skip cause. Ported in spirit
+/// from `OpenWhispr`'s and `BetterWispr`'s correction learners: typed
+/// verbatim, minimum length, case-only and trivial variants, common words
+/// on either side, and the phonetic edit distance.
 fn checked_correction_pair(
-    old_word: &str,
-    new_word: &str,
+    heard: &str,
+    corrected: &str,
     context_tail: &str,
-) -> Result<LearnedPair, &'static str> {
+) -> Result<(), &'static str> {
     // The replacement must appear verbatim in the context tail. By
     // construction it is read out of the context, but the rule stays
     // explicit so it can never silently regress.
-    if !contains_word_verbatim(context_tail, new_word) {
+    if !contains_word_verbatim(context_tail, corrected) {
         return Err("not_typed");
     }
-    if old_word.chars().count() < LEARNED_MIN_WORD_CHARS {
+    let visible_chars = |text: &str| text.chars().filter(|c| !c.is_whitespace()).count();
+    if visible_chars(heard) < LEARNED_MIN_WORD_CHARS {
         return Err("short_misheard");
     }
-    if new_word.chars().count() < LEARNED_MIN_WORD_CHARS {
+    if visible_chars(corrected) < LEARNED_MIN_WORD_CHARS {
         return Err("short_word");
     }
-    if is_trivial_word_variant(old_word, new_word) {
+    if normalize_for_matching(heard) == normalize_for_matching(corrected) {
+        // Same words: only a distinctive casing fix ("Posthog" ->
+        // "PostHog") is worth an alias, never plain capitalization.
+        if !is_distinctive_case_fix(heard, corrected) {
+            return Err("case_only");
+        }
+    } else if is_trivial_word_variant(heard, corrected) {
         return Err("trivial_variant");
     }
-    if is_blocklisted_correction(new_word) {
+    if is_blocklisted_correction(corrected) {
         return Err("common_word");
     }
+    // An alias on an everyday word ("the", "of the") would rewrite every
+    // future dictation that contains it.
+    if word_tokens(heard).iter().all(|word| is_common_word(word)) {
+        return Err("common_heard");
+    }
     // Close enough to be a mishearing: a normalized Levenshtein distance
-    // above 0.65 marks an unrelated rephrase ("meeting" -> "party"), while
-    // phonetic fixes like "Shunade" -> "Sinead" pass at 4/7 = 0.57.
-    let old_normalized = normalize_for_matching(old_word);
-    let new_normalized = normalize_for_matching(new_word);
-    let distance = edit_distance(&old_normalized, &new_normalized);
-    let longest = old_normalized
-        .chars()
-        .count()
-        .max(new_normalized.chars().count());
+    // over the letters with spaces removed above 0.65 marks an unrelated
+    // rephrase ("meeting" -> "party"), while phonetic fixes like "Shunade"
+    // -> "Sinead" pass at 4/7 = 0.57 and joins like "hyper frames" ->
+    // "HyperFrames" at 0.
+    let (distance, longest) = compact_distance(heard, corrected);
     if distance * 20 > longest * 13 {
         return Err("distant_pair");
     }
+    Ok(())
+}
+
+/// The context words an edge run most likely replaced. A run before the
+/// first matched word (or after the last) has no anchor on that side, so its
+/// context words can include text that was there before the paste or typed
+/// after it. Among the 1 to 3 context words next to the anchored side, take
+/// the span whose letters are closest to the heard words, preferring the
+/// shorter span on ties.
+fn closest_edge_span(
+    heard: &str,
+    context: &WordSpans<'_>,
+    corrected: &Range<usize>,
+    leading: bool,
+) -> Option<Range<usize>> {
+    let mut best: Option<(Range<usize>, usize, usize)> = None;
+    for width in 1..=corrected.len().min(LEARNED_MAX_SPAN_WORDS) {
+        let span = if leading {
+            corrected.end - width..corrected.end
+        } else {
+            corrected.start..corrected.start + width
+        };
+        let Some(phrase) = context.phrase(&span) else {
+            continue;
+        };
+        let (distance, longest) = compact_distance(heard, &phrase);
+        let closer = best
+            .as_ref()
+            .is_none_or(|(_, best_distance, best_longest)| {
+                distance * best_longest < best_distance * longest
+            });
+        if closer {
+            best = Some((span, distance, longest));
+        }
+    }
+    best.map(|(span, _, _)| span)
+}
+
+/// Widen a name fix to the adjacent name words around it. "Pages" ->
+/// "Pax" alone would rewrite the everyday word "pages" in every later
+/// dictation, while "Prakash Joshi Pages" -> "Prakash Joshi Pax" only fires
+/// on the name. When the corrected words include a capitalized word, every
+/// unchanged neighbor that is capitalized, not sentence-initial, not a
+/// common word, and separated only by spaces joins the span, left side
+/// first, up to `LEARNED_MAX_SPAN_WORDS` words per side.
+fn widen_name_span(
+    pasted: &WordSpans<'_>,
+    context: &WordSpans<'_>,
+    matches: &[(usize, usize)],
+    mut heard: Range<usize>,
+    mut corrected: Range<usize>,
+) -> (Range<usize>, Range<usize>) {
+    let capitalized = |word: &str| word.chars().next().is_some_and(char::is_uppercase);
+    if !corrected
+        .clone()
+        .any(|index| capitalized(context.word(index)))
+    {
+        return (heard, corrected);
+    }
+    let name_anchor = |paste_index: usize, context_index: usize| {
+        let word = pasted.word(paste_index);
+        matches.contains(&(paste_index, context_index))
+            && capitalized(word)
+            && !is_common_word(word)
+            && !pasted.sentence_initial(paste_index)
+    };
+    let room = |heard_span: &Range<usize>, corrected_span: &Range<usize>| {
+        heard_span.len() < LEARNED_MAX_SPAN_WORDS && corrected_span.len() < LEARNED_MAX_SPAN_WORDS
+    };
+    while room(&heard, &corrected)
+        && heard.start > 0
+        && corrected.start > 0
+        && name_anchor(heard.start - 1, corrected.start - 1)
+        && pasted.spaced(heard.start - 1)
+        && context.spaced(corrected.start - 1)
+    {
+        heard.start -= 1;
+        corrected.start -= 1;
+    }
+    while room(&heard, &corrected)
+        && heard.end < pasted.len()
+        && corrected.end < context.len()
+        && name_anchor(heard.end, corrected.end)
+        && pasted.spaced(heard.end - 1)
+        && context.spaced(corrected.end - 1)
+    {
+        heard.end += 1;
+        corrected.end += 1;
+    }
+    (heard, corrected)
+}
+
+/// Turn one substitution run into a learned pair, or the reason it was
+/// skipped: settle the context words of an edge run, cap the span, guard the
+/// changed words, then widen a name fix to its neighbors.
+fn learnable_pair(
+    pasted: &WordSpans<'_>,
+    context: &WordSpans<'_>,
+    matches: &[(usize, usize)],
+    run: &ChangedRun,
+    context_tail: &str,
+) -> Result<LearnedPair, &'static str> {
+    if run.heard.len() > LEARNED_MAX_SPAN_WORDS {
+        return Err("long_span");
+    }
+    let heard_core = pasted.phrase(&run.heard).ok_or("punctuated_span")?;
+    let leading = run.heard.start == 0;
+    let trailing = run.heard.end == pasted.len();
+    let corrected = if leading || trailing {
+        closest_edge_span(&heard_core, context, &run.corrected, leading).ok_or("punctuated_span")?
+    } else {
+        run.corrected.clone()
+    };
+    if corrected.len() > LEARNED_MAX_SPAN_WORDS {
+        return Err("long_span");
+    }
+    let corrected_core = context.phrase(&corrected).ok_or("punctuated_span")?;
+    checked_correction_pair(&heard_core, &corrected_core, context_tail)?;
+    let (heard, corrected) =
+        widen_name_span(pasted, context, matches, run.heard.clone(), corrected);
+    // Widening only crosses plain spaces, so both phrases exist.
+    let misheard = pasted.phrase(&heard).ok_or("punctuated_span")?;
+    let corrected = context.phrase(&corrected).ok_or("punctuated_span")?;
     Ok(LearnedPair {
-        misheard: old_word.to_owned(),
-        corrected: new_word.to_owned(),
+        misheard,
+        corrected,
     })
 }
 
-/// Derive corrections from the pasted text and the caret context read after
-/// the user's edit: locate the edited region inside the context, align it
-/// against the paste word by word, and extract every substitution pair that
-/// looks like a mishearing (ported from `OpenWhispr`'s `extractCorrections`,
-/// MIT). Every pair must clear every guard before it is learned; ambiguous
-/// captures and wholesale rewrites are skipped with a reason and never
-/// learned.
 /// The paste is intact when the caret context still ends with the pasted
 /// text (ignoring trailing whitespace): the user has not edited anything
 /// after it. A diverged context is the poll watcher's edit signal.
@@ -14077,9 +14346,19 @@ fn edit_learning_context_diverged(
     })
 }
 
+/// Derive corrections from the pasted text and the caret context read after
+/// the user's edit: locate the edited region inside the context, align it
+/// against the paste word by word, and extract every changed run of up to
+/// three words per side that looks like a mishearing (ported from
+/// `OpenWhispr`'s `extractCorrections`, MIT, with multi-word runs adapted
+/// from `BetterWispr`'s `CorrectionLearner`, Apache-2.0). Every pair must
+/// clear every guard before it is learned; ambiguous captures and wholesale
+/// rewrites are skipped with a reason and never learned.
 fn derive_word_correction(inserted: &str, context_tail: &str) -> CorrectionOutcome {
-    let observed = word_tokens(inserted);
-    let context = word_tokens(context_tail);
+    let pasted = WordSpans::new(inserted);
+    let context = WordSpans::new(context_tail);
+    let observed = pasted.words();
+    let context_words = context.words();
     // A one-word dictation fixed by a full retype has no anchored words on
     // either side of the change, so nothing proves where the paste sat.
     if observed.len() < 2 {
@@ -14087,33 +14366,57 @@ fn derive_word_correction(inserted: &str, context_tail: &str) -> CorrectionOutco
             reason: "single_word_insert",
         };
     }
-    if context.is_empty() {
+    if context_words.is_empty() {
         return CorrectionOutcome::Skipped { reason: "no_words" };
     }
-    let edited = locate_edited_region(&observed, &context);
-    if edited.len() == observed.len()
-        && edited
-            .iter()
-            .zip(observed.iter())
-            .all(|(edited_word, observed_word)| edited_word.eq_ignore_ascii_case(observed_word))
-    {
-        // The pasted text still sits intact at the context tail.
+    // A join or split shifts the word count, so the located window can be a
+    // few words off at either edge. Aligning against a margin of context
+    // words on each side lets the alignment place the paste itself; margin
+    // words that are not part of the paste stay unmatched at the edges.
+    let region = locate_edited_region(&observed, &context_words);
+    let start = region.start.saturating_sub(LEARNED_MAX_SPAN_WORDS);
+    let end = (region.end + LEARNED_MAX_SPAN_WORDS).min(context_words.len());
+    let (matches, runs) = align_word_runs(&observed, &context_words[start..end]);
+    let matches: Vec<(usize, usize)> = matches
+        .into_iter()
+        .map(|(paste_index, context_index)| (paste_index, context_index + start))
+        .collect();
+    // Context words before the first or after the last pasted word are
+    // surrounding text, not part of the edit.
+    let runs: Vec<ChangedRun> = runs
+        .into_iter()
+        .filter(|run| {
+            !(run.heard.is_empty() && (run.heard.start == 0 || run.heard.start == observed.len()))
+        })
+        .map(|run| ChangedRun {
+            heard: run.heard,
+            corrected: run.corrected.start + start..run.corrected.end + start,
+        })
+        .collect();
+    if runs.is_empty() {
+        // The pasted text still sits intact in the context.
         return CorrectionOutcome::Skipped { reason: "intact" };
     }
-    let substitutions = find_word_substitutions(&observed, edited);
-    if substitutions.is_empty() {
+    if !runs
+        .iter()
+        .any(|run| !run.heard.is_empty() && !run.corrected.is_empty())
+    {
         return CorrectionOutcome::Skipped {
             reason: "no_substitution",
         };
     }
-    // More than half the words replaced is a rewrite, not corrections.
-    if substitutions.len() * 2 > observed.len() {
+    // More than half the pasted words changed is a rewrite, not corrections.
+    let changed_words: usize = runs.iter().map(|run| run.heard.len()).sum();
+    if changed_words * 2 > observed.len() {
         return CorrectionOutcome::Skipped { reason: "rewrite" };
     }
     let mut learned = Vec::new();
     let mut skip_reason = None;
-    for (old_word, new_word) in substitutions {
-        match checked_correction_pair(old_word, new_word, context_tail) {
+    for run in runs
+        .iter()
+        .filter(|run| !run.heard.is_empty() && !run.corrected.is_empty())
+    {
+        match learnable_pair(&pasted, &context, &matches, run, context_tail) {
             Ok(pair) => learned.push(pair),
             Err(reason) => {
                 if skip_reason.is_none() {
@@ -22388,6 +22691,395 @@ mod tests {
             learned_pairs(&[("Tim", "tom")])
         );
         assert!(contains_word_verbatim(context, "tom"));
+    }
+
+    #[test]
+    fn edit_learning_learns_a_name_fix_with_its_name_neighbors() {
+        // Only "Pages" changed, but "Pages" -> "Pax" alone would rewrite the
+        // everyday word "pages" everywhere: the unchanged capitalized name
+        // words around it join the span.
+        assert_eq!(
+            derive_word_correction(
+                "I met Prakash Joshi Pages today",
+                "I met Prakash Joshi Pax today"
+            ),
+            learned_pairs(&[("Prakash Joshi Pages", "Prakash Joshi Pax")])
+        );
+        // The same at the end of the paste, where the caret bounds the run.
+        assert_eq!(
+            derive_word_correction(
+                "please send the deck to Prakash Joshi Pages",
+                "Notes: please send the deck to Prakash Joshi Pax"
+            ),
+            learned_pairs(&[("Prakash Joshi Pages", "Prakash Joshi Pax")])
+        );
+        // A sentence-initial capital says nothing about a name, so the
+        // first word of the paste stays out of the span.
+        assert_eq!(
+            derive_word_correction(
+                "Prakash Joshi Pages joined the call",
+                "Prakash Joshi Pax joined the call"
+            ),
+            learned_pairs(&[("Joshi Pages", "Joshi Pax")])
+        );
+        // The span stops at three words per side.
+        assert_eq!(
+            derive_word_correction(
+                "we met Anna Maria Joshi Pages there",
+                "we met Anna Maria Joshi Pax there"
+            ),
+            learned_pairs(&[("Maria Joshi Pages", "Maria Joshi Pax")])
+        );
+        // Lowercase and common neighbors are not name words: the narrow pair
+        // is learned on its own.
+        assert_eq!(
+            derive_word_correction(
+                "lunch with Tom and Shunade tomorrow",
+                "lunch with Tom and Sinead tomorrow"
+            ),
+            learned_pairs(&[("Shunade", "Sinead")])
+        );
+        // Punctuation ends a name span.
+        assert_eq!(
+            derive_word_correction(
+                "thanks, Joshi. Pages will follow up",
+                "thanks, Joshi. Pax will follow up"
+            ),
+            learned_pairs(&[("Pages", "Pax")])
+        );
+    }
+
+    #[test]
+    fn edit_learning_learns_joins_and_splits_of_up_to_three_words() {
+        assert_eq!(
+            derive_word_correction(
+                "we should try hyper frames for the launch video",
+                "we should try HyperFrames for the launch video"
+            ),
+            learned_pairs(&[("hyper frames", "HyperFrames")])
+        );
+        // A join at the end of the paste, with earlier text in the field.
+        assert_eq!(
+            derive_word_correction(
+                "the dashboard now runs on open chamber",
+                "Status update. the dashboard now runs on OpenChamber"
+            ),
+            learned_pairs(&[("open chamber", "OpenChamber")])
+        );
+        // A split.
+        assert_eq!(
+            derive_word_correction(
+                "we flew to Newyork yesterday morning",
+                "we flew to New York yesterday morning"
+            ),
+            learned_pairs(&[("Newyork", "New York")])
+        );
+        // A three-word run maps to one word.
+        assert_eq!(
+            derive_word_correction(
+                "please file it in post gres q today",
+                "please file it in PostgresQ today"
+            ),
+            learned_pairs(&[("post gres q", "PostgresQ")])
+        );
+        // A fix at the start of the paste with older text before it: the
+        // context word closest to the heard word is the replacement, never
+        // the text that was already in the field.
+        assert_eq!(
+            derive_word_correction(
+                "hyper frames renders the launch video",
+                "Earlier note here HyperFrames renders the launch video"
+            ),
+            learned_pairs(&[("hyper frames", "HyperFrames")])
+        );
+        // Words typed after the fix at the caret do not join the pair.
+        assert_eq!(
+            derive_word_correction(
+                "please call about the meting",
+                "please call about the meeting ok"
+            ),
+            learned_pairs(&[("meting", "meeting")])
+        );
+        // A run longer than three words is a rephrase.
+        assert_eq!(
+            derive_word_correction(
+                "we can meet at the big office near the station tomorrow morning okay",
+                "we can meet at one two three four the station tomorrow morning okay"
+            ),
+            CorrectionOutcome::Skipped {
+                reason: "long_span"
+            }
+        );
+    }
+
+    #[test]
+    fn edit_learning_rejects_common_words_on_the_heard_side() {
+        // A single everyday heard word would be rewritten in every dictation.
+        assert_eq!(
+            derive_word_correction(
+                "please talk to where about the budget",
+                "please talk to Weir about the budget"
+            ),
+            CorrectionOutcome::Skipped {
+                reason: "common_heard"
+            }
+        );
+        // So would a heard phrase made only of everyday words.
+        assert_eq!(
+            derive_word_correction(
+                "thanks every one for joining the call",
+                "thanks Everyone for joining the call"
+            ),
+            CorrectionOutcome::Skipped {
+                reason: "common_heard"
+            }
+        );
+        assert!(!super::is_valid_learned_pair("every one", "Everyone"));
+        // A join that lands on an everyday word is a content edit.
+        assert_eq!(
+            derive_word_correction(
+                "we moved the files in to the archive today",
+                "we moved the files into the archive today"
+            ),
+            CorrectionOutcome::Skipped {
+                reason: "common_word"
+            }
+        );
+    }
+
+    #[test]
+    fn edit_learning_keeps_distinctive_casing_and_drops_plain_capitalization() {
+        // Plain capitalization is not a mishearing.
+        assert_eq!(
+            derive_word_correction(
+                "we met tim yesterday at lunch",
+                "we met Tim yesterday at lunch"
+            ),
+            CorrectionOutcome::Skipped {
+                reason: "case_only"
+            }
+        );
+        assert_eq!(
+            derive_word_correction(
+                "the open chamber build is green",
+                "the Open Chamber build is green"
+            ),
+            CorrectionOutcome::Skipped {
+                reason: "case_only"
+            }
+        );
+        // Internal capitals are distinctive and worth an alias.
+        assert_eq!(
+            derive_word_correction(
+                "we track signups in posthog every day",
+                "we track signups in PostHog every day"
+            ),
+            learned_pairs(&[("posthog", "PostHog")])
+        );
+        assert!(super::is_valid_learned_pair("posthog", "PostHog"));
+        assert!(!super::is_valid_learned_pair("tim", "Tim"));
+        assert!(!super::is_valid_learned_pair("PostHog", "PostHog"));
+    }
+
+    #[test]
+    fn edit_learning_rejects_rewrites_and_distant_multi_word_pairs() {
+        // Five of eight pasted words changed: a rewrite.
+        assert_eq!(
+            derive_word_correction(
+                "please book the large room for friday afternoon",
+                "please reserve a small hall for monday afternoon"
+            ),
+            CorrectionOutcome::Skipped { reason: "rewrite" }
+        );
+        // A multi-word run whose letters are far apart is a rephrase.
+        assert_eq!(
+            derive_word_correction(
+                "we can ship the red apple build tonight",
+                "we can ship the Kubernetes build tonight"
+            ),
+            CorrectionOutcome::Skipped {
+                reason: "distant_pair"
+            }
+        );
+        // The letter distance ignores spaces: a join scores 0.
+        assert_eq!(
+            super::compact_distance("hyper frames", "HyperFrames"),
+            (0, 11)
+        );
+    }
+
+    #[test]
+    fn edit_learning_watch_stays_armed_for_thirty_seconds() -> Result<(), AppError> {
+        let app = edit_learning_test_app(Vec::new(), Vec::new(), Vec::new());
+        let pasted = "please call Tim about the meeting";
+        let backdate = |target: &App, age: std::time::Duration| -> Result<(), AppError> {
+            let mut state = target.lock_state()?;
+            if let Some(learning) = state.edit_learning.as_mut() {
+                learning.inserted_at = std::time::Instant::now()
+                    .checked_sub(age)
+                    .unwrap_or(learning.inserted_at);
+            }
+            drop(state);
+            Ok(())
+        };
+        // Twenty seconds after the paste, past the old 15-second window, a
+        // backspace still schedules the capture.
+        app.remember_result(pasted, pasted, Some(&dictation_prepared_text(pasted)))?;
+        backdate(&app, std::time::Duration::from_secs(20))?;
+        app.handle_post_insert_edit("backspace")?;
+        assert!(
+            app.lock_state()?
+                .edit_learning
+                .as_ref()
+                .is_some_and(|learning| learning.capture_at.is_some())
+        );
+        // After thirty seconds the watch is over.
+        app.remember_result(pasted, pasted, Some(&dictation_prepared_text(pasted)))?;
+        backdate(&app, std::time::Duration::from_secs(31))?;
+        app.handle_post_insert_edit("backspace")?;
+        assert_eq!(app.lock_state()?.edit_learning, None);
+        Ok(())
+    }
+
+    #[test]
+    fn learned_multi_word_pairs_apply_on_whole_words_only() -> Result<(), AppError> {
+        let learned = vec![
+            TextReplacement {
+                spoken: String::from("hyper frames"),
+                replacement: String::from("HyperFrames"),
+            },
+            TextReplacement {
+                spoken: String::from("frames"),
+                replacement: String::from("Framez"),
+            },
+        ];
+        // Longer triggers apply first, so the multi-word pair wins over the
+        // single word inside it.
+        assert_eq!(
+            apply_text_replacements("hyper frames and frames", &learned),
+            "HyperFrames and Framez"
+        );
+        let join_only = &learned[..1];
+        // Case-insensitive, bounded by punctuation.
+        assert_eq!(
+            apply_text_replacements("Hyper Frames, done", join_only),
+            "HyperFrames, done"
+        );
+        // Never inside other words.
+        assert_eq!(
+            apply_text_replacements("superhyper frames", join_only),
+            "superhyper frames"
+        );
+        assert_eq!(
+            apply_text_replacements("hyper framesets", join_only),
+            "hyper framesets"
+        );
+        // Through the local cleanup chain: whitespace is collapsed first, the
+        // learned alias applies, and vocabulary snapping keeps the term.
+        let rules = super::CleanupRules {
+            vocabulary: vec![
+                String::from("HyperFrames"),
+                String::from("Prakash Joshi Pax"),
+            ],
+            aliases: Vec::new(),
+            learned: vec![
+                TextReplacement {
+                    spoken: String::from("prakash joshi pages"),
+                    replacement: String::from("Prakash Joshi Pax"),
+                },
+                TextReplacement {
+                    spoken: String::from("hyper frames"),
+                    replacement: String::from("HyperFrames"),
+                },
+            ],
+        };
+        let (cleaned, _) = rules.prepare("ask prakash joshi  pages about hyper  frames")?;
+        assert_eq!(cleaned, "ask Prakash Joshi Pax about HyperFrames");
+        // The name pair leaves the everyday word alone.
+        let (untouched, _) = rules.prepare("print both pages tonight")?;
+        assert_eq!(untouched, "print both pages tonight");
+        Ok(())
+    }
+
+    #[test]
+    fn learn_correction_activates_a_multi_word_pair_on_confirmation() {
+        let app = edit_learning_test_app(Vec::new(), Vec::new(), Vec::new());
+        let learned_path = temp_learned_vocabulary_path();
+        assert!(!app.learn_correction(&learned_path, "Prakash Joshi Pages", "Prakash Joshi Pax"));
+        assert!(app.learned_aliases_snapshot().is_empty());
+        assert!(app.learn_correction(&learned_path, "Prakash Joshi Pages", "Prakash Joshi Pax"));
+        assert_eq!(
+            app.learned_aliases_snapshot(),
+            vec![TextReplacement {
+                spoken: String::from("prakash joshi pages"),
+                replacement: String::from("Prakash Joshi Pax"),
+            }]
+        );
+        assert!(
+            app.vocabulary_snapshot()
+                .is_ok_and(|terms| terms.iter().any(|term| term == "Prakash Joshi Pax"))
+        );
+    }
+
+    #[test]
+    fn learned_vocabulary_loads_the_single_word_file_shape() -> Result<(), AppError> {
+        // The shape every file written before multi-word learning has.
+        let path = temp_learned_vocabulary_path();
+        fs::write(
+            &path,
+            r#"{
+  "corrections": {
+    "bra": {
+      "corrected": "bruh",
+      "count": 2,
+      "last_used": 1797317656
+    },
+    "zzonce": {
+      "corrected": "zzpendingterm",
+      "count": 1,
+      "last_used": 1797317600
+    }
+  }
+}
+"#,
+        )?;
+        let loaded = load_learned_vocabulary(&path);
+        assert_eq!(loaded.corrections.len(), 2);
+        assert_eq!(
+            super::learned_aliases_from_file(&loaded),
+            vec![TextReplacement {
+                spoken: String::from("bra"),
+                replacement: String::from("bruh"),
+            }]
+        );
+        // A multi-word pair is stored next to the old entries with the same
+        // fields, so older builds still read the file.
+        for _ in 0..2 {
+            drop(record_learned_correction(
+                &path,
+                "hyper frames",
+                "HyperFrames",
+            )?);
+        }
+        let written: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
+        let entry = &written["corrections"]["hyper frames"];
+        assert_eq!(entry["corrected"], "HyperFrames");
+        assert_eq!(entry["count"], 2);
+        assert_eq!(
+            entry.as_object().map(serde_json::Map::len),
+            Some(3),
+            "corrected, count and last_used only"
+        );
+        assert_eq!(written["corrections"]["bra"]["corrected"], "bruh");
+        let reloaded = load_learned_vocabulary(&path);
+        assert_eq!(reloaded.corrections.len(), 3);
+        assert!(
+            super::learned_aliases_from_file(&reloaded).contains(&TextReplacement {
+                spoken: String::from("hyper frames"),
+                replacement: String::from("HyperFrames"),
+            })
+        );
+        Ok(())
     }
 
     fn echo_terms<const N: usize>(terms: [&str; N]) -> Vec<String> {
