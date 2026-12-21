@@ -11,6 +11,15 @@
 //! which rules out raw `CoreAudio` property calls, no crate already in the tree
 //! exposes a safe volume API, and the accessibility daemon is kept free for
 //! the press-time context read it serves.
+//!
+//! Before either method quiets anything, the worker asks the `audio_duck.py`
+//! helper whether another process is capturing microphone input (Core Audio
+//! process objects, macOS 14.2 and later). If one is, such as Zoom, Meet in a
+//! browser, or Teams during a call, that dictation leaves audio alone and the
+//! log names the bundle IDs, so the other side of a call is never ducked to
+//! near silence. Bolo's own processes are excluded by PID, since the
+//! runtime's capture is already running when the duck starts. When the check
+//! is unavailable (older macOS, the helper failed), audio is quieted as before.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
@@ -157,17 +166,20 @@ enum Request {
     Flush(Sender<()>),
 }
 
-/// The worker's state: the volume device plus the duck awaiting a restore.
+/// The worker's state: the volume device, the helper that answers the
+/// microphone check, and the duck awaiting a restore.
 #[derive(Debug)]
-struct Worker<V> {
+struct Worker<V, P> {
     control: V,
+    probe: P,
     ducked: Option<Ducked>,
 }
 
-impl<V: VolumeControl> Worker<V> {
-    const fn new(control: V) -> Self {
+impl<V: VolumeControl, P: DuckHelper> Worker<V, P> {
+    const fn new(control: V, probe: P) -> Self {
         Self {
             control,
+            probe,
             ducked: None,
         }
     }
@@ -236,14 +248,20 @@ impl<V: VolumeControl> Worker<V> {
     }
 }
 
-/// What the request loop needs from a backend: lower other audio when a
-/// recording starts and put it back when it ends.
+/// What the request loop needs from a backend: check whether another
+/// process holds the microphone, lower other audio when a recording starts,
+/// and put it back when it ends.
 trait Ducking {
+    fn mic_activity(&mut self) -> MicActivity;
     fn engage(&mut self);
     fn release(&mut self);
 }
 
-impl<V: VolumeControl> Ducking for Worker<V> {
+impl<V: VolumeControl, P: DuckHelper> Ducking for Worker<V, P> {
+    fn mic_activity(&mut self) -> MicActivity {
+        query_mic(&mut self.probe)
+    }
+
     fn engage(&mut self) {
         self.duck();
     }
@@ -289,6 +307,46 @@ fn duck_request(level: f32) -> String {
     format!("duck {level}")
 }
 
+/// Whether another process is capturing microphone input, from the helper's
+/// answer to `mic`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum MicActivity {
+    /// Nobody but Bolo is capturing.
+    Idle,
+    /// These processes (comma-separated bundle IDs, or `pid:<n>` for one
+    /// without a bundle ID) are capturing, so a call may be running.
+    InUse(String),
+    /// The check could not run; the reason is logged and audio is quieted as
+    /// it was before the check existed.
+    Unavailable(String),
+}
+
+/// Map the helper's reply to `mic`: `ok idle`, `ok in_use <ids>`, or an
+/// error. An older helper answers `err unknown_command 0`, which lands in
+/// `Unavailable` like any other failure.
+fn parse_mic_reply(reply: Option<HelperReply>) -> MicActivity {
+    match reply {
+        Some(HelperReply::Done(rest)) => {
+            if rest == "idle" {
+                return MicActivity::Idle;
+            }
+            match rest.strip_prefix("in_use ").map(str::trim) {
+                Some(apps) if !apps.is_empty() => MicActivity::InUse(apps.to_owned()),
+                _ => MicActivity::Unavailable(String::from("unexpected_reply")),
+            }
+        }
+        Some(HelperReply::Skipped(reason) | HelperReply::Failed(reason)) => {
+            MicActivity::Unavailable(reason)
+        }
+        None => MicActivity::Unavailable(String::from("no_reply")),
+    }
+}
+
+/// Ask `helper` whether another process is capturing microphone input.
+fn query_mic<H: DuckHelper>(helper: &mut H) -> MicActivity {
+    parse_mic_reply(helper.request("mic"))
+}
+
 /// A way to send the helper one request line and read its reply, split out so
 /// the duck bookkeeping is testable without a real process or device.
 trait DuckHelper {
@@ -314,6 +372,10 @@ impl<H: DuckHelper> DeviceDuck<H> {
 }
 
 impl<H: DuckHelper> Ducking for DeviceDuck<H> {
+    fn mic_activity(&mut self) -> MicActivity {
+        query_mic(&mut self.helper)
+    }
+
     fn engage(&mut self) {
         if self.ducked {
             return;
@@ -388,6 +450,8 @@ impl ChildHelper {
     fn spawn(&self) -> Option<RunningHelper> {
         let mut child = match Command::new(&self.python)
             .arg(&self.script)
+            // The microphone check leaves this runtime and its children out.
+            .env("BOLO_PARENT_PID", std::process::id().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -476,6 +540,20 @@ fn run_worker<W: Ducking>(receiver: &Receiver<Request>, worker: &mut W) {
                     info!("[quiet_audio] skipped reason=released_before_duck");
                     continue;
                 }
+                // Another process capturing the microphone is most likely a
+                // call; ducking now would make the other side near silent.
+                match worker.mic_activity() {
+                    MicActivity::Idle => {}
+                    MicActivity::InUse(apps) => {
+                        info!("[quiet_audio] skipped reason=mic_in_use apps={apps}");
+                        continue;
+                    }
+                    MicActivity::Unavailable(reason) => {
+                        info!(
+                            "[quiet_audio] mic check unavailable reason={reason}; quieting anyway"
+                        );
+                    }
+                }
                 worker.engage();
             }
             Request::Restore => worker.release(),
@@ -489,13 +567,14 @@ fn run_worker<W: Ducking>(receiver: &Receiver<Request>, worker: &mut W) {
 
 static WORKER: OnceLock<Sender<Request>> = OnceLock::new();
 
-/// How other audio is lowered while dictating.
+/// How other audio is lowered while dictating. Both methods run the
+/// `audio_duck.py` helper with `python` for the microphone check.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Backend {
     /// Lower the system output volume through `osascript`.
-    Volume,
-    /// Duck the default output device through `CoreAudio`, using the
-    /// `audio_duck.py` helper run by `python` (the default).
+    Volume { python: PathBuf, script: PathBuf },
+    /// Duck the default output device through `CoreAudio` with the helper
+    /// (the default).
     Duck { python: PathBuf, script: PathBuf },
 }
 
@@ -504,7 +583,7 @@ pub(crate) enum Backend {
 /// duck helper.
 pub(crate) fn backend_from_env(method: Option<&str>, python: PathBuf, script: PathBuf) -> Backend {
     match method.map(str::trim) {
-        Some(value) if value.eq_ignore_ascii_case("volume") => Backend::Volume,
+        Some(value) if value.eq_ignore_ascii_case("volume") => Backend::Volume { python, script },
         _ => Backend::Duck { python, script },
     }
 }
@@ -517,13 +596,16 @@ pub(crate) fn start(enabled: bool, backend: Backend) {
     }
     let (sender, receiver) = mpsc::channel();
     let label = match &backend {
-        Backend::Volume => "volume",
+        Backend::Volume { .. } => "volume",
         Backend::Duck { .. } => "duck",
     };
     let spawned = std::thread::Builder::new()
         .name(String::from("bolo-quiet-audio"))
         .spawn(move || match backend {
-            Backend::Volume => run_worker(&receiver, &mut Worker::new(OsascriptVolume)),
+            Backend::Volume { python, script } => run_worker(
+                &receiver,
+                &mut Worker::new(OsascriptVolume, ChildHelper::new(python, script)),
+            ),
             Backend::Duck { python, script } => run_worker(
                 &receiver,
                 &mut DeviceDuck::new(ChildHelper::new(python, script)),
@@ -588,9 +670,9 @@ pub(crate) fn restore_before_exit() {
 mod tests {
     use super::ChildHelper;
     use super::{
-        Backend, DeviceDuck, DuckHelper, Ducked, HelperReply, Request, VolumeControl,
+        Backend, DeviceDuck, DuckHelper, Ducked, HelperReply, MicActivity, Request, VolumeControl,
         VolumeSettings, Worker, backend_from_env, duck_request, duck_target, parse_helper_reply,
-        parse_volume_settings, run_worker, should_restore,
+        parse_mic_reply, parse_volume_settings, run_worker, should_restore,
     };
     use std::path::PathBuf;
     use std::sync::mpsc;
@@ -626,11 +708,16 @@ mod tests {
         }
     }
 
-    fn worker_at(volume: u8, muted: bool) -> Worker<FakeVolume> {
-        Worker::new(FakeVolume {
-            current: Some(settings(volume, muted)),
-            ..FakeVolume::default()
-        })
+    /// A volume worker whose microphone probe never answers, which is the
+    /// "check unavailable" path: it quiets audio exactly as before the check.
+    fn worker_at(volume: u8, muted: bool) -> Worker<FakeVolume, FakeHelper> {
+        Worker::new(
+            FakeVolume {
+                current: Some(settings(volume, muted)),
+                ..FakeVolume::default()
+            },
+            FakeHelper::default(),
+        )
     }
 
     #[test]
@@ -738,7 +825,7 @@ mod tests {
             worker.restore();
             assert!(worker.control.sets.is_empty());
         }
-        let mut worker = Worker::new(FakeVolume::default());
+        let mut worker = Worker::new(FakeVolume::default(), FakeHelper::default());
         worker.duck();
         worker.restore();
         assert!(worker.control.sets.is_empty());
@@ -778,7 +865,85 @@ mod tests {
         let mut worker = worker_at(60, false);
         run_worker(&receiver, &mut worker);
         assert_eq!(worker.control.sets, vec![18, 60]);
+        assert_eq!(worker.probe.requests, vec!["mic"]);
         assert!(done.try_recv().is_ok());
+    }
+
+    /// Run one press and then one release through the worker loop. The
+    /// release goes through a second run so it is not already queued when
+    /// the press is handled, which the loop would cancel as a short tap.
+    fn press_and_release<W: super::Ducking>(worker: &mut W) {
+        let (press, press_rx) = mpsc::channel();
+        assert!(press.send(Request::Duck).is_ok());
+        drop(press);
+        run_worker(&press_rx, worker);
+        let (release, release_rx) = mpsc::channel();
+        assert!(release.send(Request::Restore).is_ok());
+        drop(release);
+        run_worker(&release_rx, worker);
+    }
+
+    fn mic_reply(rest: &str) -> HelperReply {
+        HelperReply::Done(rest.to_owned())
+    }
+
+    #[test]
+    fn mic_replies_parse_into_idle_in_use_and_unavailable() {
+        assert_eq!(parse_mic_reply(Some(mic_reply("idle"))), MicActivity::Idle);
+        assert_eq!(
+            parse_mic_reply(Some(mic_reply(
+                "in_use us.zoom.xos,com.google.Chrome.helper"
+            ))),
+            MicActivity::InUse(String::from("us.zoom.xos,com.google.Chrome.helper"))
+        );
+        assert_eq!(
+            parse_mic_reply(Some(HelperReply::Failed(String::from(
+                "mic_unavailable 2003332927"
+            )))),
+            MicActivity::Unavailable(String::from("mic_unavailable 2003332927"))
+        );
+        // A helper from before the check answers the unknown command error.
+        assert_eq!(
+            parse_mic_reply(Some(HelperReply::Failed(String::from("unknown_command 0")))),
+            MicActivity::Unavailable(String::from("unknown_command 0"))
+        );
+        assert_eq!(
+            parse_mic_reply(None),
+            MicActivity::Unavailable(String::from("no_reply"))
+        );
+        for odd in ["in_use ", "in_use", "118", ""] {
+            assert_eq!(
+                parse_mic_reply(Some(mic_reply(odd))),
+                MicActivity::Unavailable(String::from("unexpected_reply"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_call_app_on_the_mic_skips_the_volume_duck() {
+        let mut worker = worker_at(60, false);
+        worker.probe.replies = vec![Some(mic_reply("in_use us.zoom.xos"))];
+        press_and_release(&mut worker);
+        assert!(worker.control.sets.is_empty());
+        assert_eq!(worker.probe.requests, vec!["mic"]);
+    }
+
+    #[test]
+    fn an_idle_mic_lets_the_volume_duck_run() {
+        let mut worker = worker_at(60, false);
+        worker.probe.replies = vec![Some(mic_reply("idle"))];
+        press_and_release(&mut worker);
+        assert_eq!(worker.control.sets, vec![18, 60]);
+    }
+
+    #[test]
+    fn an_unavailable_mic_check_still_ducks_the_volume() {
+        let mut worker = worker_at(60, false);
+        worker.probe.replies = vec![Some(HelperReply::Failed(String::from(
+            "mic_unavailable 2003332927",
+        )))];
+        press_and_release(&mut worker);
+        assert_eq!(worker.control.sets, vec![18, 60]);
     }
 
     /// A helper in memory: records every request line and answers from a
@@ -872,6 +1037,56 @@ mod tests {
     }
 
     #[test]
+    fn a_call_app_on_the_mic_skips_the_device_duck() {
+        let mut backend = device_duck(vec![Some(mic_reply("in_use com.microsoft.teams2"))]);
+        press_and_release(&mut backend);
+        assert!(!backend.ducked);
+        // Only the check went out: no duck, so no unduck either.
+        assert_eq!(backend.helper.requests, vec!["mic"]);
+    }
+
+    #[test]
+    fn an_idle_mic_lets_the_device_duck_run() {
+        let mut backend = device_duck(vec![
+            Some(mic_reply("idle")),
+            Some(done("118")),
+            Some(done("118")),
+        ]);
+        press_and_release(&mut backend);
+        assert_eq!(backend.helper.requests, vec!["mic", "duck 0.02", "unduck"]);
+    }
+
+    #[test]
+    fn an_unavailable_mic_check_still_ducks_the_device() {
+        let mut backend = device_duck(vec![
+            Some(HelperReply::Failed(String::from(
+                "mic_unavailable 2003332927",
+            ))),
+            Some(done("118")),
+            Some(done("118")),
+        ]);
+        press_and_release(&mut backend);
+        assert_eq!(backend.helper.requests, vec!["mic", "duck 0.02", "unduck"]);
+    }
+
+    #[test]
+    fn each_dictation_checks_the_mic_again() {
+        // A call that ends between dictations stops blocking the duck.
+        let mut backend = device_duck(vec![
+            Some(mic_reply("in_use us.zoom.xos")),
+            Some(mic_reply("idle")),
+            Some(done("118")),
+            Some(done("118")),
+        ]);
+        press_and_release(&mut backend);
+        press_and_release(&mut backend);
+        assert_eq!(
+            backend.helper.requests,
+            vec!["mic", "mic", "duck 0.02", "unduck"]
+        );
+    }
+
+    #[test]
     fn a_second_engage_while_ducked_sends_nothing() {
         let mut backend = device_duck(vec![Some(done("118")), Some(done("118"))]);
         super::Ducking::engage(&mut backend);
@@ -901,7 +1116,10 @@ mod tests {
         for method in [Some("volume"), Some(" VOLUME ")] {
             assert_eq!(
                 backend_from_env(method, python.clone(), script.clone()),
-                Backend::Volume
+                Backend::Volume {
+                    python: python.clone(),
+                    script: script.clone()
+                }
             );
         }
         for method in [None, Some(""), Some("duck"), Some(" DUCK "), Some("ducks")] {
