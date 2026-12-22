@@ -417,6 +417,23 @@ def test_suggestions_apply_only_the_reviewed_pair(tmp_path):
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
+def test_multi_word_suggestions_approve_and_remove_by_their_full_key(tmp_path):
+    path = tmp_path / "learned_vocabulary.json"
+    data = {"corrections": {
+        "prakash joshi pages": {"corrected": "Prakash Joshi Pax", "count": 1, "last_used": 1},
+        "pages": {"corrected": "Pax", "count": 1, "last_used": 1},
+    }}
+    path.write_text(json.dumps(data))
+    assert app_window.update_learned_pair(
+        str(path), "prakash joshi pages", "Prakash Joshi Pax", 2
+    ) == (True, None)
+    corrections = json.loads(path.read_text())["corrections"]
+    assert corrections["prakash joshi pages"]["count"] == 2
+    assert corrections["pages"]["count"] == 1
+    assert app_window.delete_learned_pair(str(path), "prakash joshi pages") == (True, None)
+    assert list(json.loads(path.read_text())["corrections"]) == ["pages"]
+
+
 def test_learning_busy_file_leaves_suggestion_unchanged(tmp_path):
     import fcntl
 

@@ -226,9 +226,11 @@ That creates `~/.bolo/qwen-venv` (Python >= 3.10, pinned qwen3-asr-mlx 0.3.0) an
 
 ### Learned words and the copy-transcript popup
 
-Bolo saves single-word corrections you make within 15 seconds of dictation. Open **Learned Words** from the menu bar to review them. A first edit appears as **Suggested**. Click **Approve** or make the same correction a second time to activate it across apps. Click **Remove** to forget a suggestion or stop an active correction. Changes take effect on your next dictation. The dashboard counts active corrections and suggestions separately.
+Bolo saves corrections you make within 30 seconds of dictation. Open **Learned Words** from the menu bar to review them. A first edit appears as **Suggested**. Click **Approve** or make the same correction a second time to activate it across apps. Click **Remove** to forget a suggestion or stop an active correction. Changes take effect on your next dictation. The dashboard counts active corrections and suggestions separately.
 
-Bolo stores up to 100 pairs in `~/.bolo/learned_vocabulary.json`. It ignores deletions, full rewrites, word fragments and edits in terminal emulators.
+A correction can span up to three words on each side, so Bolo learns joins such as "hyper frames" to "HyperFrames", splits such as "Newyork" to "New York", and name fixes. When you fix one word of a name, Bolo keeps the capitalized name words around it in the pair, so "Prakash Joshi Pages" to "Prakash Joshi Pax" never turns the everyday word "pages" into "Pax". A learned phrase only replaces whole words, and longer phrases apply before shorter ones.
+
+Bolo stores up to 100 pairs in `~/.bolo/learned_vocabulary.json`. It ignores deletions, full rewrites, word fragments, edits that change more than half the words, and edits in terminal emulators. It also skips fixes that land on a common word, replace a common word or a phrase made only of common words, only change capitalization (unless the new casing has inner capitals, as in "PostHog"), or swap in a word that sounds nothing like the original.
 
 ### Name repair after paste
 
