@@ -41,6 +41,9 @@ def synthesize(home, env, case):
     elif case == "pause":
         prefix = say("One more thing before we go, please.")
         samples = prefix + array.array("h", [0] * 20800) + samples
+    elif case == "thinking":
+        samples = (say("Please send the revised meeting notes") + array.array("h", [0] * 24000)
+                   + say("to the entire team before Friday."))
     with wave.open(str(path), "wb") as audio:
         audio.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
         audio.writeframes(samples.tobytes())
@@ -73,9 +76,10 @@ def main():
             raise SystemExit("Expected an owner-only credentials file.")
         if args.endings_only:
             env["BOLO_TEST_ENDINGS_ONLY"] = "1"
-        for case in (["abrupt", "quiet", "pause"] if args.endings_only else ["default"]):
+        for case in (["abrupt", "quiet", "pause", "thinking"] if args.endings_only else ["default"]):
             print(case, flush=True)
             synthesize(home, env, case)
+            env["BOLO_TEST_ONE_SENTENCE"] = "1" if case == "thinking" else "0"
             subprocess.run(
                 [binary, "--ignored", "--exact", "tests::live_public_dictation", "--nocapture"],
                 cwd=ROOT, env=env, check=True,

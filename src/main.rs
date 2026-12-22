@@ -1510,14 +1510,17 @@ fn best_streaming_text(result: &StreamingTranscript) -> Option<String> {
     }
 }
 
-/// The session-close frame each streaming provider expects, or None when the
-/// provider finalizes from socket teardown alone (Telnyx-routed `AssemblyAI`).
-const fn stream_close_frame(provider: StreamingProvider) -> Option<&'static str> {
-    match provider {
-        StreamingProvider::Deepgram => Some(r#"{"type":"CloseStream"}"#),
-        StreamingProvider::AssemblyAi => None,
-    }
-}
+/// Asks the Telnyx websocket for the last final at release. Every engine needs
+/// it: `AssemblyAI` holds its turn open through pauses (see
+/// `ASSEMBLYAI_TURN_SILENCE_MS`) and returns no final without it.
+const STREAM_CLOSE_FRAME: &str = r#"{"type":"CloseStream"}"#;
+
+/// How long `AssemblyAI` waits in silence before it ends a turn. Its default
+/// ends a turn at a short thinking pause and punctuates the fragment as a full
+/// sentence ("things that you wrote. Under that."). Holding the turn open lets
+/// the model punctuate the whole thought. The service still ends a turn after
+/// about 5 s of silence when asked for more (measured 2026-12-16).
+const ASSEMBLYAI_TURN_SILENCE_MS: u32 = 5_000;
 
 async fn run_stt_stream(
     api_key: String,
@@ -1581,9 +1584,7 @@ async fn run_stt_stream(
                     // Arm once. Re-reading the disconnected channel used to
                     // move the deadline forward forever on a silent socket.
                     close_deadline = Some(Instant::now() + STREAMING_DRAIN_MAX);
-                    if let Some(frame) = stream_close_frame(provider)
-                        && let Err(error) = write.send(Message::Text(frame.into())).await
-                    {
+                    if let Err(error) = write.send(Message::Text(STREAM_CLOSE_FRAME.into())).await {
                         warn!("streaming close failed: {error}");
                     }
                     if let Ok(mut state) = result.lock() {
@@ -1716,7 +1717,7 @@ fn telnyx_stream_query_with(
         format!("sample_rate={STREAMING_SAMPLE_RATE}"),
     ];
     // Partial transcripts are engine-gated: only Deepgram, Speechmatics,
-    // and Soniox honor interim results. The others never stream partials.
+    // Soniox and AssemblyAI honor interim results.
     match engine {
         "Deepgram" => {
             params.push(String::from("interim_results=true"));
@@ -1730,6 +1731,14 @@ fn telnyx_stream_query_with(
         }
         "Speechmatics" => {
             params.push(String::from("interim_results=true"));
+        }
+        "AssemblyAI" => {
+            // `endpointing` is ignored here. Telnyx passes AssemblyAI's own
+            // turn settings through, though its docs do not list them. With
+            // long turns, partials are what keep the live preview moving.
+            params.push(String::from("interim_results=true"));
+            params.push(format!("min_turn_silence={ASSEMBLYAI_TURN_SILENCE_MS}"));
+            params.push(format!("max_turn_silence={ASSEMBLYAI_TURN_SILENCE_MS}"));
         }
         _ => {}
     }
@@ -19269,7 +19278,7 @@ mod tests {
         assert!(assembly.contains("model=assemblyai%2Funiversal-3-6-pro"));
         assert!(assembly.contains("input_format=linear16"));
         assert!(!assembly.contains("keyterm="));
-        assert!(!assembly.contains("interim_results=true"));
+        assert!(assembly.contains("interim_results=true"));
 
         let routed = telnyx_stream_query_with(
             "AssemblyAI",
@@ -19332,20 +19341,24 @@ mod tests {
         assert!(flux_multi.contains("keyterm=Bolo"));
         assert!(!flux_multi.contains("language=en-IN"));
 
-        // Engines without interim results never stream partials.
+        // AssemblyAI keeps a turn open through thinking pauses.
         let assembly_routed = telnyx_stream_query_with(
             "AssemblyAI",
             "assemblyai/universal-3-6-pro",
             "en-IN",
             &vocabulary,
         );
-        assert!(!assembly_routed.contains("interim_results=true"));
+        assert!(assembly_routed.contains("interim_results=true"));
+        assert!(assembly_routed.contains("min_turn_silence=5000"));
+        assert!(assembly_routed.contains("max_turn_silence=5000"));
+        assert!(!assembly_routed.contains("endpointing="));
         assert!(!assembly_routed.contains("keyterm="));
 
         let speechmatics =
             telnyx_stream_query_with("Speechmatics", "speechmatics/standard", "en", &vocabulary);
         assert!(speechmatics.contains("interim_results=true"));
         assert!(!speechmatics.contains("endpointing="));
+        assert!(!speechmatics.contains("turn_silence="));
     }
 
     #[test]
@@ -19631,6 +19644,13 @@ mod tests {
             || app.verify_streaming_transcript(&wav),
         );
         check("selected", &selected);
+        if env::var("BOLO_TEST_ONE_SENTENCE").as_deref() == Ok("1") {
+            let body = selected.trim_end_matches(['.', '!', '?']);
+            assert!(
+                !body.contains(['.', '!', '?', ',']),
+                "a thinking pause was punctuated: {selected}"
+            );
+        }
         check(
             "paste ready",
             &app.prepare_text(&selected, &warmup, None)?.text,
