@@ -65,6 +65,7 @@ PHASES = {
     "success": ("Inserted", ("success",)),
     "final": ("Done", ("muted",)),
     "error": ("Try again", ("error",)),
+    "cancelled": ("Cancelled", ("muted",)),
 }
 
 

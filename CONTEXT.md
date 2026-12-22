@@ -7,7 +7,7 @@ The DMG build lists the helpers it ships in [scripts/build-dmg.sh](scripts/build
 
 ## From hotkey to paste
 
-1. [hotkey.py](hotkey.py) reports macOS key events. A timer checks the key state in case a release event went missing.
+1. [hotkey.py](hotkey.py) reports macOS key events. A timer checks the key state in case a release event went missing. While a dictation records or transcribes, the runtime asks the helper to register Escape as a hot key, and the [recording state machine](src/recording_fsm.rs) turns an Escape press into a cancel that pastes and saves nothing.
 2. The Rust runtime captures audio and sends it to the configured speech provider. By default, Bolo streams to AssemblyAI through Telnyx. The audio hub buffers the first samples until the stream attaches.
 3. Each final segment can trigger local cleanup in the background. Bolo reuses the draft only if the text, vocabulary and correction rules still match at release.
 4. After key release, Bolo checks for trailing speech, flushes the last audio buffer and waits for the provider. A result from an earlier pause can be stale. [Verification](src/verification.rs) checks whether a second transcript can supply an ending.

@@ -76,6 +76,8 @@ echo "$HOME/.bolo/venv/bin/python3"
 
 Place your cursor in a text field, hold your hotkey, speak, and release. Bolo normally restores the clipboard after pasting. If another dictation starts first or Bolo detects a change of target app, look in Dictations for the earlier text. Bolo saves it there without pasting or running a voice command.
 
+Press Escape while you are dictating, or while Bolo is still transcribing, to throw the take away. Nothing is pasted or added to Dictations, and Escape goes back to your other apps as soon as the dictation ends.
+
 ```bash
 # Restart anytime
 ./restart.sh

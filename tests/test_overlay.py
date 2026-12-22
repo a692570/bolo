@@ -17,6 +17,7 @@ def test_every_runtime_phase_has_a_label_and_cue_color():
         "success",
         "final",
         "error",
+        "cancelled",
     ):
         assert phase in overlay.PHASES
         text, accent = overlay.PHASES[phase]
@@ -28,7 +29,7 @@ def test_error_state_is_distinguishable_from_success_states():
     # The retry cue must be red, and the done cues green: a glance has to
     # separate failure from success without reading the label.
     assert overlay.is_error_phase("error") is True
-    for phase in ("dictating", "inserting", "copied", "final", "thinking"):
+    for phase in ("dictating", "inserting", "copied", "final", "thinking", "cancelled"):
         assert overlay.is_error_phase(phase) is False
 
 
