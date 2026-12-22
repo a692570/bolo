@@ -621,6 +621,17 @@ def test_native_launcher_compiles_universal(tmp_path):
     assert "universal" in kind
 
 
+def _isolated_home_env(env, home):
+    """Env for native launcher runs that isolates every home-location the
+    launcher can touch: HOME plus the CoreFoundation overrides, so tests
+    never read or write a real ~/.bolo."""
+    Path(home).mkdir(parents=True, exist_ok=True)
+    isolated = dict(env)
+    isolated["HOME"] = str(home)
+    isolated["CFFIXED_USER_HOME"] = str(home)
+    return isolated
+
+
 def test_native_launcher_runs_helper_in_foreground(tmp_path):
     """End to end with stubs: the native executable finds the Resources
     helper, runs it in foreground (BOLO_HELPER_FOREGROUND=1), stays alive
@@ -659,6 +670,9 @@ def test_native_launcher_runs_helper_in_foreground(tmp_path):
     codesign_stub.write_text("#!/bin/bash\nexit 0\n")
     codesign_stub.chmod(0o755)
     env["PATH"] = str(stub_dir) + os.pathsep + env.get("PATH", "")
+    # An interactive launch writes ~/.bolo/open-dashboard.request, so keep
+    # it out of the real home, where a running Bolo would act on it.
+    env = _isolated_home_env(env, tmp_path / "home")
 
     # Stub runtime binary: exits 0 immediately (clean quit).
     bin_dir = Path(app) / "Contents" / "MacOS"
@@ -722,6 +736,7 @@ def test_native_launcher_helper_relaunches_crashing_runtime(tmp_path):
     codesign_stub.write_text("#!/bin/bash\nexit 0\n")
     codesign_stub.chmod(0o755)
     env["PATH"] = str(stub_dir) + os.pathsep + env.get("PATH", "")
+    env = _isolated_home_env(env, tmp_path / "home")
 
     # Stub runtime: first invocation crashes (exit 2), second quits clean.
     stub_bin_dir = Path(app) / "Contents" / "MacOS"
@@ -795,6 +810,7 @@ def _stage_native_bundle(tmp_path, runtime_script, extra_env=None):
             "PATH": str(stub_dir) + os.pathsep + os.environ.get("PATH", ""),
         }
     )
+    env = _isolated_home_env(env, tmp_path / "home")
     if extra_env:
         env.update(extra_env)
     return launcher, env, runtime
@@ -1467,16 +1483,6 @@ def test_launcher_import_checks_do_not_write_inside_bundle(tmp_path):
     })
     assert result.returncode == 0, result.stderr
     assert sorted(p.relative_to(modules) for p in modules.rglob('*')) == before
-
-
-def _isolated_home_env(env, home):
-    """Env for native launcher runs that isolates every home-location the
-    launcher can touch: HOME plus the CoreFoundation overrides, so tests
-    never read or write a real ~/.bolo."""
-    isolated = dict(env)
-    isolated["HOME"] = str(home)
-    isolated["CFFIXED_USER_HOME"] = str(home)
-    return isolated
 
 
 def test_native_launcher_interactive_launch_writes_open_request(tmp_path):
