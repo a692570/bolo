@@ -74,7 +74,7 @@ echo "$HOME/.bolo/venv/bin/python3"
 
 **Step 4: Dictate**
 
-Place your cursor in a text field, hold your hotkey, speak, and release. Bolo normally restores the clipboard after pasting. If another dictation starts first or Bolo detects a change of target app, look in Dictations for the earlier text. Bolo saves it there without pasting or running a voice command.
+Place your cursor in a text field, hold your hotkey, speak, and release. Bolo normally restores the clipboard after pasting. If another dictation starts first or Bolo detects a change of target app, look in Dictations for the earlier text. Bolo saves it there without pasting or running a voice command. If a dictation cannot be transcribed at all, Dictations lists it as **Not transcribed** with **Retry** and **Delete**. Retry transcribes the kept audio with your current speech settings, saves the text in Dictations and copies it to the clipboard. It never pastes, because the app you were typing in may have changed.
 
 Press Escape while you are dictating, or while Bolo is still transcribing, to throw the take away. Nothing is pasted or added to Dictations, and Escape goes back to your other apps as soon as the dictation ends.
 
@@ -441,7 +441,7 @@ Bolo saves that as a local replacement rule and does not paste the command text.
 tail -f /tmp/bolo.log
 ```
 
-The log records timing, audio statistics, model names and request status. Transcript logging is off by default. Only enable `BOLO_LOG_TRANSCRIPTS` for debugging with non-sensitive text.
+The log records timing, audio statistics, model names and request status. Transcript logging is off by default. Only enable `BOLO_LOG_TRANSCRIPTS` for debugging with non-sensitive text. Kept failed recordings appear in the log by id, size and length only. The FAQ below explains where Bolo keeps that audio and how to turn it off.
 
 ## Evaluation
 
@@ -473,7 +473,13 @@ Bolo is a free open source alternative with similar push-to-talk mechanics. Both
 
 - Where does Bolo store my dictations?
 
-Cloud dictation sends audio to your configured transcription service. Bolo stores the ten most recent transcripts in `~/.bolo/transcripts.json`. Failed audio is saved only if you enable `BOLO_SAVE_FAILED_AUDIO=on`. This keeps up to five WAV files in `~/.bolo/failed-audio` for troubleshooting. Disabling the option or clearing transcript history does not delete existing recordings.
+Cloud dictation sends audio to your configured transcription service. Bolo stores the ten most recent transcripts in `~/.bolo/transcripts.json`.
+
+Bolo keeps the audio of a failed dictation by default, so you can retry it from Dictations. A dictation counts as failed when streaming, the offline tier and cloud batch all come back without a transcript. If a dictation is still recording or transcribing when you choose Quit Bolo, or when Check for Updates installs an update and restarts Bolo, its audio is kept too. Taps shorter than a second and recordings with no speech are never kept.
+
+Kept audio lives in `~/.bolo/failed-audio` as WAV files. The folder is readable only by your macOS account and is excluded from Time Machine backups. At launch and after each new failure, Bolo deletes recordings older than 7 days, then the oldest ones beyond 20 recordings or 1 GB in total. The recording that just failed is never the one deleted. A recording is also deleted once its retry succeeds. Each recording has a small JSON file with its time, length, language hint, the bundle ID of the app you were dictating into and the failure reason. There is no transcript in it, because none exists.
+
+To stop keeping failed audio, set `BOLO_SAVE_FAILED_AUDIO=off` in your environment or in `~/.bolo/env`. The next launch deletes everything already kept. Clearing transcript history does not delete kept recordings; use **Delete** in Dictations.
 
 - Can I change the hotkey from Right Option?
 

@@ -784,3 +784,131 @@ def test_long_transcript_last_character_is_reachable():
     assert visible.origin.y > 0
     assert rect.origin.y + view.textContainerInset().height >= visible.origin.y
     assert rect.origin.y + rect.size.height + view.textContainerInset().height <= visible.origin.y + visible.size.height + 1
+
+
+def failed_row(recording_id="1800000000000", **overrides):
+    row = {
+        "id": recording_id,
+        "created_at_ms": 1800000000000,
+        "duration_ms": 12400,
+        "reason": "The speech service timed out.",
+        "retrying": False,
+    }
+    row.update(overrides)
+    return row
+
+
+def _button(tag):
+    from AppKit import NSButton
+
+    button = NSButton.alloc().init()
+    button.setTag_(tag)
+    return button
+
+
+def test_validate_dashboard_keeps_only_valid_failed_recordings():
+    dashboard = dashboard_window.validate_dashboard(fixture_dashboard(failed_audio=[
+        failed_row(),
+        failed_row("1800000000000-2", reason="", retrying=True, path="/Users/x"),
+        failed_row("../../env"),
+        {"id": 5},
+        "junk",
+    ]))
+    rows = dashboard["failed_audio"]
+    assert [row["id"] for row in rows] == ["1800000000000", "1800000000000-2"]
+    assert rows[0]["reason"] == "The speech service timed out."
+    assert rows[1]["reason"] is None and rows[1]["retrying"] is True
+    assert "path" not in rows[1]
+    # Older runtimes send no failed_audio at all.
+    assert dashboard_window.validate_dashboard(fixture_dashboard())["failed_audio"] == []
+
+
+def test_failed_audio_actions_carry_only_a_valid_id():
+    assert dashboard_window.build_action("retry_failed_audio", recording_id="1800000000000") == {
+        "type": "dashboard_action", "action": "retry_failed_audio", "id": "1800000000000",
+    }
+    assert dashboard_window.build_action(
+        "delete_failed_audio", recording_id="1800000000000-3"
+    )["id"] == "1800000000000-3"
+    for bad in (None, "", "../env", "12a", "1-99999"):
+        assert dashboard_window.build_action("retry_failed_audio", recording_id=bad) is None
+
+
+def test_duration_label_reads_like_a_player():
+    assert dashboard_window.duration_label(12400) == "0:12"
+    assert dashboard_window.duration_label(61000) == "1:01"
+    assert dashboard_window.duration_label(None) == "0:00"
+
+
+def test_failed_recordings_lead_the_dictations_list_with_retry_and_delete():
+    refs = build(dashboard=fixture_dashboard(failed_audio=[failed_row()]))["refs"]
+    dashboard_window.select_tab(refs, "dictations")
+    # A dictation stays selected until the failed row is clicked.
+    assert refs["selected_failed_id"] is None
+    emitted = []
+    refs["emitter"] = emitted.append
+    refs["controller"].selectFailed_(_button(0))
+    assert refs["selected_failed_id"] == "1800000000000"
+    assert refs["failed_reason_label"].stringValue() == "The speech service timed out."
+    assert refs["failed_retry_button"].isEnabled()
+    refs["controller"].retryFailed_(refs["failed_retry_button"])
+    refs["controller"].deleteFailed_(refs["failed_delete_button"])
+    assert emitted == [
+        {"type": "dashboard_action", "action": "retry_failed_audio", "id": "1800000000000"},
+        {"type": "dashboard_action", "action": "delete_failed_audio", "id": "1800000000000"},
+    ]
+    # The document view holds a row for the failed recording and the dictation.
+    doc = refs["history_scroll"].documentView()
+    assert doc.bounds().size.height >= 2 * dashboard_window.HOME_ROW_H - 1
+
+
+def test_only_failed_recordings_skip_the_empty_state():
+    refs = build(dashboard=fixture_dashboard(
+        history=[], saved_dictations=0, failed_audio=[failed_row(reason=None)],
+    ))["refs"]
+    dashboard_window.select_tab(refs, "dictations")
+    assert refs["selected_failed_id"] == "1800000000000"
+    # Without a known reason the detail still says what happened.
+    assert "could not transcribe" in refs["failed_reason_label"].stringValue()
+
+
+def test_a_running_retry_disables_both_actions():
+    refs = build(dashboard=fixture_dashboard(
+        history=[], failed_audio=[failed_row(retrying=True)],
+    ))["refs"]
+    dashboard_window.select_tab(refs, "dictations")
+    assert not refs["failed_retry_button"].isEnabled()
+    assert not refs["failed_delete_button"].isEnabled()
+
+
+def test_failed_audio_replies_stay_on_the_dictations_page():
+    refs = build(dashboard=fixture_dashboard(failed_audio=[failed_row()]))["refs"]
+    dashboard_window.select_tab(refs, "dictations")
+    refs["controller"].selectFailed_(_button(0))
+    before = refs.get("settings_status_text")
+    retrying = fixture_dashboard(failed_audio=[failed_row(retrying=True)])
+    assert dashboard_window.apply_dashboard_action_reply(refs, {
+        "type": "dashboard_action_reply", "scope": "failed_audio", "ok": True,
+        "message": "Retrying.", "dashboard": retrying,
+    })
+    assert refs["failed_retry_button"].title() == "Retrying…"
+    assert not refs["failed_retry_button"].isEnabled()
+    # A failed retry keeps the recording and says so beside the actions.
+    assert dashboard_window.apply_dashboard_action_reply(refs, {
+        "type": "dashboard_action_reply", "scope": "failed_audio", "ok": False,
+        "message": "Retry failed. The recording is still kept.",
+        "dashboard": fixture_dashboard(failed_audio=[failed_row()]),
+    })
+    assert refs["failed_status_label"].stringValue() == "Retry failed. The recording is still kept."
+    assert refs["failed_retry_button"].isEnabled()
+    assert refs.get("settings_status_text") == before
+    assert not refs.get("pending_selections")
+    # The retry succeeded: the recording is gone and the new dictation
+    # is selected instead.
+    done = fixture_dashboard(failed_audio=[])
+    assert dashboard_window.apply_dashboard_action_reply(refs, {
+        "type": "dashboard_action_reply", "scope": "failed_audio", "ok": True,
+        "message": "Transcribed.", "dashboard": done,
+    })
+    assert refs["selected_failed_id"] is None
+    assert refs["selected_index"] == 0
