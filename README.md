@@ -182,6 +182,8 @@ export BOLO_QUIET_AUDIO_METHOD="volume"
 
 The volume method leaves output alone when it is muted or already at 10% or lower, and it skips the restore if you change the volume or mute during the dictation, so your own adjustment stands.
 
+Both methods leave audio alone for a dictation when another app is already capturing the microphone, such as Zoom, Teams or a browser tab on a call, so the other person stays audible; the log line `[quiet_audio] skipped reason=mic_in_use apps=...` names the bundle IDs. The check needs macOS 14.2 or later, and on older systems Bolo quiets audio as before.
+
 Bolo can also transcribe on your Mac. With the default `BOLO_LOCAL_STT=auto`, a mid-recording disconnect triggers local recovery first. If local transcription is unavailable, Bolo tries cloud batch recovery. For on-device dictation, install a local model first, then set the following option and restart. This disables cloud streaming, batch uploads, remote cleanup, name repair and rewrites, including any configured LiteLLM connection. Model downloads and software updates are separate.
 
 ```bash

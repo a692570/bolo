@@ -94,3 +94,115 @@ def test_quit_restores_audio_and_stops_reading():
     audio_duck.serve(ducker, io.StringIO("duck 0.02\nquit\nduck 0.02\n"), out)
     assert out.getvalue() == "ok 7\n"
     assert core.calls == [(7, 0.02), (7, 1.0)]
+
+
+class FakeMicCore:
+    """Core Audio's process objects in memory: `(status, entries)`."""
+
+    def __init__(self, entries, status=0):
+        self.entries = entries
+        self.status = status
+
+    def input_processes(self):
+        return self.status, self.entries
+
+
+RUNTIME = 500
+HELPER = 501
+# pid -> parent pid; 600 is a Python helper the runtime launched, 610 is a
+# process that helper started, 900 is Zoom under launchd.
+PARENTS = {HELPER: RUNTIME, 600: RUNTIME, 610: 600, RUNTIME: 1, 900: 1}
+
+
+def mic_check(entries, status=0):
+    return audio_duck.MicCheck(
+        FakeMicCore(entries, status), {RUNTIME, HELPER}, PARENTS.get
+    )
+
+
+def test_no_capturing_process_is_idle():
+    assert mic_check([]).reply() == "ok idle"
+
+
+def test_bolo_runtime_capture_alone_is_idle():
+    # The runtime's own recording is already running when the duck starts.
+    assert mic_check([(RUNTIME, "com.a692570.bolo")]).reply() == "ok idle"
+
+
+def test_python_helpers_bolo_launched_are_excluded_by_pid():
+    entries = [(HELPER, "com.apple.python3"), (600, "com.apple.python3"),
+               (610, "")]
+    assert mic_check(entries).reply() == "ok idle"
+
+
+def test_another_app_capturing_reports_its_bundle_id():
+    entries = [(RUNTIME, "com.a692570.bolo"), (900, "us.zoom.xos")]
+    assert mic_check(entries).reply() == "ok in_use us.zoom.xos"
+
+
+def test_an_unrelated_python_capturing_is_not_mistaken_for_bolo():
+    # Same bundle ID as Bolo's helpers, but not descended from the runtime.
+    entries = [(777, "com.apple.python3")]
+    assert mic_check(entries).reply() == "ok in_use com.apple.python3"
+
+
+def test_several_apps_are_listed_once_each_in_order():
+    entries = [(900, "us.zoom.xos"), (901, "com.google.Chrome.helper"),
+               (902, "us.zoom.xos")]
+    assert (
+        mic_check(entries).reply()
+        == "ok in_use us.zoom.xos,com.google.Chrome.helper"
+    )
+
+
+def test_unreadable_pid_counts_as_another_process():
+    assert mic_check([(None, "com.tinyspeck.slackmacgap")]).reply() == (
+        "ok in_use com.tinyspeck.slackmacgap"
+    )
+
+
+def test_missing_bundle_id_falls_back_to_pid_and_is_log_safe():
+    assert mic_check([(903, "")]).reply() == "ok in_use pid:903"
+    assert mic_check([(None, "")]).reply() == "ok in_use unknown"
+    assert mic_check([(904, "odd id,with space")]).reply() == (
+        "ok in_use odd_id_with_space"
+    )
+
+
+def test_unavailable_process_list_reports_mic_unavailable():
+    # Before macOS 14.2 the property is unknown ('who?' = 2003332927).
+    assert mic_check(None, status=2003332927).reply() == (
+        "err mic_unavailable 2003332927"
+    )
+
+
+def test_ancestor_walk_stops_on_loops_and_unknown_parents():
+    looping = {700: 701, 701: 700}
+    assert not audio_duck.is_bolo_process(700, {RUNTIME}, looping.get)
+    assert not audio_duck.is_bolo_process(800, {RUNTIME}, {}.get)
+    assert audio_duck.is_bolo_process(610, {RUNTIME}, PARENTS.get)
+
+
+def test_bolo_pids_prefer_the_runtime_pid_from_the_environment():
+    assert audio_duck.bolo_pids({"BOLO_PARENT_PID": "42"}, 7, 8) == {7, 42}
+    assert audio_duck.bolo_pids({}, 7, 8) == {7, 8}
+    assert audio_duck.bolo_pids({"BOLO_PARENT_PID": "junk"}, 7, 8) == {7, 8}
+    assert audio_duck.bolo_pids({"BOLO_PARENT_PID": "0"}, 7, 8) == {7, 8}
+
+
+def test_mic_protocol_line_and_missing_check():
+    ducker = audio_duck.Ducker(FakeCore())
+    check = mic_check([(900, "us.zoom.xos")])
+    assert audio_duck.handle_line(ducker, "mic\n", check) == (
+        "ok in_use us.zoom.xos"
+    )
+    assert audio_duck.handle_line(ducker, "mic\n") == "err mic_unavailable 0"
+
+
+def test_mic_check_never_ducks():
+    core = FakeCore()
+    ducker = audio_duck.Ducker(core)
+    out = io.StringIO()
+    audio_duck.serve(ducker, io.StringIO("mic\n"), out, mic_check([]))
+    assert out.getvalue() == "ok idle\n"
+    assert core.calls == []
