@@ -1519,8 +1519,108 @@ const STREAM_CLOSE_FRAME: &str = r#"{"type":"CloseStream"}"#;
 /// ends a turn at a short thinking pause and punctuates the fragment as a full
 /// sentence ("things that you wrote. Under that."). Holding the turn open lets
 /// the model punctuate the whole thought. The service still ends a turn after
-/// about 5 s of silence when asked for more (measured 2026-12-16).
+/// about 5 s of silence when asked for more (measured 2026-12-16), so
+/// `PauseGate` keeps longer pauses from reaching it.
 const ASSEMBLYAI_TURN_SILENCE_MS: u32 = 5_000;
+
+/// The longest stretch of silence Bolo streams to `AssemblyAI`. The service
+/// ends a turn at 5 s of silence however long it is asked to wait: on
+/// 2026-12-22, `max_turn_silence=10000` and `mode=manual` both still split
+/// "Please send the revised meeting notes. To the entire team" at a 5 s gap.
+/// Past this point Bolo stops sending the pause, so a long pause reaches the
+/// service as a short one and the turn stays open. The same probe with up to
+/// 40 s of unsent pause kept the socket open and the sentence whole. The
+/// recording keeps every sample for the batch and local fallbacks.
+const ASSEMBLYAI_STREAMED_SILENCE: Duration = Duration::from_millis(2_500);
+
+/// Audio from the end of a skipped pause, sent just before the next speech so
+/// the first syllable after a long pause is not clipped.
+const SKIPPED_PAUSE_PREROLL: Duration = Duration::from_millis(300);
+
+/// Decides which streamed chunks reach the service during a long pause. A
+/// chunk is quiet when every 20 ms frame in it sits under the same quiet bar
+/// trailing capture uses, so a room too loud for that bar never skips audio
+/// and behaves as it did before.
+struct PauseGate {
+    enabled: bool,
+    sample_rate: u32,
+    frame_rms: Vec<f32>,
+    peak_rms: f32,
+    quiet_samples: usize,
+    held: VecDeque<Vec<i16>>,
+    held_samples: usize,
+    skipped_samples: usize,
+    streamed_limit: usize,
+    preroll: usize,
+}
+
+impl PauseGate {
+    /// A gate that skips nothing unless `enabled`.
+    fn new(sample_rate: u32, enabled: bool) -> Self {
+        let samples = |duration: Duration| {
+            usize::try_from(u128::from(sample_rate) * duration.as_millis() / 1_000)
+                .unwrap_or(usize::MAX)
+        };
+        Self {
+            enabled,
+            sample_rate,
+            frame_rms: Vec::new(),
+            peak_rms: 0.0,
+            quiet_samples: 0,
+            held: VecDeque::new(),
+            held_samples: 0,
+            skipped_samples: 0,
+            streamed_limit: samples(ASSEMBLYAI_STREAMED_SILENCE),
+            preroll: samples(SKIPPED_PAUSE_PREROLL),
+        }
+    }
+
+    /// The chunks to send now, in order. Empty while a long pause is skipped.
+    fn admit(&mut self, chunk: Vec<i16>) -> Vec<Vec<i16>> {
+        if !self.enabled {
+            return vec![chunk];
+        }
+        let frames = frame_rms_series(&chunk, self.sample_rate);
+        let loudest = frames.iter().copied().fold(0.0_f32, f32::max);
+        let bar = trailing_stop_threshold(noise_floor_rms(&self.frame_rms), self.peak_rms);
+        self.peak_rms = self.peak_rms.max(loudest);
+        self.frame_rms.extend(frames);
+        if !bar.is_some_and(|bar| loudest < bar) {
+            self.quiet_samples = 0;
+            self.held_samples = 0;
+            let mut chunks: Vec<_> = self.held.drain(..).collect();
+            chunks.push(chunk);
+            return chunks;
+        }
+        self.quiet_samples = self.quiet_samples.saturating_add(chunk.len());
+        if self.quiet_samples <= self.streamed_limit {
+            return vec![chunk];
+        }
+        self.held_samples += chunk.len();
+        self.held.push_back(chunk);
+        while self.held_samples > self.preroll {
+            let Some(oldest) = self.held.pop_front() else {
+                break;
+            };
+            self.held_samples -= oldest.len();
+            self.skipped_samples += oldest.len();
+        }
+        Vec::new()
+    }
+
+    /// Pause audio that never reached the service, counting audio still held
+    /// when the dictation ends.
+    fn skipped(&self) -> Duration {
+        let samples = u64::try_from(self.skipped_samples + self.held_samples).unwrap_or(u64::MAX);
+        Duration::from_millis(samples * 1_000 / u64::from(self.sample_rate.max(1)))
+    }
+    fn log_skipped(&self) {
+        let skipped = self.skipped();
+        if !skipped.is_zero() {
+            info!("[stt] streaming_pause_skipped ms={}", skipped.as_millis());
+        }
+    }
+}
 
 async fn run_stt_stream(
     api_key: String,
@@ -1569,18 +1669,22 @@ async fn run_stt_stream(
     let (mut write, mut read) = socket.split();
     let mut input_closed = false;
     let mut close_deadline = None;
+    let mut pause_gate = PauseGate::new(STREAMING_SAMPLE_RATE, engine == "AssemblyAI");
     loop {
         while !input_closed {
             match receiver.try_recv() {
                 Ok(samples) => {
-                    write
-                        .send(Message::Binary(pcm_bytes(&samples).into()))
-                        .await
-                        .map_err(|error| error.to_string())?;
+                    for chunk in pause_gate.admit(samples) {
+                        write
+                            .send(Message::Binary(pcm_bytes(&chunk).into()))
+                            .await
+                            .map_err(|error| error.to_string())?;
+                    }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     input_closed = true;
+                    pause_gate.log_skipped();
                     // Arm once. Re-reading the disconnected channel used to
                     // move the deadline forward forever on a silent socket.
                     close_deadline = Some(Instant::now() + STREAMING_DRAIN_MAX);
@@ -17300,19 +17404,20 @@ mod tests {
         EchoVerdict, EditLearningClaim, EscapeHotkey, InsertMethod, KeyEntrySpec,
         LEARNING_UNREADABLE_LINE, LaunchRequestAction, LearnedPair, LearnedVocabulary,
         LocalSttMode, LocalWhisperHandle, LockMeta, MicrophoneDescriptor, MicrophoneSelection,
-        ONBOARDING_MARKER_VERSION, OnboardingStatus, OverlayPhase, PreparedText, PromptBinding,
-        RecordingCommand, RecordingEvent, RecordingFsm, STREAMING_DRAIN_MIN, STT_RETRY_SAMPLE_RATE,
-        StreamingConnectionState, StreamingProvider, StreamingRecording, StreamingTranscript,
-        SttFallback, SttResult, TRANSCRIPT_HISTORY_LIMIT, TextReplacement, TranscriptHistoryEntry,
-        UpdateNotice, UpdateOutcome, UsageCounters, WindowRow, WizardSpec,
-        accessibility_fix_detail, aligned_span_score, apply_text_replacements,
-        apply_vocabulary_corrections_with_matches, arbitrate, batch_retry_plan,
-        batch_transcript_after_echo, build_cleanup_user_content, build_rewrite_user_content,
-        build_stt_prompt, canonicalize_known_terms, chunk_samples_for, cleanup_decision,
-        cleanup_max_tokens, cleanup_profile, cleanup_prompt, cleanup_prompt_overrides,
-        cleanup_prompts_path, consume_open_dashboard_request_at, contains_word_verbatim,
-        content_words, dashboard_accessibility_state, dashboard_cleanup_mode, dashboard_payload,
-        dashboard_provider_label, derive_word_correction, downsample_wav_16k_mono, edit_distance,
+        ONBOARDING_MARKER_VERSION, OnboardingStatus, OverlayPhase, PauseGate, PreparedText,
+        PromptBinding, RecordingCommand, RecordingEvent, RecordingFsm, STREAMING_DRAIN_MIN,
+        STREAMING_SAMPLE_RATE, STT_RETRY_SAMPLE_RATE, StreamingConnectionState, StreamingProvider,
+        StreamingRecording, StreamingTranscript, SttFallback, SttResult, TRANSCRIPT_HISTORY_LIMIT,
+        TextReplacement, TranscriptHistoryEntry, UpdateNotice, UpdateOutcome, UsageCounters,
+        WindowRow, WizardSpec, accessibility_fix_detail, aligned_span_score,
+        apply_text_replacements, apply_vocabulary_corrections_with_matches, arbitrate,
+        batch_retry_plan, batch_transcript_after_echo, build_cleanup_user_content,
+        build_rewrite_user_content, build_stt_prompt, canonicalize_known_terms, chunk_samples_for,
+        cleanup_decision, cleanup_max_tokens, cleanup_profile, cleanup_prompt,
+        cleanup_prompt_overrides, cleanup_prompts_path, consume_open_dashboard_request_at,
+        contains_word_verbatim, content_words, dashboard_accessibility_state,
+        dashboard_cleanup_mode, dashboard_payload, dashboard_provider_label,
+        derive_word_correction, downsample_wav_16k_mono, edit_distance,
         edit_learning_context_diverged, empty_retry_engages, empty_transcript_error,
         enforce_learned_vocabulary_cap, escape_hotkey_line, fallback_reason_after_trust_recheck,
         final_refine_choice, final_streaming_result_is_ready_elapsed,
@@ -23096,6 +23201,106 @@ mod tests {
         assert!(!preview_text_is_new(None, ""));
     }
 
+    // ==== Pause gate (long pauses kept from AssemblyAI) ====
+
+    /// 60 ms at the 16 kHz wire rate, the size the streaming chunker sends.
+    const GATE_CHUNK: usize = 960;
+
+    /// A chunk whose RMS is about `amplitude / 32768`.
+    fn gate_chunk(amplitude: i16) -> Vec<i16> {
+        (0..GATE_CHUNK)
+            .map(|index| {
+                if index % 2 == 0 {
+                    amplitude
+                } else {
+                    -amplitude
+                }
+            })
+            .collect()
+    }
+
+    /// Feeds `count` copies of a chunk and returns what the gate sent.
+    fn gate_feed(gate: &mut PauseGate, amplitude: i16, count: usize) -> Vec<Vec<i16>> {
+        (0..count)
+            .flat_map(|_| gate.admit(gate_chunk(amplitude)))
+            .collect()
+    }
+
+    const GATE_SPEECH: i16 = 1_600; // RMS 0.049, a built-in mic speech peak
+    const GATE_ROOM: i16 = 13; // RMS 0.0004, a quiet room
+    const GATE_LOUD_ROOM: i16 = 650; // RMS 0.020, louder than the quiet bar's cap
+
+    #[test]
+    fn pause_gate_skips_the_middle_of_a_long_pause_and_keeps_every_word() {
+        let mut gate = PauseGate::new(STREAMING_SAMPLE_RATE, true);
+        let lead_in = gate_feed(&mut gate, GATE_ROOM, 9); // the room before the first word
+        let before = gate_feed(&mut gate, GATE_SPEECH, 17);
+        let pause = gate_feed(&mut gate, GATE_ROOM, 100); // 6 s
+        // Released mid-pause, the skipped audio includes what is still held.
+        let held_at_release = gate.skipped();
+        let resumed = gate_feed(&mut gate, GATE_SPEECH, 17);
+
+        assert_eq!(lead_in.len(), 9);
+        assert_eq!(before.len(), 17);
+        // 2.5 s streamed as it happens, then nothing until speech returns.
+        assert_eq!(pause.len(), 41);
+        assert_eq!(held_at_release, std::time::Duration::from_millis(3_540));
+        // The last 300 ms of the pause go out just ahead of the next word.
+        assert_eq!(resumed.len(), 5 + 17);
+        assert!(
+            resumed[..5]
+                .iter()
+                .all(|chunk| chunk == &gate_chunk(GATE_ROOM))
+        );
+        assert!(
+            resumed[5..]
+                .iter()
+                .all(|chunk| chunk == &gate_chunk(GATE_SPEECH))
+        );
+        assert_eq!(gate.skipped(), std::time::Duration::from_millis(3_240));
+    }
+
+    #[test]
+    fn pause_gate_streams_a_short_pause_untouched() {
+        let mut gate = PauseGate::new(STREAMING_SAMPLE_RATE, true);
+        let sent = [
+            gate_feed(&mut gate, GATE_ROOM, 9),
+            gate_feed(&mut gate, GATE_SPEECH, 17),
+            gate_feed(&mut gate, GATE_ROOM, 40), // 2.4 s
+            gate_feed(&mut gate, GATE_SPEECH, 17),
+        ]
+        .concat();
+        assert_eq!(sent.len(), 83);
+        assert!(gate.skipped().is_zero());
+    }
+
+    #[test]
+    fn pause_gate_never_skips_audio_in_a_room_too_loud_to_call_quiet() {
+        let mut gate = PauseGate::new(STREAMING_SAMPLE_RATE, true);
+        let sent = [
+            gate_feed(&mut gate, GATE_LOUD_ROOM, 9),
+            gate_feed(&mut gate, GATE_SPEECH, 17),
+            gate_feed(&mut gate, GATE_LOUD_ROOM, 100),
+            gate_feed(&mut gate, GATE_SPEECH, 17),
+        ]
+        .concat();
+        assert_eq!(sent.len(), 143);
+        assert!(gate.skipped().is_zero());
+    }
+
+    #[test]
+    fn pause_gate_leaves_other_engines_untouched() {
+        let mut gate = PauseGate::new(STREAMING_SAMPLE_RATE, false);
+        let sent = [
+            gate_feed(&mut gate, GATE_ROOM, 9),
+            gate_feed(&mut gate, GATE_SPEECH, 17),
+            gate_feed(&mut gate, GATE_ROOM, 100),
+        ]
+        .concat();
+        assert_eq!(sent.len(), 126);
+        assert!(gate.skipped().is_zero());
+    }
+
     // ==== Audio hub (press-to-capture backlog replay) ====
 
     fn hub_samples(receiver: &mpsc::Receiver<Vec<i16>>) -> Vec<i16> {
@@ -23178,12 +23383,7 @@ mod tests {
         // samples, with the box filter averaging each group of three.
         let hub = AudioHub::new(std::time::Instant::now());
         let (sender, receiver) = mpsc::channel();
-        hub.attach(
-            "streaming_preview",
-            sender,
-            48_000,
-            super::STREAMING_SAMPLE_RATE,
-        );
+        hub.attach("streaming_preview", sender, 48_000, STREAMING_SAMPLE_RATE);
         hub.on_audio(&[300; 2_880 * 2]);
         let chunks: Vec<Vec<i16>> = receiver.try_iter().collect();
         assert_eq!(chunks.len(), 2);
