@@ -115,6 +115,9 @@ pub(crate) fn qwen_runs_first(recording_duration: Duration) -> bool {
     recording_duration >= QWEN_LEADS_CLIP_THRESHOLD
 }
 
+/// How many vocabulary terms the context prompt carries.
+pub(crate) const CONTEXT_TERM_LIMIT: usize = 50;
+
 /// The qwen rung's context prompt from Bolo's vocabulary, mirroring the
 /// cloud rung's prompt terms (the first 50): qwen3-asr's `transcribe`
 /// accepts a free-form `context` string its own docs show as a
@@ -126,7 +129,7 @@ pub(crate) fn vocabulary_context(terms: &[String]) -> Option<String> {
     }
     let joined = terms
         .iter()
-        .take(50)
+        .take(CONTEXT_TERM_LIMIT)
         .map(String::as_str)
         .collect::<Vec<_>>()
         .join(", ");

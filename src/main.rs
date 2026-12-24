@@ -182,6 +182,13 @@ const RETRY_BUDGET_SHARE: f32 = 0.9;
 /// dictations measure seconds, and 1.2s clears the 1s `MIN_RECORDING` gate
 /// with room for the fastest single word.
 const EMPTY_RETRY_MIN_DURATION_MS: u64 = 1_200;
+/// Most speech-level audio a recording can hold and still count as an
+/// accidental press once the stream and the batch check both heard nothing.
+/// Accidental presses measured 120 and 220 ms; the shortest real dictation in
+/// the same log measured 440 ms (2026-12-23, 280 recordings).
+const ACCIDENTAL_PRESS_MAX_SPEECH: Duration = Duration::from_millis(300);
+/// Error text for a speech request that succeeded but returned no words.
+const EMPTY_STT_RESPONSE: &str = "STT returned empty transcript";
 const UPDATE_RESTART_EXIT_CODE: i32 = 42;
 /// How long after a paste the first edit still marks the history entry as
 /// edited for the quality telemetry.
@@ -1436,6 +1443,41 @@ fn empty_retry_engages(
     !stream_died_mid_session
         && transcript_is_empty
         && recording_duration >= Duration::from_millis(EMPTY_RETRY_MIN_DURATION_MS)
+}
+
+/// Whether a stream stayed connected through release without an error and
+/// returned no words. A stream that failed proves nothing about the audio.
+fn stream_heard_nothing(result: &Mutex<StreamingTranscript>) -> bool {
+    result.lock().is_ok_and(|result| {
+        result.connection == StreamingConnectionState::Connected
+            && result.error.is_none()
+            && !result.stream_died_mid_session
+            && best_streaming_text(&result).is_none()
+    })
+}
+
+/// Whether a speech request answered and found no words. Timeouts and server
+/// errors are not answers.
+fn is_empty_stt_answer(answer: &Result<String, AppError>) -> bool {
+    match answer {
+        Ok(text) => text.trim().is_empty(),
+        Err(AppError::EmptyTranscriptWithAudio { .. }) => true,
+        Err(AppError::Transcription(message)) => message == EMPTY_STT_RESPONSE,
+        Err(_) => false,
+    }
+}
+
+/// Whether to stop instead of trying more models: the stream and the batch
+/// check both answered with nothing, and the recording holds too little sound
+/// to be a dictation. Longer audio keeps every retry, because the endpoint has
+/// returned empty transcripts for real speech (2026-09-14).
+fn is_accidental_press(
+    stream_heard_nothing: bool,
+    verified: &Result<String, AppError>,
+    speech_frames: usize,
+) -> bool {
+    let speech = Duration::from_millis(speech_frames.saturating_mul(SPEECH_FRAME_MS) as u64);
+    stream_heard_nothing && is_empty_stt_answer(verified) && speech <= ACCIDENTAL_PRESS_MAX_SPEECH
 }
 
 fn streaming_batch_fallback_reason(
@@ -3879,6 +3921,7 @@ impl App {
             .streaming
             .as_ref()
             .is_some_and(StreamingRecording::stream_died_mid_session);
+        let mut nothing_heard = false;
         let stt_started = Instant::now();
         metrics.audio_duration = Some(stt_started.duration_since(released_at));
         // Offline mode never attaches a cloud sink at press time.
@@ -3927,6 +3970,7 @@ impl App {
                         .spawn(move || app.verify_streaming_transcript(&payload))
                 };
                 let mut batch = self.config.final_refine.then(start_batch);
+                let stream_state = Arc::clone(&streaming.result);
                 let result = streaming.finish_with_backstop(
                     trailing.quiet_since,
                     || {
@@ -3964,8 +4008,21 @@ impl App {
                 } else {
                     warn!("[stt] streaming_empty_fallback");
                     let verified = verify();
-                    metrics.route = "recovery";
-                    self.recover_stream(verified, &wav, &recording.warmup)
+                    nothing_heard = is_accidental_press(
+                        stream_heard_nothing(&stream_state),
+                        &verified,
+                        speech.speech_frame_count,
+                    );
+                    if nothing_heard {
+                        info!(
+                            "[stt] nothing_heard {}",
+                            serde_json::json!({"speech_frames": speech.speech_frame_count})
+                        );
+                        SttResult::default()
+                    } else {
+                        metrics.route = "recovery";
+                        self.recover_stream(verified, &wav, &recording.warmup)
+                    }
                 }
             }
         } else {
@@ -4003,24 +4060,24 @@ impl App {
         // sub-second clip cannot prove the speaker said anything, local
         // or cloud. A session the stream-death flag already rescued is
         // excluded: its offline ladder answered once above, and with the
-        // same local ladder should not run twice.
+        // same local ladder should not run twice. So is an accidental press:
+        // two services already heard nothing in it.
         if self.dictation_cancelled(generation) {
             metrics.outcome = "cancelled";
             info!("[cancel] pipeline_stopped stage=stt");
             return Ok(());
         }
-        let stt =
-            if empty_retry_engages(stream_died_mid_session, stt.text.trim().is_empty(), elapsed) {
-                self.local_stt_auto_attempt(&samples, recording.sample_rate, elapsed)
-                    .map_or(stt, SttResult::verbatim_local)
-            } else {
-                stt
-            };
+        let stt = if !nothing_heard
+            && empty_retry_engages(stream_died_mid_session, stt.text.trim().is_empty(), elapsed)
+        {
+            self.local_stt_auto_attempt(&samples, recording.sample_rate, elapsed)
+                .map_or(stt, SttResult::verbatim_local)
+        } else {
+            stt
+        };
         if stt.text.trim().is_empty() {
             self.keep_in_flight_audio(generation, EMPTY_TRANSCRIPT_REASON);
-            return Err(AppError::Transcription(String::from(
-                "STT returned empty transcript",
-            )));
+            return Err(AppError::Transcription(String::from(EMPTY_STT_RESPONSE)));
         }
         if stt.from_local && metrics.route != "local" {
             metrics.route = "local_fallback";
@@ -4627,6 +4684,25 @@ impl App {
         }
     }
 
+    /// A qwen transcript without any recited vocabulary prompt. Empty when
+    /// the prompt was all it held, which hands the ladder to whisper.
+    fn without_qwen_echo(&self, text: String, vocabulary: &[String]) -> String {
+        match qwen_transcript_after_echo(&text, vocabulary) {
+            BatchEcho::Transcript(_) => text,
+            BatchEcho::Stripped { cleaned, fragment } => {
+                info!(
+                    "[stt] local_qwen_echo_stripped {}",
+                    self.log_text(&fragment)
+                );
+                cleaned
+            }
+            BatchEcho::EchoedEntirely => {
+                warn!("[stt] local_qwen_echo_discarded {}", self.log_text(&text));
+                String::new()
+            }
+        }
+    }
+
     /// The qwen rung of the offline ladder: transcribe the captured
     /// samples through the managed qwen3-asr MLX sidecar on a worker
     /// thread under the same recording-derived budget the other rungs
@@ -4677,8 +4753,8 @@ impl App {
         )?;
         // The vocabulary rides as qwen's context prompt, the same
         // first-50-terms cap the cloud rung's prompt uses.
-        let context =
-            qwen_sidecar::vocabulary_context(&self.vocabulary_snapshot().unwrap_or_default());
+        let vocabulary = self.vocabulary_snapshot().unwrap_or_default();
+        let context = qwen_sidecar::vocabulary_context(&vocabulary);
         let budget = local_whisper::local_stt_budget(recording_duration);
         info!(
             "[stt] local_qwen_started {}",
@@ -4712,6 +4788,7 @@ impl App {
             }
             outcome
         });
+        let result = result.map(|text| self.without_qwen_echo(text, &vocabulary));
         match result {
             Ok(text) if !text.trim().is_empty() => {
                 info!(
@@ -13989,7 +14066,7 @@ fn parse_stt_fallback(value: &str) -> Option<SttFallback> {
 /// app could not have recorded keep the plain terminal error, so accidental
 /// holds never spin.
 fn empty_transcript_error(wav: &[u8]) -> AppError {
-    let terminal = || AppError::Transcription(String::from("STT returned empty transcript"));
+    let terminal = || AppError::Transcription(String::from(EMPTY_STT_RESPONSE));
     let Some(parsed) = parse_wav_pcm16(wav) else {
         return terminal();
     };
@@ -14210,6 +14287,25 @@ fn batch_transcript_after_echo(transcript: &str, prompt_terms: Option<&[String]>
         }
         EchoVerdict::EchoedEntirely => BatchEcho::EchoedEntirely,
     }
+}
+
+/// The echo check for the on-device qwen model, which recites its vocabulary
+/// prompt when a clip holds no speech (2026-12-23: silence, clicks and noise
+/// all did). The prompt opens with a "Vocabulary:" label that qwen sometimes
+/// repeats, so the label counts as the first term.
+fn qwen_transcript_after_echo(transcript: &str, vocabulary: &[String]) -> BatchEcho {
+    if vocabulary.is_empty() {
+        return BatchEcho::Transcript(transcript.to_owned());
+    }
+    let terms: Vec<String> = std::iter::once(String::from("Vocabulary"))
+        .chain(
+            vocabulary
+                .iter()
+                .take(qwen_sidecar::CONTEXT_TERM_LIMIT)
+                .cloned(),
+        )
+        .collect();
+    batch_transcript_after_echo(transcript, Some(&terms))
 }
 
 fn non_empty_transcript(text: Option<&str>, provider: &str) -> Result<String, AppError> {
@@ -17380,7 +17476,7 @@ fn retry_transcript(
     }
     let cloud_error = match cloud() {
         Ok(text) if !text.trim().is_empty() => return Ok(SttResult::verbatim(text)),
-        Ok(_) => AppError::Transcription(String::from("STT returned empty transcript")),
+        Ok(_) => AppError::Transcription(String::from(EMPTY_STT_RESPONSE)),
         Err(error) => error,
     };
     if matches!(local_stt, LocalSttMode::Auto)
@@ -23249,6 +23345,72 @@ mod tests {
     }
 
     #[test]
+    fn only_a_clean_empty_stream_counts_as_hearing_nothing() {
+        use StreamingConnectionState::{Connected, Dead, Pending};
+        let heard_nothing = |connection, transcript| {
+            super::stream_heard_nothing(&streaming_recording(connection, transcript).result)
+        };
+        assert!(heard_nothing(Connected, StreamingTranscript::default()));
+        assert!(!heard_nothing(Pending, StreamingTranscript::default()));
+        assert!(!heard_nothing(Dead, StreamingTranscript::default()));
+        assert!(!heard_nothing(
+            Connected,
+            StreamingTranscript {
+                error: Some(String::from("closed")),
+                ..StreamingTranscript::default()
+            }
+        ));
+        assert!(!heard_nothing(
+            Connected,
+            StreamingTranscript {
+                stream_died_mid_session: true,
+                ..StreamingTranscript::default()
+            }
+        ));
+        assert!(!heard_nothing(
+            Connected,
+            StreamingTranscript {
+                latest_partial: Some(String::from("yes")),
+                ..StreamingTranscript::default()
+            }
+        ));
+    }
+
+    #[test]
+    fn an_accidental_press_stops_only_when_both_services_heard_nothing() {
+        let empty_with_audio = || {
+            Err(AppError::EmptyTranscriptWithAudio {
+                duration_ms: 1_292,
+                rms: 0.05,
+            })
+        };
+        // What the batch check returns for silence.
+        let silent = Err(empty_transcript_error(&[]));
+        assert!(super::is_accidental_press(true, &silent, 0));
+        assert!(super::is_accidental_press(true, &empty_with_audio(), 11));
+        assert!(super::is_accidental_press(true, &empty_with_audio(), 15));
+        // Enough sound to be a word keeps every retry.
+        assert!(!super::is_accidental_press(true, &empty_with_audio(), 16));
+        // A failed stream or a failed check proves nothing about the audio.
+        assert!(!super::is_accidental_press(false, &empty_with_audio(), 11));
+        for failed in [
+            AppError::RateLimited,
+            AppError::Transcription(String::from("401 Unauthorized: check TELNYX_API_KEY")),
+            AppError::TranscriptionStatus {
+                status: 503,
+                message: String::new(),
+            },
+        ] {
+            assert!(!super::is_accidental_press(true, &Err(failed), 11));
+        }
+        assert!(!super::is_accidental_press(
+            true,
+            &Ok(String::from("yes")),
+            11
+        ));
+    }
+
+    #[test]
     fn the_empty_retry_gate_skips_sessions_recovered_offline() {
         // A mid-session stream death routes release to the offline
         // ladder once; the gate must not re-run anything after it.
@@ -24414,6 +24576,48 @@ mod tests {
         assert_eq!(
             batch_transcript_after_echo("", Some(&terms)),
             BatchEcho::Transcript(String::new())
+        );
+    }
+
+    #[test]
+    fn qwen_reciting_its_vocabulary_prompt_is_discarded() {
+        let terms = echo_terms(["Kubernetes", "Docker", "Mac Mini", "Istio", "Prometheus"]);
+        // The shapes the real model returned for clips without speech: the
+        // start of the list, with and without the prompt's label.
+        for echo in [
+            "Kubernetes, Docker, Mac Mini, Istio",
+            "Vocabulary: Kubernetes, Docker, Mac Mini, Istio, Prometheus.",
+        ] {
+            assert_eq!(
+                super::qwen_transcript_after_echo(echo, &terms),
+                BatchEcho::EchoedEntirely,
+                "{echo}"
+            );
+        }
+        // An echo after real speech loses the label along with the list.
+        assert_eq!(
+            super::qwen_transcript_after_echo(
+                "ship it today. Vocabulary: Kubernetes, Docker, Mac Mini",
+                &terms
+            ),
+            BatchEcho::Stripped {
+                cleaned: String::from("ship it today."),
+                fragment: String::from("Vocabulary: Kubernetes, Docker, Mac Mini"),
+            }
+        );
+        for speech in [
+            "Compare Kubernetes, Docker, and Istio for me",
+            "Restart Docker on the Mac Mini",
+        ] {
+            assert_eq!(
+                super::qwen_transcript_after_echo(speech, &terms),
+                BatchEcho::Transcript(String::from(speech))
+            );
+        }
+        // Without vocabulary no prompt is sent, so nothing can be an echo.
+        assert_eq!(
+            super::qwen_transcript_after_echo("Vocabulary", &[]),
+            BatchEcho::Transcript(String::from("Vocabulary"))
         );
     }
 
