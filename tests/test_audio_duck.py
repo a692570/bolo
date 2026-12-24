@@ -1,5 +1,6 @@
 """Protocol and restore rules for the CoreAudio duck helper."""
 
+import ctypes
 import io
 
 import audio_duck
@@ -118,6 +119,54 @@ def mic_check(entries, status=0):
     return audio_duck.MicCheck(
         FakeMicCore(entries, status), {RUNTIME, HELPER}, PARENTS.get
     )
+
+
+class FakeProcessCore(audio_duck.CoreAudio):
+    """The real process scan over in-memory process objects:
+    `{pid: (running_input, input_device_count, device_list_status)}`."""
+
+    def __init__(self, processes):
+        self.processes = processes
+        self._lib = self
+
+    def _process_objects(self):
+        return 0, list(self.processes)
+
+    def _bundle_id(self, process):
+        return "app.%d" % process
+
+    def _read(self, object_id, selector, value):
+        if selector == audio_duck.PROCESS_PID:
+            value.value = object_id
+        else:
+            assert selector == audio_duck.PROCESS_IS_RUNNING_INPUT
+            value.value = self.processes[object_id][0]
+        return 0
+
+    def AudioObjectGetPropertyDataSize(self, object_id, address, _qualifier_size,
+                                       _qualifier, size):
+        asked = address._obj
+        assert asked.selector == audio_duck._fourcc("pdv#")
+        assert asked.scope == audio_duck._fourcc("inpt")
+        _running, devices, status = self.processes[object_id]
+        size._obj.value = devices * ctypes.sizeof(ctypes.c_uint32)
+        return status
+
+
+def test_running_input_without_an_input_device_is_not_a_mic_user():
+    # MediaRemoteUIService: running input for hours, no input device.
+    core = FakeProcessCore({74: (1, 0, 0)})
+    assert core.input_processes() == (0, [])
+
+
+def test_running_input_with_an_input_device_is_a_mic_user():
+    core = FakeProcessCore({74: (1, 0, 0), 90: (1, 1, 0), 91: (0, 1, 0)})
+    assert core.input_processes() == (0, [(90, "app.90")])
+
+
+def test_an_unreadable_device_list_still_counts_as_a_mic_user():
+    core = FakeProcessCore({90: (1, 0, 2003332927)})
+    assert core.input_processes() == (0, [(90, "app.90")])
 
 
 def test_no_capturing_process_is_idle():

@@ -20,8 +20,10 @@ Replies: `ok <device_id>`, `skip <reason>`, or `err <reason> <status>`.
 
 The `mic` check reads Core Audio process objects (macOS 14.2 and later:
 kAudioHardwarePropertyProcessObjectList, then each process's
-kAudioProcessPropertyIsRunningInput, PID and bundle ID). Bolo's own processes
-are left out by PID: the runtime named in BOLO_PARENT_PID (or this helper's
+kAudioProcessPropertyIsRunningInput, input devices, PID and bundle ID). A
+process with no input device is not using a microphone: macOS's
+MediaRemoteUIService reports running input for hours that way. Bolo's own
+processes are left out by PID: the runtime named in BOLO_PARENT_PID (or this helper's
 parent when it is unset), this helper, and anything descended from the
 runtime, such as the Python helpers it launched. The runtime captures the
 microphone itself, so its own recording never counts as a call. Only bundle
@@ -53,6 +55,7 @@ PROCESS_OBJECT_LIST = "prs#"
 PROCESS_PID = "ppid"
 PROCESS_BUNDLE_ID = "pbid"
 PROCESS_IS_RUNNING_INPUT = "piri"
+PROCESS_DEVICES = "pdv#"
 CF_STRING_ENCODING_UTF8 = 0x08000100
 # libproc flavor that returns struct proc_bsdshortinfo (sys/proc_info.h).
 PROC_PIDT_SHORTBSDINFO = 13
@@ -223,8 +226,18 @@ class CoreAudio:
             # The property hands back a retained CFString.
             self._cf.CFRelease(ref)
 
+    def _has_input_device(self, process):
+        """Whether the process is using an input device. An unreadable list
+        counts as yes: missing a call is worse than skipping one duck."""
+        address = _PropertyAddress(_fourcc(PROCESS_DEVICES), _fourcc("inpt"), 0)
+        size = ctypes.c_uint32(0)
+        status = self._lib.AudioObjectGetPropertyDataSize(
+            process, ctypes.byref(address), 0, None, ctypes.byref(size)
+        )
+        return status != NO_ERR or size.value > 0
+
     def input_processes(self):
-        """`(status, entries)` for processes capturing audio input now.
+        """`(status, entries)` for processes capturing from an input device.
 
         Each entry is `(pid, bundle_id)`; pid is None when it cannot be read
         and bundle_id is "" when the process has none. entries is None when
@@ -244,7 +257,7 @@ class CoreAudio:
             running = ctypes.c_uint32(0)
             if self._read(process, PROCESS_IS_RUNNING_INPUT, running) != NO_ERR:
                 continue
-            if running.value == 0:
+            if running.value == 0 or not self._has_input_device(process):
                 continue
             pid = ctypes.c_int32(0)
             readable = self._read(process, PROCESS_PID, pid) == NO_ERR
