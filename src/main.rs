@@ -135,6 +135,9 @@ const NOISE_FLOOR_PERCENTILE: f64 = 0.10;
 /// Below this the percentile is meaningless. Frames are `SPEECH_FRAME_MS`, so 25
 /// frames is ~0.5s of audio.
 const NOISE_FLOOR_MIN_FRAMES: usize = 25;
+/// The part of each quiet stretch the word-rate check still counts as speaking
+/// time. Anything longer is a pause to think, not a sign of missing words.
+const WORD_RATE_PAUSE_ALLOWANCE: Duration = Duration::from_millis(500);
 const STREAMING_DRAIN_MIN: Duration = Duration::from_millis(450);
 const STREAMING_FINAL_RESULT_IDLE: Duration = Duration::from_millis(250);
 const STREAMING_STABLE_RESULT_MAX: Duration = Duration::from_millis(1_200);
@@ -1439,9 +1442,13 @@ fn streaming_batch_fallback_reason(
     text: &str,
     source: &str,
     recording_duration: Duration,
+    long_pauses: Duration,
     confirmed_speech_ms: Option<usize>,
 ) -> Option<&'static str> {
     let words = text.split_whitespace().count();
+    // Judge the rate over the time that can hold words. Counting a long pause
+    // sent complete transcripts to a second transcription before every paste.
+    let talking = recording_duration.saturating_sub(long_pauses);
     // A pause can put a complete final just below 90 words/minute. Only
     // relax that boundary when the tail is accounted for and speech is sparse.
     let paused = source == "final"
@@ -1449,7 +1456,7 @@ fn streaming_batch_fallback_reason(
         && words.saturating_mul(1_000) >= recording_duration.as_millis() as usize * 14 / 10;
     if recording_duration >= Duration::from_secs(6)
         && !paused
-        && words.saturating_mul(1_000) < recording_duration.as_millis() as usize * 3 / 2
+        && words.saturating_mul(1_000) < talking.as_millis() as usize * 3 / 2
     {
         return Some("low_streaming_word_rate");
     }
@@ -3928,6 +3935,7 @@ impl App {
                     SttResult::verbatim(self.select_streaming_outcome(
                         text,
                         elapsed,
+                        long_pause_duration(&samples, recording.sample_rate),
                         speech.speech_frame_count,
                         verify,
                     ))
@@ -4841,6 +4849,7 @@ impl App {
         &self,
         streaming: StreamingText,
         recording_duration: Duration,
+        long_pauses: Duration,
         speech_frames: usize,
         verify: impl FnOnce() -> Result<String, AppError>,
     ) -> String {
@@ -4848,6 +4857,7 @@ impl App {
             &streaming.text,
             streaming.source,
             recording_duration,
+            long_pauses,
             streaming
                 .confirmed_tail
                 .then(|| speech_frames.saturating_mul(SPEECH_FRAME_MS)),
@@ -4861,6 +4871,7 @@ impl App {
                     "streaming_chars": streaming.text.chars().count(),
                     "streaming_words": streaming.text.split_whitespace().count(),
                     "recording_duration_ms": recording_duration.as_millis(),
+                    "long_pauses_ms": long_pauses.as_millis(),
                 })
             );
             match verify() {
@@ -11954,6 +11965,24 @@ fn speech_stats(samples: &[i16], sample_rate: u32) -> SpeechStats {
     stats
 }
 
+/// Quiet time in a recording beyond `WORD_RATE_PAUSE_ALLOWANCE` per stretch.
+/// Quiet means under the bar trailing capture uses, so a room too loud for that
+/// bar reports no pauses.
+fn long_pause_duration(samples: &[i16], sample_rate: u32) -> Duration {
+    let frames = frame_rms_series(samples, sample_rate);
+    let peak = frames.iter().copied().fold(0.0_f32, f32::max);
+    let Some(bar) = trailing_stop_threshold(noise_floor_rms(&frames), peak) else {
+        return Duration::ZERO;
+    };
+    frames
+        .split(|&rms| rms >= bar)
+        .map(|quiet| {
+            Duration::from_millis((quiet.len() * SPEECH_FRAME_MS) as u64)
+                .saturating_sub(WORD_RATE_PAUSE_ALLOWANCE)
+        })
+        .sum()
+}
+
 /// The room, as an RMS level: the 10th percentile of frame RMS across the session.
 ///
 /// A low percentile rather than the minimum so one anomalous frame does not define
@@ -17426,7 +17455,7 @@ mod tests {
         is_blocklisted_correction, is_known_no_speech_transcript, is_supported_hotkey,
         learning_window_payload_at, load_cleanup_prompt_file, load_learned_vocabulary,
         load_usage_counters_at, load_vocabulary_usage, load_vocabulary_with_learned,
-        mark_stream_died_mid_session, microphone_labels, non_empty_transcript,
+        long_pause_duration, mark_stream_died_mid_session, microphone_labels, non_empty_transcript,
         normalize_microphone_value, offline_preview_enabled, onboarding_activate_line,
         onboarding_status_at, onboarding_trust_reply, overlay_accepts_preview,
         override_or_builtin_prompt_from, parse_accessibility_trust, parse_command,
@@ -19742,14 +19771,20 @@ mod tests {
             .accessibility_context
             .lock()
             .map_err(|e| AppError::PoisonedMutex(e.to_string()))? = super::WarmupValue::Ready(None);
+        let mut rechecked = false;
         let selected = app.select_streaming_outcome(
             result,
             std::time::Duration::from_millis((frames.len() * super::SPEECH_FRAME_MS) as u64),
+            long_pause_duration(&audio.samples, audio.sample_rate),
             speech_stats(&audio.samples, audio.sample_rate).speech_frame_count,
-            || app.verify_streaming_transcript(&wav),
+            || {
+                rechecked = true;
+                app.verify_streaming_transcript(&wav)
+            },
         );
         check("selected", &selected);
         if env::var("BOLO_TEST_ONE_SENTENCE").as_deref() == Ok("1") {
+            assert!(!rechecked, "a thinking pause cost a second transcription");
             let body = selected.trim_end_matches(['.', '!', '?']);
             assert!(
                 !body.contains(['.', '!', '?', ',']),
@@ -19865,6 +19900,7 @@ mod tests {
                     confirmed_tail: false,
                 },
                 std::time::Duration::from_secs(duration),
+                std::time::Duration::ZERO,
                 40,
                 || {
                     called = true;
@@ -20101,6 +20137,7 @@ mod tests {
                 "this is a ten word sentence with a short pause",
                 "final",
                 std::time::Duration::from_millis(6891),
+                std::time::Duration::ZERO,
                 ms,
             )
         };
@@ -20112,6 +20149,7 @@ mod tests {
                 "this was only a partial result",
                 "stable_best_available",
                 std::time::Duration::from_secs(3),
+                std::time::Duration::ZERO,
                 None
             ),
             Some("non_final_streaming_result")
@@ -20121,6 +20159,7 @@ mod tests {
                 "too short",
                 "stable_best_available",
                 std::time::Duration::from_secs(6),
+                std::time::Duration::ZERO,
                 None
             ),
             Some("low_streaming_word_rate")
@@ -20130,6 +20169,7 @@ mod tests {
                 "too few words here",
                 "final",
                 std::time::Duration::from_secs(8),
+                std::time::Duration::ZERO,
                 Some(500)
             ),
             Some("low_streaming_word_rate")
@@ -20139,10 +20179,66 @@ mod tests {
                 "this final transcript has enough words for the duration",
                 "final",
                 std::time::Duration::from_secs(4),
+                std::time::Duration::ZERO,
                 None
             ),
             None
         );
+    }
+
+    #[test]
+    fn a_long_pause_does_not_make_a_complete_transcript_look_short() {
+        // The 8 s pause case: 12 words, 11.9 s held, 7.5 s of it past the allowance.
+        let check = |words: &str, pauses| {
+            streaming_batch_fallback_reason(
+                words,
+                "final",
+                std::time::Duration::from_millis(11_900),
+                std::time::Duration::from_millis(pauses),
+                None,
+            )
+        };
+        let whole = "please send the revised meeting notes to the entire team before friday";
+        assert_eq!(check(whole, 7_500), None);
+        assert_eq!(check(whole, 0), Some("low_streaming_word_rate"));
+        // Words missing from the talking time are still caught.
+        assert_eq!(
+            check("please send the revised", 7_500),
+            Some("low_streaming_word_rate")
+        );
+    }
+
+    #[test]
+    fn long_pauses_count_only_quiet_time_past_the_allowance() {
+        let audio = |parts: &[(i16, usize)]| {
+            parts
+                .iter()
+                .flat_map(|&(amplitude, chunks)| {
+                    std::iter::repeat_n(gate_chunk(amplitude), chunks).flatten()
+                })
+                .collect::<Vec<_>>()
+        };
+        let pauses =
+            |parts: &[(i16, usize)]| long_pause_duration(&audio(parts), STREAMING_SAMPLE_RATE);
+        let ms = std::time::Duration::from_millis;
+        // 60 ms chunks: 3 s and 1.2 s pauses each keep 500 ms; a 480 ms gap is speech.
+        assert_eq!(
+            pauses(&[
+                (GATE_SPEECH, 20),
+                (GATE_ROOM, 50),
+                (GATE_SPEECH, 20),
+                (GATE_ROOM, 8),
+                (GATE_SPEECH, 20),
+                (GATE_ROOM, 20),
+            ]),
+            ms(2_500 + 700)
+        );
+        // A room too loud to call quiet reports nothing.
+        assert_eq!(
+            pauses(&[(GATE_SPEECH, 20), (GATE_LOUD_ROOM, 100), (GATE_SPEECH, 20)]),
+            ms(0)
+        );
+        assert_eq!(pauses(&[]), ms(0));
     }
 
     #[test]
