@@ -309,7 +309,7 @@ export BOLO_TELNYX_STREAMING_ENGINE="Deepgram"
 export BOLO_TELNYX_STREAMING_MODEL="flux-multi"
 ```
 
-Bolo streams 16 kHz `linear16` to every engine, resampling the microphone capture: the Telnyx-routed AssemblyAI engine rejects 48 kHz with error 40005 and closes the socket. AssemblyAI through Telnyx does not take vocabulary keyterms; only Deepgram nova-3 and flux do.
+Bolo streams 16 kHz `linear16` to every engine, resampling the microphone capture: the Telnyx-routed AssemblyAI engine rejects 48 kHz with error 40005 and closes the socket. Bolo sends your 50 most-used vocabulary terms as `keyterm` hints to AssemblyAI and to Deepgram nova-3 and flux, so names come back spelled your way. Telnyx ignores an AssemblyAI list longer than about 1,200 characters without an error, so Bolo stops at 1,000 and leaves out terms that do not fit.
 
 With AssemblyAI, Bolo keeps the sentence open when you stop to think, so a pause does not add a full stop or capital letter. The service ends a sentence after 5 seconds of silence, so Bolo streams only the first 2.5 seconds of a longer pause and keeps the rest in the recording. In a room too loud to tell a pause from background noise, Bolo streams the whole pause and one longer than about 5 seconds can still be split. Dictation that runs past about 35 seconds without a break can also be split by the service.
 

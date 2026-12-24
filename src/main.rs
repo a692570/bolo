@@ -1629,6 +1629,12 @@ impl PauseGate {
     }
 }
 
+/// Longest escaped `keyterm` list Bolo sends to `AssemblyAI`. Telnyx documents
+/// `keyterm` only for Deepgram and Fish Audio, but it reaches `AssemblyAI` too.
+/// A list that is too long is dropped whole, with no error: on 2026-12-23 one of
+/// 1,182 unescaped characters worked and one of 1,307 did not.
+const ASSEMBLYAI_KEYTERMS_MAX_BYTES: usize = 1_000;
+
 async fn run_stt_stream(
     api_key: String,
     provider: StreamingProvider,
@@ -1860,19 +1866,35 @@ fn telnyx_stream_query_with(
     } else if !language.is_empty() && !language.eq_ignore_ascii_case("auto") {
         params.push(format!("language={}", query_escape(language)));
     }
-    if engine == "Deepgram"
-        && (model.starts_with("nova-3") || model.starts_with("flux"))
-        && !vocabulary.is_empty()
-    {
-        let keyterms = vocabulary
-            .iter()
-            .take(50)
-            .map(|term| query_escape(term))
-            .collect::<Vec<_>>()
-            .join(",");
+    let keyterms = match engine {
+        "Deepgram" if model.starts_with("nova-3") || model.starts_with("flux") => {
+            stream_keyterms(vocabulary, usize::MAX)
+        }
+        "AssemblyAI" => stream_keyterms(vocabulary, ASSEMBLYAI_KEYTERMS_MAX_BYTES),
+        _ => String::new(),
+    };
+    if !keyterms.is_empty() {
         params.push(format!("keyterm={keyterms}"));
     }
     params.join("&")
+}
+
+/// The top vocabulary terms as one comma-separated `keyterm` value. Repeating
+/// the parameter instead makes Telnyx keep only the last term. A term that
+/// would push the escaped list past `max_bytes` is left out.
+fn stream_keyterms(vocabulary: &[String], max_bytes: usize) -> String {
+    let mut keyterms = String::new();
+    for term in vocabulary.iter().take(50).map(|term| query_escape(term)) {
+        let separator = usize::from(!keyterms.is_empty());
+        if keyterms.len() + separator + term.len() > max_bytes {
+            continue;
+        }
+        if separator == 1 {
+            keyterms.push(',');
+        }
+        keyterms.push_str(&term);
+    }
+    keyterms
 }
 
 fn benign_stream_close_error(error: &str) -> bool {
@@ -19411,7 +19433,7 @@ mod tests {
         let assembly = telnyx_stream_query(StreamingProvider::AssemblyAi, "auto", &vocabulary);
         assert!(assembly.contains("model=assemblyai%2Funiversal-3-6-pro"));
         assert!(assembly.contains("input_format=linear16"));
-        assert!(!assembly.contains("keyterm="));
+        assert!(assembly.contains("keyterm=Telnyx,Claude%20Code"));
         assert!(assembly.contains("interim_results=true"));
 
         let routed = telnyx_stream_query_with(
@@ -19421,7 +19443,25 @@ mod tests {
             &vocabulary,
         );
         assert!(routed.contains("sample_rate=16000"));
-        assert!(!routed.contains("keyterm="));
+        assert!(routed.contains("keyterm=Telnyx,Claude%20Code"));
+        assert!(
+            !telnyx_stream_query(StreamingProvider::AssemblyAi, "en", &[]).contains("keyterm=")
+        );
+    }
+
+    #[test]
+    fn assemblyai_keyterms_stay_under_the_length_the_service_accepts() {
+        let max = super::ASSEMBLYAI_KEYTERMS_MAX_BYTES;
+        let mut vocabulary = vec!["long name ".repeat(4); 49];
+        vocabulary.push(String::from("Telnyx"));
+        let capped = super::stream_keyterms(&vocabulary, max);
+        assert!(capped.len() <= max && capped.len() > max - 60);
+        // A term too long to fit does not block the shorter ones after it.
+        assert!(capped.ends_with(",Telnyx"));
+
+        let oversized = [String::from("x").repeat(max + 1), String::from("Bolo")];
+        assert_eq!(super::stream_keyterms(&oversized, max), "Bolo");
+        assert_eq!(super::stream_keyterms(&[], max), "");
     }
 
     #[test]
@@ -19486,7 +19526,7 @@ mod tests {
         assert!(assembly_routed.contains("min_turn_silence=5000"));
         assert!(assembly_routed.contains("max_turn_silence=5000"));
         assert!(!assembly_routed.contains("endpointing="));
-        assert!(!assembly_routed.contains("keyterm="));
+        assert!(assembly_routed.contains("keyterm=Bolo"));
 
         let speechmatics =
             telnyx_stream_query_with("Speechmatics", "speechmatics/standard", "en", &vocabulary);
