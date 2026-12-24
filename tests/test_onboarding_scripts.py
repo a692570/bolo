@@ -16,6 +16,21 @@ def _write_executable(path, text):
     path.chmod(0o755)
 
 
+def _stub_pkill(fake_bin, log):
+    """Record process-kill requests instead of running them.
+
+    restart.sh stops the installed Bolo.app by name, so an unstubbed pkill
+    quits the developer's running Bolo.
+    """
+    _write_executable(fake_bin / "pkill", f"#!/bin/bash\necho \"$*\" >> '{log}'\n")
+
+
+def _isolate_runtime(path, runtime):
+    """Point a copied script's hard-coded /tmp/bolo paths at the test runtime."""
+    path.write_text(path.read_text().replace("/tmp/bolo", f"{runtime}/bolo"))
+    path.chmod(0o755)
+
+
 def _installer_fixture(tmp_path):
     app_dir = tmp_path / "app"
     app_dir.mkdir()
@@ -36,6 +51,7 @@ def _installer_fixture(tmp_path):
 
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
+    _stub_pkill(fake_bin, tmp_path / "pkill.log")
     fake_python = fake_bin / "python3"
     _write_executable(
         fake_python,
@@ -72,11 +88,7 @@ chmod +x target/release/bolo
     runtime = tmp_path / "runtime"
     runtime.mkdir()
     for name in ("start-bolo.command", "restart.sh"):
-        path = app_dir / name
-        text = path.read_text()
-        text = text.replace("/tmp/bolo", f"{runtime}/bolo")
-        path.write_text(text)
-        path.chmod(0o755)
+        _isolate_runtime(app_dir / name, runtime)
     env = os.environ.copy()
     env.update(
         {
@@ -309,11 +321,19 @@ def test_saved_auto_update_opt_out_is_honored(tmp_path):
     (home / ".bolo" / "env").write_text("BOLO_AUTO_UPDATE=off\n")
     runtime = tmp_path / "runtime"
     runtime.mkdir()
-    launcher = app_dir / "start-bolo.command"
-    launcher.write_text(launcher.read_text().replace("/tmp/bolo", f"{runtime}/bolo"))
-    launcher.chmod(0o755)
+    _isolate_runtime(app_dir / "start-bolo.command", runtime)
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    _stub_pkill(fake_bin, tmp_path / "pkill.log")
     env = os.environ.copy()
-    env.update({"HOME": str(home), "TMPDIR": str(runtime)})
+    env.update(
+        {
+            "HOME": str(home),
+            "PATH": f"{fake_bin}:{env['PATH']}",
+            "TMPDIR": str(runtime),
+            "BOLO_RUNTIME_DIR": str(runtime),
+        }
+    )
     env.pop("BOLO_AUTO_UPDATE", None)
 
     result = _run("start-bolo.command", cwd=app_dir, env=env)
@@ -339,11 +359,23 @@ def test_restart_fails_when_rebuild_fails(tmp_path):
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     _write_executable(fake_bin / "cargo", "#!/bin/bash\nexit 1\n")
+    killed = tmp_path / "pkill.log"
+    _stub_pkill(fake_bin, killed)
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    _isolate_runtime(app_dir / "restart.sh", runtime)
     env = os.environ.copy()
     env["PATH"] = f"{fake_bin}:{env['PATH']}"
-    env["TMPDIR"] = str(tmp_path / "runtime")
+    env["TMPDIR"] = str(runtime)
+    env["BOLO_RUNTIME_DIR"] = str(runtime)
+    instance_lock = runtime / "bolo-instance.lock"
+    instance_lock.mkdir()
 
     result = _run("restart.sh", cwd=app_dir, env=env)
 
     assert result.returncode != 0
     assert "rebuild failed" in result.stderr.lower()
+    # The script asked to stop the installed app and cleared the lock, and
+    # both requests stayed inside the test.
+    assert "Bolo.app/Contents/MacOS/bolo-runtime" in killed.read_text()
+    assert not instance_lock.exists()
