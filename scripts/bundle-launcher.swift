@@ -241,6 +241,10 @@ do {
     fail("could not start the helper at \(helperPath): \(error)")
 }
 childPIDToSignal = child.processIdentifier
+// A signal that arrived before the child PID was known was only recorded.
+if pendingSignal != 0 {
+    kill(childPIDToSignal, pendingSignal)
+}
 
 // The startup request is written in applicationDidFinishLaunching, where
 // the kAEOpenApplication launch AppleEvent is still current, so a

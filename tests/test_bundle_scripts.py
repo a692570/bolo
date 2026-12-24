@@ -1584,6 +1584,71 @@ def test_native_launcher_second_click_requests_running_instance(tmp_path):
     assert not lock.exists()
 
 
+def _run_supervise_loop(tmp_path, overrides):
+    """Run the helper's real supervise_loop and stop_runtime with a stand-in
+    runtime, so a quit can be delivered at an exact point. Returns the log."""
+    log = tmp_path / "bolo.log"
+    script = tmp_path / "supervise.sh"
+    script.write_text(
+        """#!/bin/bash
+set -u
+LOG='{log}'
+startup_stop_requested=0
+cleanup_supervisor_lock() {{ :; }}
+own_instance_lock() {{ return 1; }}
+eval "$(sed -n -e '/^stop_runtime() {{/,/^}}/p' -e '/^supervise_loop() {{/,/^}}/p' '{helper}')"
+{overrides}
+supervise_loop
+""".format(log=log, helper=HELPER, overrides=overrides)
+    )
+    try:
+        run = subprocess.run(
+            ["/bin/bash", str(script)], capture_output=True, text=True, timeout=10
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail("the supervisor hung after a quit")
+    assert run.returncode == 0, run.stderr
+    return log.read_text().splitlines()
+
+
+def test_quit_while_the_runtime_is_starting_stops_it(tmp_path):
+    """The quit arrives after the last check but before the runtime exists."""
+    log = _run_supervise_loop(
+        tmp_path,
+        """start_runtime() {
+    kill -TERM $$
+    /bin/sleep 20 > /dev/null 2>&1 &
+    RUNTIME_PID=$!
+    echo "started" >> "$LOG"
+}""",
+    )
+    assert log == ["started", "[bolo] terminated"]
+
+
+def test_quit_during_the_restart_delay_does_not_start_again(tmp_path):
+    """The runtime crashed, and the quit arrives before the next start."""
+    log = _run_supervise_loop(
+        tmp_path,
+        """start_runtime() {
+    echo "started" >> "$LOG"
+    if [ "$(grep -c started "$LOG")" = 1 ]; then
+        (exit 5) &
+    else
+        /bin/sleep 20 > /dev/null 2>&1 &
+    fi
+    RUNTIME_PID=$!
+}
+sleep() {
+    if [ "$1" = 5 ]; then kill -TERM $$; else /bin/sleep "$1"; fi
+}""",
+    )
+    assert log == [
+        "started",
+        "[bolo] exited with code 5, restarting in 5s",
+        "[bolo] terminated",
+    ]
+
+
 def test_native_launcher_sigterm_forwards_promptly_under_runloop(tmp_path):
     """With NSApplication.run on the main thread, a SIGTERM must still be
     forwarded by the timer and the launcher must exit in bounded time."""

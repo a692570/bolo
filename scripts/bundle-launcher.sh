@@ -291,14 +291,16 @@ start_runtime() {
 }
 
 stop_runtime() {
-    if [ -n "${RUNTIME_PID:-}" ] && kill -0 "$RUNTIME_PID" 2>/dev/null; then
-        kill "$RUNTIME_PID" 2>/dev/null || true
-        wait "$RUNTIME_PID" 2>/dev/null || true
-    fi
+    # Repeat TERM until the runtime is gone: a signal that lands before the
+    # new process has replaced its shell copy is lost.
+    while [ "$runtime_live" = 1 ] && kill "$RUNTIME_PID" 2>/dev/null; do
+        sleep 0.1
+    done
 }
 
 supervise_loop() {
     RUNTIME_PID=""
+    runtime_live=0
     shutting_down=0
     on_term() {
         # Forward to the runtime and let the loop see it exit; do not
@@ -312,12 +314,19 @@ supervise_loop() {
         echo "[bolo] terminated during startup" >> "$LOG"
         return
     fi
-    while true; do
+    # A quit can also arrive during the restart delay below, so check it
+    # before every start.
+    while [ "$shutting_down" = 0 ]; do
         start_runtime
+        runtime_live=1
+        # A quit during start_runtime found no runtime to stop.
+        if [ "$shutting_down" = 1 ]; then
+            stop_runtime
+        fi
         wait "$RUNTIME_PID"
         EXIT_CODE=$?
+        runtime_live=0
         if [ "$shutting_down" = 1 ]; then
-            echo "[bolo] terminated" >> "$LOG"
             break
         fi
         case $EXIT_CODE in
@@ -339,6 +348,9 @@ supervise_loop() {
                 ;;
         esac
     done
+    if [ "$shutting_down" = 1 ]; then
+        echo "[bolo] terminated" >> "$LOG"
+    fi
     # Owned-only cleanup of the global instance lock.
     if own_instance_lock && [ -e "$INSTANCE_LOCK" ]; then
         rm -rf "$INSTANCE_LOCK" 2>/dev/null || true
