@@ -311,7 +311,9 @@ export BOLO_TELNYX_STREAMING_MODEL="flux-multi"
 
 Bolo streams 16 kHz `linear16` to every engine, resampling the microphone capture: the Telnyx-routed AssemblyAI engine rejects 48 kHz with error 40005 and closes the socket. AssemblyAI through Telnyx does not take vocabulary keyterms; only Deepgram nova-3 and flux do.
 
-The documented engines are Deepgram, Telnyx, Google, Azure, xAI, AssemblyAI, Speechmatics, Soniox, Parakeet, Cohere, Reson8, and Humain; unknown values pass through verbatim so new engines work without a code change. Live partial transcripts (interim results) come only from Deepgram, Speechmatics, and Soniox; the other engines return a single final transcript when you release. The `assemblyai-telnyx` provider ignores these two selectors and pins AssemblyAI's own engine and model.
+With AssemblyAI, Bolo keeps the sentence open when you stop to think, so a pause does not add a full stop or capital letter. The service ends a sentence after 5 seconds of silence, so Bolo streams only the first 2.5 seconds of a longer pause and keeps the rest in the recording. In a room too loud to tell a pause from background noise, Bolo streams the whole pause and one longer than about 5 seconds can still be split. Dictation that runs past about 35 seconds without a break can also be split by the service.
+
+The documented engines are Deepgram, Telnyx, Google, Azure, xAI, AssemblyAI, Speechmatics, Soniox, Parakeet, Cohere, Reson8, and Humain; unknown values pass through verbatim so new engines work without a code change. Live partial transcripts (interim results) come only from Deepgram, Speechmatics, Soniox, and AssemblyAI; the other engines return a single final transcript when you release. The `assemblyai-telnyx` provider ignores these two selectors and pins AssemblyAI's own engine and model.
 
 By default, a healthy stream that finishes promptly needs only one audio upload. Bolo starts batch verification if the stream is empty, looks incomplete or is still waiting for a result after 900 ms of draining. For a nonempty stream, the second model can supply a missing ending only if it agrees with the words already received and the extension passes checks for repetition, numbers and negation. With `BOLO_FINAL_REFINE=on`, verification starts on every release and can also adjust punctuation and capitalization within the two-second verification window:
 
@@ -447,7 +449,7 @@ The log records timing, audio statistics, model names and request status. Transc
 
 On macOS, run `python3 scripts/test-public-dictation.py` with `TELNYX_API_KEY` set to test onboarding, streaming, both batch models and cleanup. This optional test sends synthetic speech to the public API and may incur usage charges. It uses a temporary home directory and does not access your microphone.
 
-Run `python3 scripts/test-public-dictation.py --endings-only` to check the last word after an abrupt stop, silence and a mid-sentence pause. Timings start at the last audio buffer and stop at paste preparation, before the actual paste. This mode skips the independent batch and LLM probes.
+Run `python3 scripts/test-public-dictation.py --endings-only` to check the last word after an abrupt stop, silence and a pause between sentences, and that a thinking pause inside a sentence, of 1.5 or 8 seconds, adds no punctuation. Timings start at the last audio buffer and stop at paste preparation, before the actual paste. This mode skips the independent batch and LLM probes.
 
 To run the small phrase-based evaluation harness:
 
