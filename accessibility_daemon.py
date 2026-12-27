@@ -23,7 +23,8 @@ exactly one response line per request:
   -> ``{"type":"select_done","selected":<bool>}``
 * ``{"type":"read_context"}`` -> ``{"type":"context","app":...,
   "bundle_id":...,"before_cursor":...,"selected_text":...,"writable":
-  <bool>,"focused_pid":<int|null>}``, or ``{"type":"context","app":null}``
+  <bool>,"focused_pid":<int|null>,"char_before_cursor":<str|null>,
+  "input_idle_ms":<int>}``, or ``{"type":"context","app":null}``
   when the read failed outright. ``writable`` is False when a focused
   element is not an editable target and null when no element could be read;
   the runtime treats null or an absent ``writable`` (older daemon) as
@@ -249,6 +250,12 @@ def handle_read_context(_request):
             # Owner of the focused element; the fallback edit-learning probe
             # pins the manual-copy popup's process through it.
             "focused_pid": accessibility_context.focused_element_pid(element),
+            # Together these tell the runtime whether the caret still sits
+            # right behind the last dictation.
+            "char_before_cursor": None
+            if element is None or secure
+            else accessibility_context.char_before_cursor(element),
+            "input_idle_ms": accessibility_context.input_idle_ms(),
         }
     except Exception as error:
         # The spawned helper would exit nonzero here, so signal "no context"

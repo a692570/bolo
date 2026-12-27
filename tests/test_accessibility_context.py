@@ -292,3 +292,15 @@ def test_daemon_reports_writable_unknown_when_no_element_is_readable(monkeypatch
     stub_value_writes(monkeypatch, False)
     monkeypatch.setattr(accessibility_context, "focused_element", lambda: element)
     assert accessibility_daemon.handle_read_context({})["writable"] is False
+
+
+def test_char_before_cursor_keeps_whitespace_and_reports_unknown(monkeypatch):
+    text = "Done. "
+    monkeypatch.setattr(
+        accessibility_context,
+        "string_for_range",
+        lambda _element, start, length: text[start : start + length],
+    )
+    for caret, expected in (((6, 0), " "), ((5, 0), "."), ((0, 0), None), (None, None)):
+        monkeypatch.setattr(accessibility_context, "selected_range", lambda _element, c=caret: c)
+        assert accessibility_context.char_before_cursor(object()) == expected

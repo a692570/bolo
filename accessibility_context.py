@@ -6,6 +6,7 @@ import sys
 from datetime import datetime
 
 import ApplicationServices as AX
+import Quartz
 from AppKit import NSWorkspace
 from Foundation import NSMakeRange, NSString
 
@@ -339,6 +340,31 @@ def text_before_cursor(element):
         return ""
     text = str(value)
     return text[-MAX_FALLBACK_TEXT:].strip()
+
+
+def char_before_cursor(element):
+    """The one character before the caret, whitespace included, or None when
+    the app reports no caret position or the caret starts the field."""
+    selection = selected_range(element)
+    if selection is None or selection[0] == 0:
+        return None
+    return string_for_range(element, selection[0] - 1, 1) or None
+
+
+def input_idle_ms():
+    """Milliseconds since the last key press or click. Modifier keys do not
+    count, so holding the dictation key leaves this alone."""
+    seconds = min(
+        Quartz.CGEventSourceSecondsSinceLastEventType(
+            Quartz.kCGEventSourceStateHIDSystemState, kind
+        )
+        for kind in (
+            Quartz.kCGEventKeyDown,
+            Quartz.kCGEventLeftMouseDown,
+            Quartz.kCGEventRightMouseDown,
+        )
+    )
+    return int(seconds * 1000)
 
 
 def selected_text(element):

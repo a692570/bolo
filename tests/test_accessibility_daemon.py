@@ -161,6 +161,9 @@ def test_read_context_reports_context_shape(daemon):
         # never missing.
         assert "writable" in reply
         assert reply["writable"] is None or isinstance(reply["writable"], bool)
+        before = reply["char_before_cursor"]
+        assert before is None or isinstance(before, str)
+        assert reply["input_idle_ms"] >= 0
 
 
 def test_unknown_request_type_answers_error_and_continues(daemon):

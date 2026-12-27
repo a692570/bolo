@@ -78,6 +78,8 @@ Place your cursor in a text field, hold your hotkey, speak, and release. Bolo no
 
 Press Escape while you are dictating, or while Bolo is still transcribing, to throw the take away. Nothing is pasted or added to Dictations, and Escape goes back to your other apps as soon as the dictation ends.
 
+Dictate twice in a row and Bolo puts a space between the two. It checks the character before the caret, so it does not double a space you typed or indent a new line. In apps that hide their text, it adds the space only when you have not pressed a key or clicked since the last dictation went in.
+
 ```bash
 # Restart anytime
 ./restart.sh
