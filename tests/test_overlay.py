@@ -18,6 +18,7 @@ def test_every_runtime_phase_has_a_label_and_cue_color():
         "final",
         "error",
         "cancelled",
+        "cancelled_saved",
     ):
         assert phase in overlay.PHASES
         text, accent = overlay.PHASES[phase]
