@@ -228,7 +228,7 @@ That creates `~/.bolo/qwen-venv` (Python >= 3.10, pinned qwen3-asr-mlx 0.3.0) an
 
 ### Learned words and the copy-transcript popup
 
-Bolo saves corrections you make within 30 seconds of dictation. Open **Learned Words** from the menu bar to review them. A first edit appears as **Suggested**. Click **Approve** or make the same correction a second time to activate it across apps. Click **Remove** to forget a suggestion or stop an active correction. Changes take effect on your next dictation. The dashboard counts active corrections and suggestions separately.
+Bolo saves corrections you make within 30 seconds of dictation. It reads the text before the caret once a second and learns when you stop typing, or when you send the message and the field goes blank. Apps that never report their text cannot be learned from. Open **Learned Words** from the menu bar to review them. A first edit appears as **Suggested**. Click **Approve** or make the same correction a second time to activate it across apps. Click **Remove** to forget a suggestion or stop an active correction. Changes take effect on your next dictation. The dashboard counts active corrections and suggestions separately.
 
 A correction can span up to three words on each side, so Bolo learns joins such as "hyper frames" to "HyperFrames", splits such as "Newyork" to "New York", and name fixes. When you fix one word of a name, Bolo keeps the capitalized name words around it in the pair, so "Prakash Joshi Pages" to "Prakash Joshi Pax" never turns the everyday word "pages" into "Pax". A learned phrase only replaces whole words, and longer phrases apply before shorter ones.
 
