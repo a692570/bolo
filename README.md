@@ -245,6 +245,8 @@ export BOLO_REPAIR_MODEL="Qwen3.8-27B-nothink"  # model for the repair call (def
 
 When Bolo cannot find an editable paste target (no text field is focused, or the paste fails), it skips the blind paste, copies the transcript to the clipboard, and shows a popup with the transcript instead: edit it right there if you like, click **Copy** to take the edited version, or **Dismiss**. Edits made inside the popup are learned exactly like paste edits, so a correction you make in the popup follows every future dictation.
 
+The same popup appears when Bolo pastes and the app never reads the text within 2 seconds. The transcript stays on your clipboard until you copy something else.
+
 Some targets ignore a synthetic Cmd+V: remote desktop and VM windows, and some terminals. To type the transcript as keystrokes instead of pasting it, set:
 
 ```bash
@@ -329,7 +331,7 @@ To keep dictated text on the clipboard after insertion, set:
 export BOLO_PRESERVE_CLIPBOARD="off"
 ```
 
-By default, Bolo restores whatever was on your clipboard before dictation, including non-text pasteboard contents when macOS allows it. The dictated text is still kept in Bolo's correction state for commands like `scratch that` and `actually ...`.
+By default, Bolo restores whatever was on your clipboard before dictation, including non-text pasteboard contents when macOS allows it. It waits until the app has read the dictated text, so a slow app does not get your old clipboard instead. While the text passes through, it stays on this Mac and carries the markers that ask clipboard managers not to save it. The dictated text is still kept in Bolo's correction state for commands like `scratch that` and `actually ...`.
 
 Follow-up edits are guarded by the current cursor position. `scratch that` and `actually ...` only change text when the previous dictation is still immediately before the caret and still matches exactly. If the cursor moved or the text changed, Bolo leaves the document alone.
 
