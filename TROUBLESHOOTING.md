@@ -65,10 +65,11 @@ transcription automatically.
 
 ## A dictation is listed as Not transcribed
 
-**Cause:** every transcription route failed, or Bolo quit before the transcript
-arrived. Bolo kept the audio on your Mac so the words are not lost.
+**Cause:** every transcription route failed, Bolo quit before the transcript
+arrived, or you cancelled a dictation of 10 seconds or longer with Escape. Bolo
+kept the audio on your Mac so the words are not lost.
 **Fix:** Open Dictations and click Retry to transcribe it again, or Delete to
-remove the audio. If you never want failed audio kept, add
+remove the audio. If you never want this audio kept, add
 `BOLO_SAVE_FAILED_AUDIO=off` to `~/.bolo/env` and restart Bolo, which also
 deletes the recordings it already kept.
 
@@ -121,8 +122,8 @@ state; pressing it again usually works.
 - Logs: `/tmp/bolo.log` (also visible from About Bolo)
 - Settings and keys: `~/.bolo/env` (edit via the dashboard, not by hand)
 - Last ten transcripts: `~/.bolo/transcripts.json` (clear from the menu bar)
-- Audio of failed dictations: `~/.bolo/failed-audio` (retry or delete in
-  Dictations; Bolo keeps at most 20 recordings and 1 GB, and removes anything
-  older than 7 days at launch and after each new failure)
+- Audio of failed and cancelled dictations: `~/.bolo/failed-audio` (retry or
+  delete in Dictations; Bolo keeps at most 20 recordings and 1 GB, and removes
+  anything older than 7 days at launch and whenever it keeps a new one)
 - Learned corrections: `~/.bolo/learned_vocabulary.json` (manage via Learned Words)
 - Cleanup prompt overrides: `~/.bolo/cleanup_prompts.json` (manage via Cleanup prompts)

@@ -68,7 +68,7 @@ export BOLO_HOTKEY="right_control"
 
 Bolo needs two macOS permissions in **System Settings > Privacy & Security**:
 
-- **Microphone**: Records during dictation, including a short tail after release. Bolo does not keep the audio of a dictation it transcribed. It does keep the audio of a failed dictation on your Mac so you can retry it. The [FAQ](#faq) lists the limits and how to turn that off.
+- **Microphone**: Records during dictation, including a short tail after release. Bolo does not keep the audio of a dictation it transcribed. It does keep the audio of a failed dictation, or of one you cancel after 10 seconds or more, on your Mac so you can retry it. The [FAQ](#faq) lists the limits and how to turn that off.
 - **Accessibility**: Bolo's Python helper pastes text into other apps. Add this managed interpreter:
 
 ```bash
