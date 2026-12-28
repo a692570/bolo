@@ -288,7 +288,8 @@ dd { margin: 0; max-width: 46ch; text-wrap: pretty; }
 
 footer { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 30px; padding: 24px var(--gutter) 28px; font-size: 18px; }
 footer a { padding: 10px 0; }
-footer .brand { margin-right: auto; }
+footer .by { display: flex; flex-wrap: wrap; align-items: center; gap: 0 18px; margin: 0 auto 0 0; }
+@media (max-width: 1260px) { footer .by { flex: 1 0 calc(100% - 200px); } }   /* the links get their own row */
 
 /* ---------- Narrow screens ---------- */
 
@@ -325,7 +326,7 @@ footer .brand { margin-right: auto; }
   .bolo { font-size: 36vw; }
   .end .actions { padding-bottom: 0; }
   .end .slot { grid-area: auto; width: min(78vw, 360px); justify-self: end; margin-right: -14px; }
-  footer .brand { width: 100%; }
+  footer .brand, footer .by { flex: none; width: 100%; }
 }
 @media (max-width: 420px) {
   .hero .button { padding-inline: .85em; font-size: 17.5px; }
