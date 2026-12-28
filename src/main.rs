@@ -585,6 +585,9 @@ struct AppState {
     cleanup_status: Option<String>,
     post_insert_watch: Option<PostInsertWatch>,
     edit_learning: Option<EditLearningWatch>,
+    /// The latest dictation put into an app, so the next one can be spaced
+    /// from it.
+    last_insert: Option<LastInsert>,
     /// Transcription/insert pipeline jobs currently running. Taking the
     /// active recording clears `active` before the pipeline thread
     /// starts, so `active.is_none()` alone would let the watchdog exit
@@ -597,6 +600,91 @@ struct AppState {
     /// Ids of kept recordings a retry is working on, so a second click or
     /// a Delete cannot race it.
     retrying_audio: HashSet<String>,
+}
+
+/// How far apart the clocks behind an insert and a key press may read. The
+/// insert's own Cmd+V lands inside this.
+const INSERT_INPUT_TOLERANCE: Duration = Duration::from_millis(250);
+/// Where and when the latest dictation went in.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct LastInsert {
+    text: String,
+    at: Instant,
+    bundle_id: String,
+    focused_pid: Option<i32>,
+}
+
+impl LastInsert {
+    fn new(text: &str, target: &AccessibilityContext) -> Self {
+        Self {
+            text: text.to_owned(),
+            at: Instant::now(),
+            bundle_id: target.bundle_id.clone(),
+            focused_pid: target.focused_pid,
+        }
+    }
+
+    /// Whether `next` lands right behind this dictation and needs a space
+    /// first. The text before the caret decides where the app reports it.
+    /// Many apps hide it; there, no key press or click since this insert
+    /// means the caret has not moved.
+    fn needs_space_before(&self, next: &str, target: &AccessibilityContext) -> bool {
+        if target.bundle_id != self.bundle_id
+            || target.focused_pid != self.focused_pid
+            || !target.selected_text.is_empty()
+            || !words_join_with_space(&self.text, next)
+        {
+            return false;
+        }
+        match target.char_before_cursor {
+            Some(before) if before.is_whitespace() => false,
+            Some(_) => target.text_before_cursor.ends_with(last_words(&self.text)),
+            None => target.input_idle_ms.is_some_and(|idle| {
+                Duration::from_millis(idle) + INSERT_INPUT_TOLERANCE >= self.at.elapsed()
+            }),
+        }
+    }
+}
+
+/// The end of a dictation, long enough to recognize it before the caret and
+/// short enough to fit a context read.
+fn last_words(text: &str) -> &str {
+    let text = text.trim_end();
+    text.char_indices()
+        .rev()
+        .nth(39)
+        .map_or(text, |(start, _)| &text[start..])
+}
+
+/// Whether a space belongs between two pieces of text: not around existing
+/// whitespace, before closing punctuation, or next to scripts written
+/// without spaces.
+fn words_join_with_space(before: &str, after: &str) -> bool {
+    let (Some(last), Some(first)) = (before.chars().last(), after.chars().next()) else {
+        return false;
+    };
+    !last.is_whitespace()
+        && !first.is_whitespace()
+        && !".,;:!?)]}%\u{2019}\u{201d}\u{2026}".contains(first)
+        && !is_unspaced_script(last)
+        && !is_unspaced_script(first)
+}
+
+/// Thai, Lao, Burmese, Khmer, Chinese and Japanese, with their full-width
+/// punctuation. Korean puts spaces between words, so Hangul is not here.
+const fn is_unspaced_script(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0E00}'..='\u{0EFF}'
+            | '\u{1000}'..='\u{109F}'
+            | '\u{1780}'..='\u{17FF}'
+            | '\u{3000}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FF00}'..='\u{FF9F}'
+            | '\u{20000}'..='\u{3FFFF}'
+    )
 }
 
 /// A finished recording the pipeline has not turned into text yet.
@@ -696,6 +784,7 @@ impl AppState {
             cleanup_status: None,
             post_insert_watch: None,
             edit_learning: None,
+            last_insert: None,
             processing_jobs: 0,
             in_flight_audio: Vec::new(),
             retrying_audio: HashSet::new(),
@@ -2511,6 +2600,14 @@ struct AccessibilityContext {
     /// app's context. `None` from an older helper or a failed read.
     #[serde(default)]
     focused_pid: Option<i32>,
+    /// The character right before the caret, untrimmed. `None` when the app
+    /// does not report a caret position or the caret starts the field.
+    #[serde(default)]
+    char_before_cursor: Option<char>,
+    /// Milliseconds since the last key press or click, measured with this
+    /// read.
+    #[serde(default)]
+    input_idle_ms: Option<u64>,
 }
 
 fn main() -> Result<(), AppError> {
@@ -4371,6 +4468,9 @@ impl App {
                     "display": self.log_text(&command.display),
                 })
             );
+            // A command can delete, replace or submit the text around the
+            // caret, so the next dictation starts without a known neighbor.
+            self.lock_state()?.last_insert = None;
             self.apply_command(&command, generation)?;
             metrics.publish("command", "off");
         } else {
@@ -4395,6 +4495,21 @@ impl App {
                 &stt.text,
                 elapsed.as_millis().try_into().unwrap_or(u64::MAX),
             );
+            // Only the inserted text gets the space: history, learning and
+            // voice edits keep working on the words themselves.
+            let previous = self.lock_state()?.last_insert.take();
+            let space = if previous.is_some_and(|previous| {
+                current
+                    .as_ref()
+                    .is_some_and(|target| previous.needs_space_before(&prepared.text, target))
+            }) {
+                " "
+            } else {
+                ""
+            };
+            let inserted = current
+                .as_ref()
+                .map(|target| LastInsert::new(&prepared.text, target));
             let (fallback_reason, warmup_context) =
                 press_time_insert_verdict(&self.config.root_dir, press_context.or(current));
             // The press-time read must also positively identify its target
@@ -4410,7 +4525,10 @@ impl App {
                     manual_copy_outcome = Some(reason);
                     self.manual_copy_fallback(&stt.text, &prepared.text, reason, ax_confirmed)?;
                 }
-                None => match insert_into_focused_app(&self.config.root_dir, &prepared.text) {
+                None => match insert_into_focused_app(
+                    &self.config.root_dir,
+                    &format!("{space}{}", prepared.text),
+                ) {
                     Ok(inserted_by) => {
                         let outcome = if stt.from_local {
                             "inserted_local"
@@ -4418,6 +4536,10 @@ impl App {
                             "inserted"
                         };
                         metrics.publish(outcome, background);
+                        self.lock_state()?.last_insert = inserted.map(|insert| LastInsert {
+                            at: Instant::now(),
+                            ..insert
+                        });
                         self.remember_result(&stt.text, &prepared.text, Some(&prepared))?;
                         if let Some(learning) = self.lock_state()?.edit_learning.as_mut() {
                             learning.target_pid = target_pid;
@@ -6110,6 +6232,10 @@ impl App {
             && let Ok(mut state) = self.lock_state()
             && state.recording_fsm.generation() == generation
         {
+            if let Some(insert) = state.last_insert.as_mut() {
+                insert.text.clone_from(&repaired);
+                insert.at = Instant::now();
+            }
             state.last_result = Some(repaired);
         }
         info!(
@@ -16657,7 +16783,7 @@ fn parse_daemon_context_reply(reply: &serde_json::Value) -> Option<Accessibility
     if !app_name.is_string() {
         return None;
     }
-    Some(finalize_accessibility_context(
+    let context = finalize_accessibility_context(
         app_name.as_str()?,
         reply
             .get("bundle_id")
@@ -16678,7 +16804,17 @@ fn parse_daemon_context_reply(reply: &serde_json::Value) -> Option<Accessibility
             .get("focused_pid")
             .and_then(serde_json::Value::as_i64)
             .and_then(|pid| i32::try_from(pid).ok()),
-    ))
+    );
+    Some(AccessibilityContext {
+        char_before_cursor: reply
+            .get("char_before_cursor")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|text| text.chars().last()),
+        input_idle_ms: reply
+            .get("input_idle_ms")
+            .and_then(serde_json::Value::as_u64),
+        ..context
+    })
 }
 
 /// Normalize a freshly read context the same way whichever helper produced it.
@@ -16709,6 +16845,8 @@ fn finalize_accessibility_context(
             .collect(),
         writable,
         focused_pid,
+        char_before_cursor: None,
+        input_idle_ms: None,
     }
 }
 
@@ -18807,6 +18945,102 @@ mod tests {
         );
     }
 
+    /// The app a dictation went into, as the helper would read it next.
+    fn target_reading(text: &str, idle_ms: Option<u64>) -> AccessibilityContext {
+        AccessibilityContext {
+            bundle_id: String::from("com.apple.Notes"),
+            focused_pid: Some(7),
+            text_before_cursor: text.trim().to_owned(),
+            char_before_cursor: text.chars().last(),
+            input_idle_ms: idle_ms,
+            ..AccessibilityContext::default()
+        }
+    }
+
+    #[test]
+    fn a_dictation_right_behind_the_last_one_gets_a_space() {
+        let first = "Send the release note today.";
+        let last = super::LastInsert::new(first, &target_reading("", None));
+        let spaced = |target: &AccessibilityContext| last.needs_space_before("Then", target);
+
+        // The app reports its text: the caret decides, keys do not matter.
+        assert!(spaced(&target_reading(&format!("Hi. {first}"), Some(0))));
+        assert!(!spaced(&target_reading(&format!("{first} "), Some(60_000))));
+        assert!(!spaced(&target_reading(
+            &format!("{first}\n"),
+            Some(60_000)
+        )));
+        assert!(!spaced(&target_reading("Something else", Some(60_000))));
+
+        // Another app, another process or a selection to replace.
+        let ready = target_reading(first, Some(60_000));
+        for other in [
+            AccessibilityContext {
+                bundle_id: String::from("com.apple.mail"),
+                ..ready.clone()
+            },
+            AccessibilityContext {
+                focused_pid: Some(8),
+                ..ready.clone()
+            },
+            AccessibilityContext {
+                selected_text: String::from("today"),
+                ..ready
+            },
+        ] {
+            assert!(!spaced(&other));
+        }
+    }
+
+    #[test]
+    fn an_app_that_hides_its_text_gets_a_space_only_while_untouched() {
+        let target = target_reading("", None);
+        let mut last = super::LastInsert::new("Send it today.", &target);
+        last.at = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(5))
+            .unwrap_or(last.at);
+        assert!(last.needs_space_before("Then", &target_reading("", Some(5_000))));
+        // A key press two seconds ago may have sent the message.
+        assert!(!last.needs_space_before("Then", &target_reading("", Some(2_000))));
+        assert!(!last.needs_space_before("Then", &target_reading("", None)));
+    }
+
+    #[test]
+    fn spaces_follow_the_writing_system() {
+        assert!(super::words_join_with_space("one.", "Two"));
+        assert!(super::words_join_with_space("one", "\"two\""));
+        assert!(super::words_join_with_space(
+            "\u{c548}\u{b155}",
+            "\u{d558}\u{c138}"
+        ));
+        assert!(!super::words_join_with_space("one", ", two"));
+        assert!(!super::words_join_with_space("one\n", "two"));
+        assert!(!super::words_join_with_space(
+            "\u{4f60}\u{597d}\u{3002}",
+            "\u{518d}\u{89c1}"
+        ));
+        assert!(!super::words_join_with_space("", "two"));
+        assert_eq!(super::last_words("short "), "short");
+        assert_eq!(super::last_words(&"\u{e9}".repeat(60)).chars().count(), 40);
+    }
+
+    #[test]
+    fn a_context_reply_carries_the_caret_character_and_idle_time() {
+        let reply = serde_json::json!({
+            "type": "context", "app": "Notes", "before_cursor": "done.",
+            "char_before_cursor": " ", "input_idle_ms": 1200,
+        });
+        let context = parse_daemon_context_reply(&reply).unwrap_or_default();
+        assert_eq!(context.char_before_cursor, Some(' '));
+        assert_eq!(context.input_idle_ms, Some(1200));
+        let hidden = serde_json::json!({
+            "type": "context", "app": "Notes", "char_before_cursor": null,
+        });
+        let hidden_context = parse_daemon_context_reply(&hidden).unwrap_or_default();
+        assert_eq!(hidden_context.char_before_cursor, None);
+        assert_eq!(hidden_context.input_idle_ms, None);
+    }
+
     #[test]
     fn finalized_context_trims_like_the_spawn_path() {
         let context = finalize_accessibility_context(
@@ -19171,6 +19405,7 @@ mod tests {
             selected_text: String::from("old selected text"),
             writable: None,
             focused_pid: None,
+            ..AccessibilityContext::default()
         };
         let user_content = build_rewrite_user_content(
             "old selected text",
@@ -19565,6 +19800,7 @@ mod tests {
             selected_text: String::new(),
             writable: None,
             focused_pid: None,
+            ..AccessibilityContext::default()
         };
         let user_content = build_cleanup_user_content("the notes", Some(&context));
 
@@ -19619,6 +19855,7 @@ mod tests {
             selected_text: String::from("old selected text"),
             writable: None,
             focused_pid: None,
+            ..AccessibilityContext::default()
         };
         let user_content =
             build_rewrite_user_content("old selected text", "make it shorter", &context);
@@ -21145,6 +21382,7 @@ mod tests {
             selected_text: String::new(),
             writable: None,
             focused_pid: None,
+            ..AccessibilityContext::default()
         };
         let chat = AccessibilityContext {
             app_name: String::from("Slack"),
@@ -21153,6 +21391,7 @@ mod tests {
             selected_text: String::new(),
             writable: None,
             focused_pid: None,
+            ..AccessibilityContext::default()
         };
         let notes = AccessibilityContext {
             app_name: String::from("Notion"),
@@ -21161,6 +21400,7 @@ mod tests {
             selected_text: String::new(),
             writable: None,
             focused_pid: None,
+            ..AccessibilityContext::default()
         };
 
         assert_eq!(cleanup_profile(Some(&email), &[]), CleanupProfile::Email);
@@ -21178,6 +21418,7 @@ mod tests {
             selected_text: String::new(),
             writable: None,
             focused_pid: None,
+            ..AccessibilityContext::default()
         };
         let bindings = vec![PromptBinding {
             bundle_id: String::from("com.tinyspeck.slackmacgap"),
