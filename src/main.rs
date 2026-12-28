@@ -13172,6 +13172,8 @@ fn canonicalize_known_terms(text: &str) -> String {
                 r"(?i)\btel(?:nyx|enix|enex|enyx|x)\b|\bten(?:nix|lex|lix)\b",
                 "Telnyx",
             ),
+            // Speech recognition often drops the apostrophe.
+            (r"(?i)\btelnyxs\b", "Telnyx's"),
             (r"(?i)\bbolo\b", "Bolo"),
         ]
         .into_iter()
@@ -14536,7 +14538,8 @@ fn batch_transcript_after_echo(transcript: &str, prompt_terms: Option<&[String]>
 /// The echo check for the on-device qwen model, which recites its vocabulary
 /// prompt when a clip holds no speech (2026-12-23: silence, clicks and noise
 /// all did). The prompt opens with a "Vocabulary:" label that qwen sometimes
-/// repeats, so the label counts as the first term.
+/// repeats, so the label counts as the first term. The built-in list is too
+/// short for the run check on its own, so the bare list counts as well.
 fn qwen_transcript_after_echo(transcript: &str, vocabulary: &[String]) -> BatchEcho {
     if vocabulary.is_empty() {
         return BatchEcho::Transcript(transcript.to_owned());
@@ -14549,6 +14552,12 @@ fn qwen_transcript_after_echo(transcript: &str, vocabulary: &[String]) -> BatchE
                 .cloned(),
         )
         .collect();
+    let bare_list = &terms[1..];
+    if bare_list.len() > 1
+        && normalize_for_matching(transcript) == normalize_for_matching(&bare_list.join(" "))
+    {
+        return BatchEcho::EchoedEntirely;
+    }
     batch_transcript_after_echo(transcript, Some(&terms))
 }
 
@@ -19409,6 +19418,10 @@ mod tests {
         );
         assert_eq!(
             canonicalize_known_terms("telnyx's brand standards"),
+            "Telnyx's brand standards"
+        );
+        assert_eq!(
+            canonicalize_known_terms("telnyxs brand standards"),
             "Telnyx's brand standards"
         );
 
@@ -25005,6 +25018,21 @@ mod tests {
         ] {
             assert_eq!(
                 super::qwen_transcript_after_echo(speech, &terms),
+                BatchEcho::Transcript(String::from(speech))
+            );
+        }
+        // A fresh install sends only its two built-in terms.
+        let built_in = echo_terms(["Bolo", "Telnyx"]);
+        for echo in ["Bolo, Telnyx.", "Vocabulary: Bolo, Telnyx."] {
+            assert_eq!(
+                super::qwen_transcript_after_echo(echo, &built_in),
+                BatchEcho::EchoedEntirely,
+                "{echo}"
+            );
+        }
+        for speech in ["Bolo", "Telnyx.", "Open Bolo and Telnyx"] {
+            assert_eq!(
+                super::qwen_transcript_after_echo(speech, &built_in),
                 BatchEcho::Transcript(String::from(speech))
             );
         }
