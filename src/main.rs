@@ -205,15 +205,11 @@ const PASTE_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 const PASTE_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the overlay shows its cancelled phase after Escape.
 const CANCEL_OVERLAY_HOLD: Duration = Duration::from_millis(700);
-/// Quiet time after the last backspace before the edit-learning capture reads
-/// the caret context once, so a burst of consecutive backspaces collapses
-/// into a single diff instead of one diff per keystroke.
-const EDIT_LEARNING_QUIET: Duration = Duration::from_millis(1_500);
-/// Poll cadence of the caret-context probe the edit-learning watcher runs
-/// when the hotkey helper's key events are unavailable (no Input Monitoring
-/// grant). Each dictation's 30-second observation window gets at most twelve
-/// probes; each probe is one accessibility read.
-const EDIT_LEARNING_PROBE_INTERVAL: Duration = Duration::from_millis(2_500);
+/// How often the edit-learning watch reads the text before the caret. An edit
+/// counts as finished once two reads in a row match, so this is also how long
+/// a pause in typing has to be. Short enough to see most fixes before the
+/// message is sent and the field goes blank.
+const EDIT_LEARNING_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 /// Cap on learned corrections persisted in `~/.bolo/learned_vocabulary.json`.
 /// Beyond it the least-confirmed pairs (lowest count, then oldest) are evicted.
 const LEARNED_VOCABULARY_CAP: usize = 100;
@@ -503,17 +499,11 @@ impl PostInsertWatch {
 struct EditLearningWatch {
     pasted_text: String,
     inserted_at: Instant,
-    /// Debounce deadline of the pending diff capture, pushed forward by every
-    /// backspace. `None` while no burst is pending.
-    capture_at: Option<Instant>,
-    /// Set by whichever watcher (the backspace burst thread or the caret
-    /// poll thread) claims the observation for its diff capture, so two
-    /// live threads can never learn the same edit twice.
-    captured: bool,
+    /// Process the text was pasted into, when the press-time read named it.
+    /// Text focused in any other app says nothing about this paste.
+    target_pid: Option<i32>,
     /// Manual-copy fallback only: the popup process holding the editable
-    /// copy of the transcript. Poll probes claim only contexts from this
-    /// process; `None` marks a paste-path observation, which the whole
-    /// caret context can edit.
+    /// copy of the transcript, watched instead of the target app.
     popup_pid: Option<i32>,
 }
 
@@ -522,19 +512,48 @@ impl EditLearningWatch {
         Self {
             pasted_text: pasted_text.to_owned(),
             inserted_at: Instant::now(),
-            capture_at: None,
-            captured: false,
+            target_pid: None,
             popup_pid: None,
         }
     }
 }
 
-/// The observation a capture thread claimed: the pasted text to diff against
-/// and the paste moment the window is anchored to.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct EditLearningClaim {
-    pasted_text: String,
-    inserted_at: Instant,
+/// The user's edit as the reads of one watch have shown it so far.
+#[derive(Debug, Default)]
+struct EditInProgress {
+    /// The last edited text seen before the caret.
+    last_seen: Option<String>,
+    /// Whether `last_seen` was already compared and taught nothing.
+    compared: bool,
+}
+
+impl EditInProgress {
+    /// Take one read of the field and return the text to compare with the
+    /// paste, once the edit looks finished. `None` means the field was blank,
+    /// unreadable or not in front, which is what sending a message looks like,
+    /// so the text seen before it is the user's final version.
+    fn observe(&mut self, pasted_text: &str, field: Option<&str>) -> Option<String> {
+        if let Some(text) = field {
+            if !edit_learning_text_diverged(pasted_text, text) {
+                *self = Self::default();
+                return None;
+            }
+            if self.last_seen.as_deref() != Some(text) {
+                self.last_seen = Some(text.to_owned());
+                self.compared = false;
+                return None;
+            }
+        }
+        self.finish()
+    }
+
+    /// The last edited text, unless it was compared before.
+    fn finish(&mut self) -> Option<String> {
+        if std::mem::replace(&mut self.compared, true) {
+            return None;
+        }
+        self.last_seen.clone()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -4246,6 +4265,7 @@ impl App {
         };
         let current = read_accessibility_context(&self.config.root_dir);
         let moved = target_changed(press_context.as_ref(), current.as_ref());
+        let target_pid = current.as_ref().and_then(|context| context.focused_pid);
         let command = {
             let mut state = self.lock_state()?;
             // The insert gate: the state machine decides under one lock
@@ -4357,6 +4377,9 @@ impl App {
                         };
                         metrics.publish(outcome, background);
                         self.remember_result(&stt.text, &prepared.text, Some(&prepared))?;
+                        if let Some(learning) = self.lock_state()?.edit_learning.as_mut() {
+                            learning.target_pid = target_pid;
+                        }
                         // Name repair swaps text with select-then-Cmd+V,
                         // the very mechanism a typed insert routed around,
                         // so typed text is left as typed.
@@ -4388,18 +4411,13 @@ impl App {
                             {
                                 warn!("[repair] thread failed to start: {error}");
                             }
-                            // Poll watcher: detects post-paste edits by
-                            // reading the accessibility caret context on a
+                            // Reads the accessibility caret context on a
                             // fixed cadence, so learning works without the
-                            // Input Monitoring permission the precise
-                            // backspace path needs. The precise path still
-                            // wins whenever the helper's key events do
-                            // arrive.
+                            // Input Monitoring permission.
                             let app = Arc::clone(self);
-                            let expiry = Instant::now() + EDIT_LEARNING_WINDOW;
                             if let Err(error) = std::thread::Builder::new()
-                                .name(String::from("bolo-edit-learning-poll"))
-                                .spawn(move || app.run_edit_learning_capture(expiry))
+                                .name(String::from("bolo-edit-learning"))
+                                .spawn(move || app.run_edit_learning())
                             {
                                 warn!("[learning] poll thread failed to start: {error}");
                             }
@@ -4540,10 +4558,9 @@ impl App {
             // misheard-word correction when the text diverges, and are
             // pid-gated to the popup by the stamp above.
             let app = Arc::clone(self);
-            let expiry = Instant::now() + EDIT_LEARNING_WINDOW;
             if let Err(error) = std::thread::Builder::new()
-                .name(String::from("bolo-edit-learning-poll"))
-                .spawn(move || app.run_edit_learning_capture(expiry))
+                .name(String::from("bolo-edit-learning"))
+                .spawn(move || app.run_edit_learning())
             {
                 warn!("[learning] poll thread failed to start: {error}");
             }
@@ -6028,7 +6045,6 @@ impl App {
             if let Ok(mut state) = self.lock_state()
                 && state.recording_fsm.generation() == generation
                 && let Some(learning) = state.edit_learning.as_mut()
-                && !learning.captured
             {
                 text.clone_into(&mut learning.pasted_text);
             }
@@ -6609,241 +6625,141 @@ impl App {
 
     /// React to a `post_insert_edit` event from the hotkey helper: keep the
     /// quality telemetry (first edit within the window marks the history
-    /// entry) and drive the edit-learning observation. A backspace inside the
-    /// observation window schedules one diff capture after
-    /// `EDIT_LEARNING_QUIET` of backspace quiet, pushing the deadline forward
-    /// on every further backspace; Cmd+A cancels the observation because a
+    /// entry), and let Cmd+A cancel the edit-learning watch because a
     /// whole-selection retype is too noisy to learn from.
-    fn handle_post_insert_edit(self: &Arc<Self>, action: &str) -> Result<(), AppError> {
-        let mut capture_deadline: Option<Instant> = None;
-        {
-            let mut state = self.lock_state()?;
-            // Taking the quality watch out covers every original path: an
-            // expired watch, a missing history entry, and the marked entry
-            // all leave it cleared after this block.
-            if let Some(watch) = state.post_insert_watch.take() {
-                let elapsed = watch.completed_at.elapsed();
-                if elapsed <= POST_INSERT_EDIT_MAX
-                    && let Some(first) = state.history.front_mut()
-                {
-                    first.edited_after_insert = true;
-                    info!(
-                        "[quality] post_insert_edit {}",
-                        serde_json::json!({
-                            "action": action,
-                            "elapsed_ms": elapsed.as_millis(),
-                            "words_bucket": watch.words_bucket,
-                            "cleanup_status": watch.cleanup_status,
-                        })
-                    );
-                    state.persist_history();
-                }
-            }
-            let mut clear_learning = false;
-            if let Some(learning) = state.edit_learning.as_mut() {
-                if learning.inserted_at.elapsed() > EDIT_LEARNING_WINDOW || action == "cmd_a" {
-                    // The observation window is over, or the user retyped a
-                    // whole selection, which is too noisy to learn from.
-                    clear_learning = true;
-                } else if action == "backspace" {
-                    let deadline = Instant::now() + EDIT_LEARNING_QUIET;
-                    if learning.capture_at.is_none() {
-                        capture_deadline = Some(deadline);
-                    }
-                    learning.capture_at = Some(deadline);
-                }
-            }
-            if clear_learning {
-                state.edit_learning = None;
-            }
-        }
-        if let Some(deadline) = capture_deadline {
-            #[cfg(not(test))]
+    fn handle_post_insert_edit(&self, action: &str) -> Result<(), AppError> {
+        let mut state = self.lock_state()?;
+        // Taking the quality watch out covers every original path: an
+        // expired watch, a missing history entry, and the marked entry
+        // all leave it cleared after this block.
+        if let Some(watch) = state.post_insert_watch.take() {
+            let elapsed = watch.completed_at.elapsed();
+            if elapsed <= POST_INSERT_EDIT_MAX
+                && let Some(first) = state.history.front_mut()
             {
-                let app = Arc::clone(self);
-                if let Err(error) = std::thread::Builder::new()
-                    .name(String::from("bolo-edit-learning"))
-                    .spawn(move || app.run_edit_learning_capture(deadline))
-                {
-                    warn!("[learning] capture thread failed to start: {error}");
-                }
+                first.edited_after_insert = true;
+                info!(
+                    "[quality] post_insert_edit {}",
+                    serde_json::json!({
+                        "action": action,
+                        "elapsed_ms": elapsed.as_millis(),
+                        "words_bucket": watch.words_bucket,
+                        "cleanup_status": watch.cleanup_status,
+                    })
+                );
+                state.persist_history();
             }
-            #[cfg(test)]
-            let _ = deadline;
         }
+        if action == "cmd_a" {
+            state.edit_learning = None;
+        }
+        drop(state);
         Ok(())
     }
 
-    /// Debounce loop for one backspace burst. Sleeps until the current
-    /// deadline, re-sleeping while later backspaces push it forward, and
-    /// finishes once the quiet period elapses. Only the thread spawned when
-    /// the burst started runs here; later backspaces in the same burst only
-    /// move `capture_at`.
-    /// Watch one armed edit-learning observation. Two capture paths share
-    /// one loop: the precise backspace-triggered capture the hotkey helper
-    /// arms when its key events are visible, and periodic caret-context
-    /// probes that detect the edit without any key-event monitoring, so
-    /// learning works on machines without the Input Monitoring grant. Both
-    /// end when the observation expires at `EDIT_LEARNING_WINDOW`; the
-    /// `captured` handshake keeps the two paths from double-learning.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one polling loop owns the claim and timeout transitions"
-    )]
-    fn run_edit_learning_capture(self: &Arc<Self>, mut deadline: Instant) {
-        enum Tick {
-            Capture(EditLearningClaim),
-            SleepUntil(Instant),
-            Probe,
-            Done,
-        }
-        loop {
-            std::thread::sleep(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(EDIT_LEARNING_PROBE_INTERVAL),
-            );
-            let (tick, clear_watch) = {
-                let Ok(mut state) = self.lock_state() else {
-                    warn!("edit learning state lock poisoned: edit learning disabled");
-                    return;
-                };
-                match state.edit_learning.as_mut() {
-                    None => (Tick::Done, false),
-                    Some(learning) if learning.captured => (Tick::Done, true),
-                    Some(learning) => match learning.capture_at {
-                        Some(current) if current > Instant::now() => {
-                            (Tick::SleepUntil(current), false)
-                        }
-                        Some(_) => {
-                            learning.captured = true;
-                            (
-                                Tick::Capture(EditLearningClaim {
-                                    pasted_text: learning.pasted_text.clone(),
-                                    inserted_at: learning.inserted_at,
-                                }),
-                                true,
-                            )
-                        }
-                        None if learning.inserted_at.elapsed() >= EDIT_LEARNING_WINDOW => {
-                            (Tick::Done, true)
-                        }
-                        None => (Tick::Probe, false),
-                    },
-                }
+    /// Follow one paste until its edit is learned, the window closes or the
+    /// watch is cancelled. Two matching reads in a row mean the edit is done.
+    /// A field that goes blank usually means the message was sent, so the
+    /// watch then compares the last text it saw instead of giving up.
+    #[cfg_attr(test, allow(dead_code))]
+    fn run_edit_learning(&self) {
+        let watch = || {
+            self.lock_state()
+                .ok()
+                .and_then(|state| state.edit_learning.clone())
+        };
+        let Some(started) = watch() else {
+            return;
+        };
+        let mut edit = EditInProgress::default();
+        let mut skipped = None;
+        let mut compare = |pasted_text: &str, edited: Option<String>| {
+            let Some(edited) = edited else {
+                return false;
             };
-            if clear_watch && let Ok(mut state) = self.lock_state() {
-                state.edit_learning = None;
-            }
-            match tick {
-                Tick::Done => return,
-                Tick::SleepUntil(current) => {
-                    deadline = current;
+            match derive_word_correction(pasted_text, &edited) {
+                CorrectionOutcome::Learned { pairs } => {
+                    self.learn_edit(started.inserted_at, pairs);
+                    skipped = None;
+                    true
                 }
-                Tick::Capture(claim) => {
-                    self.finish_edit_learning_capture(&claim);
-                    return;
-                }
-                Tick::Probe => {
-                    let (pasted_text, popup_pid) = {
-                        let Ok(state) = self.lock_state() else {
-                            return;
-                        };
-                        match state.edit_learning.as_ref() {
-                            Some(learning) => (learning.pasted_text.clone(), learning.popup_pid),
-                            None => return,
-                        }
-                    };
-                    let Some(context) = read_accessibility_context(&self.config.root_dir) else {
-                        // Context unavailable this round: keep polling until
-                        // the expiry clears the watch above.
-                        deadline = Instant::now() + EDIT_LEARNING_PROBE_INTERVAL;
-                        continue;
-                    };
-                    let diverged =
-                        edit_learning_context_diverged(&pasted_text, popup_pid, &context);
-                    let (claimed, clear_after_probe) = {
-                        let Ok(mut state) = self.lock_state() else {
-                            return;
-                        };
-                        match state.edit_learning.as_mut() {
-                            Some(learning)
-                                if !learning.captured && learning.capture_at.is_none() =>
-                            {
-                                if diverged {
-                                    learning.captured = true;
-                                    (
-                                        Some(EditLearningClaim {
-                                            pasted_text: learning.pasted_text.clone(),
-                                            inserted_at: learning.inserted_at,
-                                        }),
-                                        true,
-                                    )
-                                } else {
-                                    (None, false)
-                                }
-                            }
-                            _ => (None, false),
-                        }
-                    };
-                    if clear_after_probe && let Ok(mut state) = self.lock_state() {
-                        state.edit_learning = None;
-                    }
-                    if let Some(claim) = claimed {
-                        self.finish_edit_learning_capture(&claim);
-                        return;
-                    }
-                    deadline = Instant::now() + EDIT_LEARNING_PROBE_INTERVAL;
+                CorrectionOutcome::Skipped { reason } => {
+                    skipped = Some(reason);
+                    false
                 }
             }
+        };
+        let mut pasted_text = started.pasted_text.clone();
+        let cancelled = loop {
+            std::thread::sleep(EDIT_LEARNING_PROBE_INTERVAL);
+            let Some(current) = watch() else {
+                break true;
+            };
+            if current.inserted_at != started.inserted_at
+                || current.inserted_at.elapsed() >= EDIT_LEARNING_WINDOW
+            {
+                break false;
+            }
+            // Name repair may have swapped the pasted text since.
+            pasted_text = current.pasted_text;
+            let editor = current.popup_pid.or(current.target_pid);
+            let context = read_accessibility_context(&self.config.root_dir)
+                .filter(|context| editor.is_none() || context.focused_pid == editor);
+            if context
+                .as_ref()
+                .is_some_and(|context| is_terminal_app(&context.bundle_id))
+            {
+                info!("[learning] skipped terminal_app");
+                break true;
+            }
+            let field = context
+                .as_ref()
+                .map(|context| context.text_before_cursor.as_str())
+                .filter(|text| !text.trim().is_empty());
+            if compare(&pasted_text, edit.observe(&pasted_text, field)) {
+                break true;
+            }
+        };
+        if !cancelled {
+            let _learned = compare(&pasted_text, edit.finish());
+        }
+        if let Some(reason) = skipped {
+            info!("[learning] skipped {reason}");
+        }
+        if let Ok(mut state) = self.lock_state()
+            && state
+                .edit_learning
+                .as_ref()
+                .is_some_and(|learning| learning.inserted_at == started.inserted_at)
+        {
+            state.edit_learning = None;
         }
     }
 
-    /// Run the diff capture for a claimed observation: one caret-context read,
-    /// one alignment against the pasted text, and either a learned pair or a
-    /// logged skip.
-    fn finish_edit_learning_capture(&self, claim: &EditLearningClaim) {
-        let Some(context) = read_accessibility_context(&self.config.root_dir) else {
-            info!("[learning] skipped context_unavailable");
-            return;
-        };
-        if is_terminal_app(&context.bundle_id) {
-            info!("[learning] skipped terminal_app");
-            return;
-        }
+    /// Store the corrections one edit taught.
+    fn learn_edit(&self, inserted_at: Instant, pairs: Vec<LearnedPair>) {
         info!(
             "[learning] edit_observed {}",
             serde_json::json!({
-                "elapsed_ms": claim.inserted_at.elapsed().as_millis(),
-                "pasted_words": claim.pasted_text.split_whitespace().count(),
-                "context_words": context.text_before_cursor.split_whitespace().count(),
+                "elapsed_ms": inserted_at.elapsed().as_millis(),
+                "pairs": pairs.len(),
             })
         );
-        match derive_word_correction(&claim.pasted_text, &context.text_before_cursor) {
-            CorrectionOutcome::Learned { pairs } => {
-                for LearnedPair {
-                    misheard,
-                    corrected,
-                } in pairs
-                {
-                    info!(
-                        "[learning] learned_pair {} -> {}",
-                        self.log_text(&misheard),
-                        self.log_text(&corrected)
-                    );
-                    // The confirmation that activates a pair gets one plain
-                    // notice so learning is never invisible; first sightings
-                    // and later bumps stay silent.
-                    if self.learn_correction(&learned_vocabulary_path(), &misheard, &corrected) {
-                        show_notification(
-                            "Bolo",
-                            &format!("Bolo learned: {misheard} -> {corrected}"),
-                        );
-                    }
-                }
-            }
-            CorrectionOutcome::Skipped { reason } => {
-                info!("[learning] skipped {reason}");
+        for LearnedPair {
+            misheard,
+            corrected,
+        } in pairs
+        {
+            info!(
+                "[learning] learned_pair {} -> {}",
+                self.log_text(&misheard),
+                self.log_text(&corrected)
+            );
+            // The confirmation that activates a pair gets one plain notice so
+            // learning is never invisible; first sightings and later bumps
+            // stay silent.
+            if self.learn_correction(&learned_vocabulary_path(), &misheard, &corrected) {
+                show_notification("Bolo", &format!("Bolo learned: {misheard} -> {corrected}"));
             }
         }
     }
@@ -15459,26 +15375,11 @@ fn paste_intact_in_context(pasted_text: &str, context_before_cursor: &str) -> bo
         .ends_with(pasted_text.trim_end())
 }
 
-/// Whether one caret-context probe means the user edited Bolo's text.
-/// Paste-path observations (`popup_pid == None`) keep the original poll
-/// semantics: the first context that stops ending with the pasted text is
-/// the edit signal. Manual-copy fallback observations pin the popup
-/// process: a context from any other app is ignored (the popup's text view
-/// is the only editable copy of the transcript anywhere), and a popup
-/// context that still sits inside the unedited text (a click placing the
-/// caret) is a clean transcript prefix, which is not an edit either.
-fn edit_learning_context_diverged(
-    pasted_text: &str,
-    popup_pid: Option<i32>,
-    context: &AccessibilityContext,
-) -> bool {
-    let before_cursor = context.text_before_cursor.as_str();
-    if paste_intact_in_context(pasted_text, before_cursor) {
-        return false;
-    }
-    popup_pid.is_none_or(|pid| {
-        context.focused_pid == Some(pid) && !pasted_text.starts_with(before_cursor)
-    })
+/// Whether the text before the caret shows an edit to Bolo's text. A clean
+/// prefix of the paste is only the caret having moved back into it.
+fn edit_learning_text_diverged(pasted_text: &str, before_cursor: &str) -> bool {
+    !paste_intact_in_context(pasted_text, before_cursor)
+        && !pasted_text.starts_with(before_cursor.trim_end())
 }
 
 /// Derive corrections from the pasted text and the caret context read after
@@ -17777,24 +17678,23 @@ mod tests {
         BatchRetry, CLEANUP_PROMPT_CAP_CHARS, CleanupMode, CleanupProfile, CleanupPromptCache,
         CleanupPromptEntry, CleanupPromptFile, Config, CorrectionOutcome, DashboardAction,
         DashboardRequestLine, DictationCommandKind, DictationWarmup, EMPTY_RETRY_MIN_DURATION_MS,
-        EchoVerdict, EditLearningClaim, EscapeHotkey, InsertMethod, KeyEntrySpec,
-        LEARNING_UNREADABLE_LINE, LaunchRequestAction, LearnedPair, LearnedVocabulary,
-        LocalSttMode, LocalWhisperHandle, LockMeta, MicrophoneDescriptor, MicrophoneSelection,
-        ONBOARDING_MARKER_VERSION, OnboardingStatus, OverlayPhase, PauseGate, PreparedText,
-        PromptBinding, RecordingCommand, RecordingEvent, RecordingFsm, STREAMING_DRAIN_MIN,
-        STREAMING_SAMPLE_RATE, STT_RETRY_SAMPLE_RATE, StreamingConnectionState, StreamingProvider,
-        StreamingRecording, StreamingTranscript, SttFallback, SttResult, TRANSCRIPT_HISTORY_LIMIT,
-        TextReplacement, TranscriptHistoryEntry, UpdateNotice, UpdateOutcome, UsageCounters,
-        WindowRow, WizardSpec, accessibility_fix_detail, aligned_span_score,
-        apply_text_replacements, apply_vocabulary_corrections_with_matches, arbitrate,
-        batch_retry_plan, batch_transcript_after_echo, build_cleanup_user_content,
-        build_rewrite_user_content, build_stt_prompt, canonicalize_known_terms, chunk_samples_for,
-        cleanup_decision, cleanup_max_tokens, cleanup_profile, cleanup_prompt,
-        cleanup_prompt_overrides, cleanup_prompts_path, consume_open_dashboard_request_at,
-        contains_word_verbatim, content_words, dashboard_accessibility_state,
-        dashboard_cleanup_mode, dashboard_payload, dashboard_provider_label,
-        derive_word_correction, downsample_wav_16k_mono, edit_distance,
-        edit_learning_context_diverged, empty_retry_engages, empty_transcript_error,
+        EchoVerdict, EscapeHotkey, InsertMethod, KeyEntrySpec, LEARNING_UNREADABLE_LINE,
+        LaunchRequestAction, LearnedPair, LearnedVocabulary, LocalSttMode, LocalWhisperHandle,
+        LockMeta, MicrophoneDescriptor, MicrophoneSelection, ONBOARDING_MARKER_VERSION,
+        OnboardingStatus, OverlayPhase, PauseGate, PreparedText, PromptBinding, RecordingCommand,
+        RecordingEvent, RecordingFsm, STREAMING_DRAIN_MIN, STREAMING_SAMPLE_RATE,
+        STT_RETRY_SAMPLE_RATE, StreamingConnectionState, StreamingProvider, StreamingRecording,
+        StreamingTranscript, SttFallback, SttResult, TRANSCRIPT_HISTORY_LIMIT, TextReplacement,
+        TranscriptHistoryEntry, UpdateNotice, UpdateOutcome, UsageCounters, WindowRow, WizardSpec,
+        accessibility_fix_detail, aligned_span_score, apply_text_replacements,
+        apply_vocabulary_corrections_with_matches, arbitrate, batch_retry_plan,
+        batch_transcript_after_echo, build_cleanup_user_content, build_rewrite_user_content,
+        build_stt_prompt, canonicalize_known_terms, chunk_samples_for, cleanup_decision,
+        cleanup_max_tokens, cleanup_profile, cleanup_prompt, cleanup_prompt_overrides,
+        cleanup_prompts_path, consume_open_dashboard_request_at, contains_word_verbatim,
+        content_words, dashboard_accessibility_state, dashboard_cleanup_mode, dashboard_payload,
+        dashboard_provider_label, derive_word_correction, downsample_wav_16k_mono, edit_distance,
+        edit_learning_text_diverged, empty_retry_engages, empty_transcript_error,
         enforce_learned_vocabulary_cap, escape_hotkey_line, fallback_reason_after_trust_recheck,
         final_refine_choice, final_streaming_result_is_ready_elapsed,
         finalize_accessibility_context, format_transcript_style, handle_dashboard_action,
@@ -19882,9 +19782,8 @@ mod tests {
         let moved_on = String::from("hello team\nSend the release note today\nthanks!");
         assert!(paste_intact_in_context(&pasted, &intact));
         assert!(!paste_intact_in_context(&pasted, &edited));
-        // Typing more after the paste also diverges the context: the probe
-        // fires, the diff capture runs, and derive_word_correction finds no
-        // mishear to learn, which consumes the watch. That is correct.
+        // Typing more after the paste also diverges the context:
+        // derive_word_correction finds no mishear and the watch goes on.
         assert!(!paste_intact_in_context(&pasted, &moved_on));
         // Trailing whitespace differences stay intact.
         assert!(paste_intact_in_context(
@@ -24508,39 +24407,6 @@ mod tests {
     }
 
     #[test]
-    fn edit_learning_watch_stays_armed_for_thirty_seconds() -> Result<(), AppError> {
-        let app = edit_learning_test_app(Vec::new(), Vec::new(), Vec::new());
-        let pasted = "please call Tim about the meeting";
-        let backdate = |target: &App, age: std::time::Duration| -> Result<(), AppError> {
-            let mut state = target.lock_state()?;
-            if let Some(learning) = state.edit_learning.as_mut() {
-                learning.inserted_at = std::time::Instant::now()
-                    .checked_sub(age)
-                    .unwrap_or(learning.inserted_at);
-            }
-            drop(state);
-            Ok(())
-        };
-        // Twenty seconds after the paste, past the old 15-second window, a
-        // backspace still schedules the capture.
-        app.remember_result(pasted, pasted, Some(&dictation_prepared_text(pasted)))?;
-        backdate(&app, std::time::Duration::from_secs(20))?;
-        app.handle_post_insert_edit("backspace")?;
-        assert!(
-            app.lock_state()?
-                .edit_learning
-                .as_ref()
-                .is_some_and(|learning| learning.capture_at.is_some())
-        );
-        // After thirty seconds the watch is over.
-        app.remember_result(pasted, pasted, Some(&dictation_prepared_text(pasted)))?;
-        backdate(&app, std::time::Duration::from_secs(31))?;
-        app.handle_post_insert_edit("backspace")?;
-        assert_eq!(app.lock_state()?.edit_learning, None);
-        Ok(())
-    }
-
-    #[test]
     fn learned_multi_word_pairs_apply_on_whole_words_only() -> Result<(), AppError> {
         let learned = vec![
             TextReplacement {
@@ -25607,7 +25473,7 @@ mod tests {
     }
 
     #[test]
-    fn post_insert_backspaces_debounce_and_cmd_a_cancels_learning() -> Result<(), AppError> {
+    fn cmd_a_cancels_learning_and_a_backspace_does_not() -> Result<(), AppError> {
         let app = edit_learning_test_app(Vec::new(), Vec::new(), Vec::new());
         let pasted = "please call Tim about the meeting";
         app.remember_result(pasted, pasted, Some(&dictation_prepared_text(pasted)))?;
@@ -25619,9 +25485,8 @@ mod tests {
             armed.as_ref().map(|learning| learning.pasted_text.as_str()),
             Some(pasted)
         );
-        assert!(armed.is_some_and(|learning| learning.capture_at.is_none()));
 
-        // The first backspace marks the quality flag and schedules a capture.
+        // The first backspace marks the quality flag and keeps the watch.
         app.handle_post_insert_edit("backspace")?;
         assert!(app.lock_state()?.post_insert_watch.is_none());
         assert_eq!(
@@ -25631,31 +25496,7 @@ mod tests {
                 .map(|entry| entry.edited_after_insert),
             Some(true)
         );
-        let first_deadline = {
-            let state = app.lock_state()?;
-            state
-                .edit_learning
-                .as_ref()
-                .and_then(|learning| learning.capture_at)
-        };
-        assert!(
-            first_deadline.is_some_and(|deadline| deadline > std::time::Instant::now()),
-            "capture must be scheduled after the backspace"
-        );
-
-        // Consecutive backspaces push the deadline: one capture, not many.
-        app.handle_post_insert_edit("backspace")?;
-        let pushed = {
-            let state = app.lock_state()?;
-            state
-                .edit_learning
-                .as_ref()
-                .and_then(|learning| learning.capture_at)
-        };
-        assert!(
-            pushed.is_some_and(|deadline| first_deadline.is_some_and(|first| deadline >= first)),
-            "a consecutive backspace pushes the capture deadline"
-        );
+        assert!(app.lock_state()?.edit_learning.is_some());
 
         // Cmd+A cancels the observation: whole-selection retypes are too
         // noisy to learn from.
@@ -25687,7 +25528,6 @@ mod tests {
                 .map(|learning| learning.pasted_text.as_str()),
             Some("second dictation")
         );
-        assert!(re_armed.is_some_and(|learning| learning.capture_at.is_none()));
 
         // Command pastes reuse remember_result without prepared text, so they
         // clear the observation instead of leaving it aimed at a stale entry:
@@ -25706,14 +25546,8 @@ mod tests {
             return;
         }
         let app = edit_learning_test_app(Vec::new(), Vec::new(), Vec::new());
-        // With nothing observed the debounce loop exits immediately.
-        app.run_edit_learning_capture(std::time::Instant::now());
-        // The full live pass: one context read, one diff, learn or skip.
-        let claim = EditLearningClaim {
-            pasted_text: String::from("zzbolo gate sentinel zzq with enough words to align"),
-            inserted_at: std::time::Instant::now(),
-        };
-        app.finish_edit_learning_capture(&claim);
+        // With nothing observed the watch exits immediately.
+        app.run_edit_learning();
     }
 
     /// The fallback arm needs `show_copy_transcript_popup` to find no
@@ -25742,9 +25576,7 @@ mod tests {
             armed.as_ref().map(|learning| learning.pasted_text.as_str()),
             Some(transcript)
         );
-        assert!(armed.is_some_and(|learning| {
-            learning.capture_at.is_none() && !learning.captured && learning.popup_pid.is_none()
-        }));
+        assert!(armed.is_some_and(|learning| learning.popup_pid.is_none()));
         // The quality watch rides along, and history keeps the entry (the
         // Paste Last queue needs it) with the dictation recorded.
         assert!(app.lock_state()?.post_insert_watch.is_some());
@@ -25792,64 +25624,56 @@ mod tests {
     }
 
     #[test]
-    fn edit_learning_probe_keeps_paste_path_claims_for_foreign_contexts() {
+    fn moving_the_caret_back_into_the_paste_is_not_an_edit() {
         let pasted = "alpha bravo shunade delta";
-        // Paste-path observation: the first context that stops ending with
-        // the pasted text is the edit signal, whatever app it came from.
-        let other_app = AccessibilityContext {
-            app_name: String::from("Finder"),
-            text_before_cursor: String::from("totally unrelated tail"),
-            writable: Some(false),
-            focused_pid: Some(1234),
-            ..AccessibilityContext::default()
-        };
-        assert!(edit_learning_context_diverged(pasted, None, &other_app));
-        let intact = AccessibilityContext {
-            text_before_cursor: String::from(pasted),
-            focused_pid: Some(999),
-            ..AccessibilityContext::default()
-        };
-        assert!(!edit_learning_context_diverged(pasted, None, &intact));
+        assert!(!edit_learning_text_diverged(pasted, pasted));
+        assert!(!edit_learning_text_diverged(pasted, "alpha bravo"));
+        assert!(edit_learning_text_diverged(pasted, "alpha bravo Sinead"));
     }
 
     #[test]
-    fn edit_learning_probe_gates_fallback_claims_on_the_popup_process() {
-        let pasted = "alpha bravo shunade delta";
-        let popup_pid = 4242;
-        let context = |before_cursor: &str, focused_pid: Option<i32>| AccessibilityContext {
-            text_before_cursor: String::from(before_cursor),
-            focused_pid,
-            ..AccessibilityContext::default()
-        };
+    fn an_edit_is_compared_once_it_settles() {
+        let pasted = "please call Shunade about the meeting";
+        let half = "please call Sin";
+        let done = "please call Sinead about the meeting";
+        let mut edit = super::EditInProgress::default();
+        assert_eq!(edit.observe(pasted, Some(pasted)), None);
+        assert_eq!(edit.observe(pasted, Some(half)), None);
+        assert_eq!(edit.observe(pasted, Some(done)), None, "still changing");
+        assert_eq!(edit.observe(pasted, Some(done)).as_deref(), Some(done));
+        // The same text is never compared twice.
+        assert_eq!(edit.observe(pasted, Some(done)), None);
+        assert_eq!(edit.observe(pasted, None), None);
+        assert_eq!(edit.finish(), None);
+    }
 
-        // The original non-writable focus never held the paste: without
-        // the pid pin the first probe would burn the watch. Gated, the
-        // probe ignores it and keeps watching.
-        assert!(!edit_learning_context_diverged(
-            pasted,
-            Some(popup_pid),
-            &context("totally unrelated tail", Some(1234))
-        ));
-        // Clicking into the popup before any edit leaves a clean
-        // transcript prefix before the caret, which is not an edit.
-        assert!(!edit_learning_context_diverged(
-            pasted,
-            Some(popup_pid),
-            &context("alpha bravo", Some(popup_pid))
-        ));
-        // Caret at the end, no edit: intact.
-        assert!(!edit_learning_context_diverged(
-            pasted,
-            Some(popup_pid),
-            &context(pasted, Some(popup_pid))
-        ));
-        // An edited popup body no longer ends with the paste and is not a
-        // clean prefix either: that is the edit signal.
-        assert!(edit_learning_context_diverged(
-            pasted,
-            Some(popup_pid),
-            &context("alpha bravo Sinead", Some(popup_pid))
-        ));
+    #[test]
+    fn a_field_that_goes_blank_still_teaches_the_last_text_seen() {
+        let pasted = "please call Shunade about the meeting";
+        let done = "please call Sinead about the meeting";
+        let mut edit = super::EditInProgress::default();
+        // A blank read before any edit keeps the watch going.
+        assert_eq!(edit.observe(pasted, None), None);
+        assert_eq!(edit.observe(pasted, Some(done)), None);
+        assert_eq!(edit.observe(pasted, None).as_deref(), Some(done));
+        assert_eq!(
+            derive_word_correction(pasted, done),
+            CorrectionOutcome::Learned {
+                pairs: vec![LearnedPair {
+                    misheard: String::from("Shunade"),
+                    corrected: String::from("Sinead"),
+                }]
+            }
+        );
+    }
+
+    #[test]
+    fn undoing_an_edit_leaves_nothing_to_learn() {
+        let pasted = "please call Shunade about the meeting";
+        let mut edit = super::EditInProgress::default();
+        assert_eq!(edit.observe(pasted, Some("please call Sinead")), None);
+        assert_eq!(edit.observe(pasted, Some(pasted)), None);
+        assert_eq!(edit.finish(), None);
     }
 
     #[test]
