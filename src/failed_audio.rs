@@ -1,8 +1,9 @@
 //! Audio of dictations that produced no transcript, kept so they can be retried.
 //!
 //! A failed dictation is one where streaming, the offline ladder and cloud
-//! batch all came back without words (or the app quit mid-dictation).
-//! Cancelled taps and silent recordings never reach this store.
+//! batch all came back without words (or the app quit mid-dictation). Escape
+//! on a long take keeps its audio here too. Taps, short cancelled takes and
+//! silent recordings never reach this store.
 //! Recordings live in `~/.bolo/failed-audio` (folder 0700, files 0600), with a
 //! small JSON sidecar per recording and the folder excluded from Time Machine.
 //! The store holds at most [`KEEP_LIMIT`] recordings, [`MAX_BYTES`] in total and

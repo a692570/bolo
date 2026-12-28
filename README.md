@@ -76,7 +76,7 @@ echo "$HOME/.bolo/venv/bin/python3"
 
 Place your cursor in a text field, hold your hotkey, speak, and release. Bolo normally restores the clipboard after pasting. If another dictation starts first or Bolo detects a change of target app, look in Dictations for the earlier text. Bolo saves it there without pasting or running a voice command. If a dictation cannot be transcribed at all, Dictations lists it as **Not transcribed** with **Retry** and **Delete**. Retry transcribes the kept audio with your current speech settings, saves the text in Dictations and copies it to the clipboard. It never pastes, because the app you were typing in may have changed.
 
-Press Escape while you are dictating, or while Bolo is still transcribing, to throw the take away. Nothing is pasted or added to Dictations, and Escape goes back to your other apps as soon as the dictation ends.
+Press Escape while you are dictating, or while Bolo is still transcribing, to throw the take away. Nothing is pasted, and Escape goes back to your other apps as soon as the dictation ends. If the take ran 10 seconds or longer, Bolo keeps its audio in Dictations, where **Retry** brings the text back. Shorter takes are gone.
 
 ```bash
 # Restart anytime
@@ -479,11 +479,11 @@ Bolo is a free open source alternative with similar push-to-talk mechanics. Both
 
 Cloud dictation sends audio to your configured transcription service. Bolo stores the ten most recent transcripts in `~/.bolo/transcripts.json`.
 
-Bolo keeps the audio of a failed dictation by default, so you can retry it from Dictations. A dictation counts as failed when streaming, the offline tier and cloud batch all come back without a transcript. If a dictation is still recording or transcribing when you choose Quit Bolo, or when Check for Updates installs an update and restarts Bolo, its audio is kept too. Taps shorter than a second and recordings with no speech are never kept.
+Bolo keeps the audio of a failed dictation by default, so you can retry it from Dictations. A dictation counts as failed when streaming, the offline tier and cloud batch all come back without a transcript. If a dictation is still recording or transcribing when you choose Quit Bolo, or when Check for Updates installs an update and restarts Bolo, its audio is kept too. So is a dictation of 10 seconds or longer that you cancel with Escape. Taps shorter than a second and recordings with no speech are never kept.
 
-Kept audio lives in `~/.bolo/failed-audio` as WAV files. The folder is readable only by your macOS account and is excluded from Time Machine backups. At launch and after each new failure, Bolo deletes recordings older than 7 days, then the oldest ones beyond 20 recordings or 1 GB in total. The recording that just failed is never the one deleted. A recording is also deleted once its retry succeeds. Each recording has a small JSON file with its time, length, language hint, the bundle ID of the app you were dictating into and the failure reason. There is no transcript in it, because none exists.
+Kept audio lives in `~/.bolo/failed-audio` as WAV files. The folder is readable only by your macOS account and is excluded from Time Machine backups. At launch and after each new failure, Bolo deletes recordings older than 7 days, then the oldest ones beyond 20 recordings or 1 GB in total. The newest recording is never the one deleted. A recording is also deleted once its retry succeeds. Each recording has a small JSON file with its time, length, language hint, the bundle ID of the app you were dictating into and the reason it was kept. There is no transcript in it.
 
-To stop keeping failed audio, set `BOLO_SAVE_FAILED_AUDIO=off` in your environment or in `~/.bolo/env`. The next launch deletes everything already kept. Clearing transcript history does not delete kept recordings; use **Delete** in Dictations.
+To stop keeping failed and cancelled audio, set `BOLO_SAVE_FAILED_AUDIO=off` in your environment or in `~/.bolo/env`. The next launch deletes everything already kept. Clearing transcript history does not delete kept recordings; use **Delete** in Dictations.
 
 - Can I change the hotkey from Right Option?
 

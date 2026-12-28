@@ -66,6 +66,7 @@ PHASES = {
     "final": ("Done", ("muted",)),
     "error": ("Try again", ("error",)),
     "cancelled": ("Cancelled", ("muted",)),
+    "cancelled_saved": ("Cancelled, saved in Dictations", ("muted",)),
 }
 
 

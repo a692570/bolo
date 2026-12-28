@@ -579,7 +579,8 @@ struct PendingAudio {
     meta: FailedAudioMeta,
 }
 
-/// Removes a pipeline's in-flight audio entry when the pipeline returns.
+/// Removes a pipeline's in-flight audio entry when the pipeline returns, and
+/// keeps it if Escape cancelled a long take.
 #[derive(Debug)]
 struct InFlightAudio<'app> {
     app: &'app App,
@@ -588,6 +589,9 @@ struct InFlightAudio<'app> {
 
 impl Drop for InFlightAudio<'_> {
     fn drop(&mut self) {
+        // The cancel itself normally keeps the take. This covers an Escape
+        // that landed just before the audio was registered.
+        self.app.keep_cancelled_in_flight_audio(self.generation);
         if let Ok(mut state) = self.app.lock_state() {
             state
                 .in_flight_audio
@@ -604,6 +608,19 @@ struct FailedAudioRetry {
 }
 
 impl AppState {
+    /// Take a dictation's in-flight audio if Escape cancelled it and it is
+    /// long enough to keep. Taking it means it is written once.
+    fn take_cancelled_audio(&mut self, generation: u64) -> Option<PendingAudio> {
+        if self.recording_fsm.standing(generation) != RecordingStanding::Cancelled {
+            return None;
+        }
+        let index = self.in_flight_audio.iter().position(|pending| {
+            pending.generation == generation
+                && cancelled_take_worth_keeping(pending.meta.duration_ms)
+        })?;
+        Some(self.in_flight_audio.swap_remove(index))
+    }
+
     fn add_sample(&mut self, sample: LatencySample) {
         let index = self
             .diagnostics
@@ -2307,6 +2324,8 @@ enum OverlayPhase {
     Error,
     /// Escape threw the dictation away; nothing is pasted.
     Cancelled,
+    /// Escape stopped a long dictation and its audio was kept for a retry.
+    CancelledSaved,
 }
 
 impl OverlayPhase {
@@ -2317,7 +2336,7 @@ impl OverlayPhase {
             Self::Inserting => "Bolo Inserting",
             Self::Copied => "Bolo Copied",
             Self::Error => "Bolo Error",
-            Self::Cancelled => "Bolo Cancelled",
+            Self::Cancelled | Self::CancelledSaved => "Bolo Cancelled",
         }
     }
 
@@ -2330,6 +2349,7 @@ impl OverlayPhase {
             Self::Copied => "copied",
             Self::Error => "error",
             Self::Cancelled => "cancelled",
+            Self::CancelledSaved => "cancelled_saved",
         }
     }
 }
@@ -3644,11 +3664,12 @@ impl App {
         self.finish_active_recording(RecordingEvent::WatchdogTimeout, None)
     }
 
-    /// Escape from the hotkey helper: throw the active dictation away. A
+    /// Escape from the hotkey helper: stop the active dictation. A
     /// recording is dropped before any transcription starts. A dictation
     /// that is already transcribing stops at its pipeline's next check, and
-    /// the insert gate drops any text it still produces.
-    fn cancel_dictation(&self) -> Result<(), AppError> {
+    /// the insert gate drops any text it still produces. The audio of a long
+    /// take is kept, so a stray Escape can be undone from Dictations.
+    fn cancel_dictation(self: &Arc<Self>) -> Result<(), AppError> {
         let (command, recording, generation) = {
             let mut state = self.lock_state()?;
             let command = state.recording_fsm.handle(RecordingEvent::Cancel);
@@ -3670,6 +3691,13 @@ impl App {
             | RecordingCommand::Drop
             | RecordingCommand::Ignore => return Ok(()),
         };
+        let captured = recording.as_ref().map(|recording| {
+            (
+                Arc::clone(&recording.samples),
+                recording.sample_rate,
+                press_bundle_id(&recording.warmup),
+            )
+        });
         // Dropping the capture stops the microphone, closes the streaming
         // socket's audio feed and restores quiet audio.
         drop(recording);
@@ -3679,7 +3707,91 @@ impl App {
         );
         self.send_user_event(UserEvent::Overlay(OverlayPhase::Cancelled));
         self.send_user_event(UserEvent::HideOverlayAfter(CANCEL_OVERLAY_HOLD));
+        // Off the hotkey reader: a long take is several megabytes to write.
+        let app = Arc::clone(self);
+        let _keeper = std::thread::Builder::new()
+            .name(String::from("bolo-cancel-keep"))
+            .spawn(move || {
+                if let Some((samples, sample_rate, target_bundle_id)) = captured {
+                    if let Ok(samples) = samples.lock() {
+                        app.keep_cancelled_samples(
+                            generation,
+                            &samples,
+                            sample_rate,
+                            target_bundle_id,
+                        );
+                    }
+                } else {
+                    app.keep_cancelled_in_flight_audio(generation);
+                }
+            })?;
         Ok(())
+    }
+
+    /// Keep a cancelled take that never reached its pipeline's in-flight
+    /// slot, when it is long enough and holds speech.
+    fn keep_cancelled_samples(
+        &self,
+        generation: u64,
+        samples: &[i16],
+        sample_rate: u32,
+        target_bundle_id: Option<String>,
+    ) {
+        let duration_ms = audio_duration_ms(samples.len(), sample_rate);
+        if !cancelled_take_worth_keeping(duration_ms)
+            || !speech_stats(samples, sample_rate).has_speech()
+            || !failed_audio_enabled()
+        {
+            return;
+        }
+        match wav_bytes(samples, sample_rate) {
+            Ok(wav) => {
+                let pending = PendingAudio {
+                    generation,
+                    wav: wav.into(),
+                    meta: FailedAudioMeta {
+                        created_at_ms: unix_time_ms(),
+                        duration_ms,
+                        language: self.stt_language().ok(),
+                        target_bundle_id,
+                        reason: None,
+                    },
+                };
+                self.keep_cancelled_audio_in(&failed_audio_store(), pending);
+            }
+            Err(error) => warn!("[cancel] audio_encode_error {error}"),
+        }
+    }
+
+    /// Keep a transcribing dictation's audio if Escape cancelled it.
+    fn keep_cancelled_in_flight_audio(&self, generation: u64) {
+        let pending = self
+            .lock_state()
+            .ok()
+            .and_then(|mut state| state.take_cancelled_audio(generation));
+        if let Some(pending) = pending
+            && failed_audio_enabled()
+        {
+            self.keep_cancelled_audio_in(&failed_audio_store(), pending);
+        }
+    }
+
+    /// Save a cancelled take and say so, unless a newer dictation already
+    /// owns the overlay.
+    fn keep_cancelled_audio_in(&self, store: &FailedAudioStore, pending: PendingAudio) {
+        let generation = pending.generation;
+        if self
+            .keep_pending_audio(store, pending, CANCELLED_REASON)
+            .is_none()
+        {
+            return;
+        }
+        if let Ok(state) = self.lock_state()
+            && state.recording_fsm.generation() == generation
+        {
+            self.send_user_event(UserEvent::Overlay(OverlayPhase::CancelledSaved));
+            self.send_user_event(UserEvent::HideOverlayAfter(CANCEL_SAVED_OVERLAY_HOLD));
+        }
     }
 
     /// Whether Escape cancelled `generation` (or a newer dictation). The
@@ -3841,6 +3953,14 @@ impl App {
         if self.dictation_cancelled(generation) {
             metrics.outcome = "cancelled";
             info!("[cancel] pipeline_stopped stage=audio");
+            if let Ok(samples) = recording.samples.lock() {
+                self.keep_cancelled_samples(
+                    generation,
+                    &samples,
+                    recording.sample_rate,
+                    press_bundle_id(&recording.warmup),
+                );
+            }
             return Ok(());
         }
         if elapsed < MIN_RECORDING {
@@ -3882,6 +4002,12 @@ impl App {
         if !self.send_unless_cancelled(generation, UserEvent::Overlay(OverlayPhase::Thinking))? {
             metrics.outcome = "cancelled";
             info!("[cancel] pipeline_stopped stage=audio");
+            self.keep_cancelled_samples(
+                generation,
+                &samples,
+                recording.sample_rate,
+                press_bundle_id(&recording.warmup),
+            );
             return Ok(());
         }
         metrics.outcome = "audio_finalize_failed";
@@ -4144,6 +4270,11 @@ impl App {
                 | RecordingCommand::DiscardTranscription
                 | RecordingCommand::Ignore => false,
             };
+            // The words exist now, so the audio has done its job. Escape on
+            // a newer dictation must not keep this one as cancelled.
+            state
+                .in_flight_audio
+                .retain(|pending| pending.generation != generation);
             if superseded || moved {
                 drop(state);
                 self.retain_uninserted(&stt.text, &prepared.text, released_ms)?;
@@ -17452,6 +17583,14 @@ fn exhausted_request_budget(elapsed: Duration) -> bool {
 
 /// Reason kept with a recording when every speech path came back without words.
 const EMPTY_TRANSCRIPT_REASON: &str = "No transcript came back from speech recognition.";
+/// How long the overlay says a cancelled take was saved: long enough to read.
+const CANCEL_SAVED_OVERLAY_HOLD: Duration = Duration::from_millis(1_800);
+/// Shortest cancelled take worth keeping. Saying a sentence again is quicker
+/// than opening Dictations, so only takes well past the median length of 6.6
+/// seconds are kept (548 dictations, 2026-12-21 to 2026-12-27).
+const CANCEL_KEEP_MIN: Duration = Duration::from_secs(10);
+/// Reason kept with a long recording Escape cancelled.
+const CANCELLED_REASON: &str = "You cancelled this dictation with Escape.";
 /// Reason kept with a recording whose transcription was still running at quit.
 const QUIT_TRANSCRIBING_REASON: &str = "Bolo quit before this dictation finished transcribing.";
 /// Reason kept with a recording that was still being recorded at quit.
@@ -17510,6 +17649,11 @@ fn apply_failed_audio_launch_policy() {
 /// has nothing to retry.
 fn audio_worth_keeping(elapsed: Duration, speech: SpeechStats) -> bool {
     elapsed >= MIN_RECORDING && speech.has_speech()
+}
+
+/// Whether a cancelled take is long enough that saying it again would hurt.
+fn cancelled_take_worth_keeping(duration_ms: u64) -> bool {
+    Duration::from_millis(duration_ms) >= CANCEL_KEEP_MIN
 }
 
 /// Length of mono PCM audio in milliseconds.
@@ -18465,7 +18609,7 @@ mod tests {
             .stdin
             .take()
             .ok_or_else(|| AppError::MenuBar(String::from("cat stdin")))?;
-        let app = plain_test_app();
+        let app = Arc::new(plain_test_app());
         app.attach_escape_hotkey(stdin);
         let command = app
             .lock_state()?
@@ -18517,7 +18661,7 @@ mod tests {
 
     #[test]
     fn escape_while_transcribing_drops_the_late_result() -> Result<(), AppError> {
-        let app = plain_test_app();
+        let app = Arc::new(plain_test_app());
         let mut state = app.lock_state()?;
         assert_eq!(
             state.recording_fsm.handle(RecordingEvent::Press),
@@ -25968,6 +26112,52 @@ mod tests {
         assert_eq!(listed[0].meta.language.as_deref(), Some("en-US"));
         drop(guard);
         assert!(app.lock_state()?.in_flight_audio.is_empty());
+        remove_temp_failed_store(&store);
+        Ok(())
+    }
+
+    #[test]
+    fn escape_keeps_a_long_take_once_and_drops_a_short_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = temp_failed_store("cancelled");
+        let app = plain_test_app();
+        let mut state = app.lock_state()?;
+        assert_eq!(
+            state.recording_fsm.handle(RecordingEvent::Press),
+            RecordingCommand::StartRecording
+        );
+        assert_eq!(
+            state.recording_fsm.handle(RecordingEvent::Release),
+            RecordingCommand::FinishRecording
+        );
+        let generation = state.recording_fsm.generation();
+        let take = |duration_ms| -> Result<super::PendingAudio, AppError> {
+            let mut audio = pending(generation)?;
+            audio.meta.duration_ms = duration_ms;
+            Ok(audio)
+        };
+        state.in_flight_audio.push(take(12_000)?);
+        // Nothing is kept as cancelled while the dictation still stands.
+        assert!(state.take_cancelled_audio(generation).is_none());
+        assert_eq!(
+            state.recording_fsm.handle(RecordingEvent::Cancel),
+            RecordingCommand::DiscardTranscription
+        );
+        let kept = state
+            .take_cancelled_audio(generation)
+            .ok_or("long take missing")?;
+        assert!(state.take_cancelled_audio(generation).is_none());
+        state.in_flight_audio.push(take(9_999)?);
+        assert!(state.take_cancelled_audio(generation).is_none());
+        drop(state);
+
+        app.keep_cancelled_audio_in(&store, kept);
+        let listed = store.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0].meta.reason.as_deref(),
+            Some(super::CANCELLED_REASON)
+        );
         remove_temp_failed_store(&store);
         Ok(())
     }
