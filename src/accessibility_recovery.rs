@@ -201,7 +201,7 @@ pub(crate) const OPEN_SETTINGS_COMMAND: (&str, [&str; 1]) = (
     ["x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"],
 );
 
-/// What the Fix Accessibility Permission action does for one trust reading.
+/// What the Accessibility repair in Settings does for one trust reading.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FixPermissionPlan {
     /// Already trusted: a reset would revoke a working grant, so nothing runs.

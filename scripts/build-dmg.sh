@@ -384,8 +384,8 @@ lipo -archs "$APP/Contents/MacOS/bolo" | grep -q x86_64 \
 
 for helper in hotkey.py accessibility_daemon.py overlay.py insert_text.py audio_duck.py \
     accessibility_context.py accessibility_trusted.py app_window.py \
-    dashboard_window.py onboarding.py bolo_env.py bolo_brand.py \
-    transcript_popup.py parakeet_sidecar.py qwen_sidecar.py \
+    dashboard_window.py setup_window.py onboarding.py bolo_env.py bolo_brand.py \
+    bolo_ui.py AnekLatin.ttf AnekLatin-OFL.txt transcript_popup.py parakeet_sidecar.py qwen_sidecar.py \
     ensure-python-env.sh helper-requirements.txt parakeet-requirements.txt \
     qwen-requirements.txt vocabulary.json; do
     cp "$ROOT/$helper" "$APP/Contents/Resources/" || fail "missing bundle helper: $helper"
@@ -625,7 +625,11 @@ for expected in \
     "Contents/Resources/bolo-helper" \
     "Contents/Resources/app_window.py" \
     "Contents/Resources/dashboard_window.py" \
+    "Contents/Resources/setup_window.py" \
     "Contents/Resources/bolo_brand.py" \
+    "Contents/Resources/bolo_ui.py" \
+    "Contents/Resources/AnekLatin.ttf" \
+    "Contents/Resources/AnekLatin-OFL.txt" \
     "Contents/Resources/Third-Party Notices.txt" \
     "Contents/Resources/ensure-python-env.sh" \
     "Contents/Resources/helper-requirements.txt" \

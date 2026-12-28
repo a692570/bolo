@@ -3,78 +3,58 @@
 import overlay
 
 
-def test_every_runtime_phase_has_a_label_and_cue_color():
+def test_every_runtime_phase_has_words_and_a_look():
     for phase in (
-        "connecting",
-        "dictating",
-        "listening",
-        "thinking",
-        "transcribing",
-        "processing",
-        "inserting",
-        "inserted",
-        "copied",
-        "success",
-        "final",
-        "error",
-        "cancelled",
-        "cancelled_saved",
+        "connecting", "dictating", "listening", "thinking", "transcribing", "processing",
+        "inserting", "inserted", "copied", "success", "final", "clipboard", "error",
+        "cancelled", "cancelled_saved",
     ):
-        assert phase in overlay.PHASES
-        text, accent = overlay.PHASES[phase]
-        assert text
-        assert accent is not None
+        text, look = overlay.PHASES[phase]
+        assert text and look in overlay.ICON_W
 
 
-def test_a_kept_cancellation_says_where_the_audio_went():
-    assert overlay.PHASES["cancelled_saved"][0] == "Cancelled, saved in Dictations"
-    assert overlay.PHASES["cancelled"][0] == "Cancelled"
+def test_orange_means_the_microphone_is_on_and_nothing_else():
+    live = {phase for phase in overlay.PHASES if overlay.phase_look(phase) == overlay.LISTENING}
+    assert live == {"connecting", "dictating", "listening"}
 
 
-def test_error_state_is_distinguishable_from_success_states():
-    # The retry cue must be red, and the done cues green: a glance has to
-    # separate failure from success without reading the label.
-    assert overlay.is_error_phase("error") is True
-    for phase in ("dictating", "inserting", "copied", "final", "thinking", "cancelled"):
-        assert overlay.is_error_phase(phase) is False
+def test_failure_looks_different_from_success():
+    assert overlay.phase_look("error") == overlay.FAILED
+    for phase in ("copied", "inserted", "clipboard", "cancelled", "cancelled_saved"):
+        assert overlay.phase_look(phase) != overlay.FAILED
 
 
-def test_preview_text_clamps_long_transcripts_to_one_line():
-    long = " ".join(["word"] * 40)
-    line = overlay.preview_text(long)
-    assert len(line) <= 56
-    assert line.startswith("...")
-    assert overlay.preview_text("") == ""
-    assert overlay.preview_text(None) == ""
+def test_cancelled_dictation_says_where_the_words_went():
+    assert overlay.phase_label("cancelled") == "Cancelled"
+    assert overlay.phase_label("cancelled_saved") == "Cancelled, saved in Dictations"
 
 
-def test_pill_width_stays_inside_bounds_and_grows_with_text():
-    narrow = overlay.pill_width("", "dictating")
-    wide = overlay.pill_width(
-        overlay.preview_text(" ".join(["word"] * 20)), "dictating"
-    )
-    # Short labels stay at the compact floor; long text widens but clamps.
-    assert narrow >= overlay.MIN_WIDTH
-    assert overlay.MIN_WIDTH <= wide <= overlay.MAX_WIDTH
-    wide_clamped = overlay.pill_width(" ".join(["word"] * 60), "dictating")
-    assert wide_clamped == overlay.MAX_WIDTH
-    # A phase carrying a payload sizes for the payload the same way the
-    # dictating pill does: once the payload outweighs either label the
-    # widths match, so recovery notes get room, not a truncated cue.
-    payload = overlay.preview_text("Recovered offline after the stream died")
-    assert overlay.pill_width(payload, "thinking") == overlay.pill_width(
-        payload, "dictating"
-    )
+def test_newest_words_stay_when_the_line_is_full():
+    words = " ".join("w{0}".format(i) for i in range(40))
+    kept = overlay.tail_words(words, lambda line: len(line) <= 5)
+    assert kept == ["w35", "w36", "w37", "w38", "w39"]
+    assert overlay.tail_words("one", lambda line: False) == ["one"]
+    assert overlay.tail_words(None, lambda line: True) == []
 
 
-def test_pill_width_keeps_payloadless_phases_compact():
-    # The recovery note widens the thinking pill past its payloadless
-    # width, and the note never blows past the max width.
-    bare = overlay.pill_width("", "thinking")
-    noted = overlay.pill_width("Recovered offline", "thinking")
-    assert noted > bare
-    assert noted <= overlay.MAX_WIDTH
-    assert bare >= overlay.MIN_WIDTH
+def test_bars_are_flat_in_silence_and_follow_the_level():
+    quiet, half, loud = (overlay.bar_heights(level) for level in (0.0, 0.5, 1.0))
+    assert max(quiet) < 8 and loud == list(map(float, overlay.BARS))
+    assert all(a < b < c for a, b, c in zip(quiet, half, loud))
+    assert overlay.bar_heights(9) == loud and overlay.bar_heights(-1) == quiet
+    # Up at once, down slowly.
+    assert overlay.ease_level(0.0, 1.0) > 0.5 and overlay.ease_level(1.0, 0.0) > 0.5
+
+
+def test_parse_message_keeps_only_usable_fields():
+    parse = overlay.parse_message
+    assert parse('{"phase": "thinking", "text": "x"}') == {"phase": "thinking", "text": "x"}
+    assert parse(b'{"level": 0.25}') == {"level": 0.25}
+    assert parse('{"level": 7}') == {"level": 1.0}
+    assert parse('{"phase": "dictating", "text": 5}') == {"phase": "dictating", "text": ""}
+    for bad in ("", "nope", "[]", '{"level": true}', '{"level": "loud"}', '{"level": NaN}',
+                '{"phase": 3}'):
+        assert parse(bad) == {}
 
 
 def test_frame_contains_handles_edges_and_open_right_side():
@@ -131,28 +111,28 @@ def test_pill_origin_centers_and_respects_visible_dock_frame():
     # The passed frame is a visibleFrame, so its bottom edge already
     # sits above the Dock: the margin is added on top of that edge.
     frame = (0, 83, 1440, 817)  # main display with a Dock below
-    x, y = overlay.pill_origin(frame, overlay.MIN_WIDTH)
+    x, y = overlay.pill_origin(frame, 200)
     assert y == 83 + overlay.BOTTOM_MARGIN
-    assert x == (1440 - overlay.MIN_WIDTH) / 2.0
+    assert x == (1440 - 200) / 2.0
 
 
 def test_pill_origin_recenters_on_secondary_left_display():
     frame = (-1920, 0, 1920, 1080)
-    x, y = overlay.pill_origin(frame, overlay.MIN_WIDTH)
-    assert x == -1920 + (1920 - overlay.MIN_WIDTH) / 2.0
+    x, y = overlay.pill_origin(frame, 200)
+    assert x == -1920 + (1920 - 200) / 2.0
     assert y == overlay.BOTTOM_MARGIN
 
 
 def test_pill_origin_resizing_recenters_symmetrically():
     frame = (0, 0, 1440, 900)
-    narrow_x, _ = overlay.pill_origin(frame, overlay.MIN_WIDTH)
+    narrow_x, _ = overlay.pill_origin(frame, 200)
     wide_x, _ = overlay.pill_origin(frame, overlay.MAX_WIDTH)
-    assert narrow_x == (1440 - overlay.MIN_WIDTH) / 2.0
+    assert narrow_x == (1440 - 200) / 2.0
     assert wide_x == (1440 - overlay.MAX_WIDTH) / 2.0
     # Growing by 220 points moves the left edge half that amount
     # toward the left, i.e. by minus half of the growth.
     assert abs(
-        (wide_x - narrow_x) + (overlay.MAX_WIDTH - overlay.MIN_WIDTH) / 2.0
+        (wide_x - narrow_x) + (overlay.MAX_WIDTH - 200) / 2.0
     ) < 0.001
 
 
@@ -162,70 +142,93 @@ def test_pill_origin_clamps_too_wide_pill_inside_the_screen():
     narrow_screen = (100, 200, 200, 400)
     x, y = overlay.pill_origin(narrow_screen, overlay.MAX_WIDTH)
     assert x == 100
-    x, _ = overlay.pill_origin(narrow_screen, overlay.MIN_WIDTH)
+    x, _ = overlay.pill_origin(narrow_screen, 200)
     assert x == 100
     # The bottom margin never pushes the pill past the screen top.
     short_screen = (0, 0, 1440, 100)
-    _, y = overlay.pill_origin(short_screen, overlay.MIN_WIDTH)
-    assert y == 100 - overlay.HEIGHT
+    _, y = overlay.pill_origin(short_screen, 200)
+    assert y == 100 - overlay.WINDOW_HEIGHT
     # Degenerate no-screen input still returns something usable.
-    assert overlay.pill_origin(None, overlay.MIN_WIDTH) == (0.0, overlay.BOTTOM_MARGIN)
+    assert overlay.pill_origin(None, 200) == (0.0, overlay.BOTTOM_MARGIN)
 
 
 def test_pill_origin_stays_visible_on_stacked_lower_monitor():
     below = (0, -1080, 1440, 1080)
-    x, y = overlay.pill_origin(below, overlay.MIN_WIDTH)
+    x, y = overlay.pill_origin(below, 200)
     assert y == -1080 + overlay.BOTTOM_MARGIN
     assert x >= 0
-    assert x + overlay.MIN_WIDTH <= 1440
+    assert x + 200 <= 1440
 
 
-def test_overlay_phase_frames_never_overlap():
-    """Verify actual AppKit text frames and the empty-transcript transition."""
+def preview(phase, text=""):
     import pytest
-    appkit = pytest.importorskip("AppKit")
-    ui = overlay.run_overlay(
-        preview={"phase": "dictating", "text": "A real transcript preview"}
-    )
-    window = ui["window"]
-    window.setReleasedWhenClosed_(False)
+    pytest.importorskip("AppKit")
+    ui = overlay.run_overlay(preview={"phase": phase, "text": text})
+    ui["window"].setReleasedWhenClosed_(False)
+    return ui
+
+
+def test_pill_says_the_words_and_fits_them():
+    import bolo_ui
+
+    ui = preview("dictating")
+    pill, window = ui["content"], ui["window"]
     try:
-        fields = [
-            view for view in ui["content"].subviews()
-            if isinstance(view, appkit.NSTextField)
-        ]
-        phase = next(view for view in fields if view.stringValue() == "Dictating")
-        transcript = next(
-            view for view in fields
-            if view.stringValue() == "A real transcript preview"
-        )
-        bounds = ui["content"].bounds()
-        assert transcript.isHidden() is False
-        assert phase.frame().origin.y >= (
-            transcript.frame().origin.y + transcript.frame().size.height
-        )
-        for view in fields:
-            frame = view.frame()
-            assert frame.origin.y >= 0
-            assert frame.origin.y + frame.size.height <= bounds.size.height
-            assert frame.origin.x + frame.size.width <= bounds.size.width
+        assert str(pill.string.string()) == "Listening"
+        short = window.frame().size.width
+        ui["render"]("dictating", "move the design review to Thursday")
+        assert str(pill.string.string()) == "move the design review to Thursday"
+        assert short < window.frame().size.width < overlay.MAX_WIDTH
+        ui["render"]("dictating", "seventeen enormous words " * 30)
+        assert str(pill.string.string()).endswith("enormous words")
+        room = window.frame().size.width - overlay.RIGHT
+        left = overlay.LEFT + overlay.ICON_W[overlay.LISTENING] + overlay.GAP
+        assert window.frame().size.width <= overlay.MAX_WIDTH
+        assert left + bolo_ui.text_size(pill.string)[0] <= room + 1
         ui["render"]("thinking", "")
-        assert phase.stringValue() == "Thinking"
-        assert transcript.isHidden() is True
-        assert phase.frame().origin.y > 0
-        # The recovery note: a thinking cue with a text payload shows
-        # the same two-line layout dictating uses for its partial.
+        assert str(pill.string.string()) == "Writing it down"
+        assert str(pill.accessibilityLabel()) == "Writing it down"
+        # A note the runtime sends with a later phase replaces the label.
         ui["render"]("thinking", "Recovered offline")
-        assert phase.stringValue() == "Thinking"
-        assert transcript.isHidden() is False
-        assert transcript.stringValue() == "Recovered offline"
-        assert phase.frame().origin.y >= (
-            transcript.frame().origin.y + transcript.frame().size.height
-        )
-        ui["render"]("thinking", "")
-        assert transcript.isHidden() is True
+        assert str(pill.string.string()) == "Recovered offline"
+        ui["render"]("copied", "")
+        assert str(pill.string.string()) == "Typed"
     finally:
         window.close()
+
+
+def test_live_words_are_all_one_size_and_weight():
+    ui = preview("dictating", "move the design review to Thursday")
+    try:
+        string = ui["content"].string
+        _, span = string.attributesAtIndex_effectiveRange_(0, None)
+        assert span.length == string.length()
+    finally:
+        ui["window"].close()
+
+
+def test_pill_never_takes_focus_or_clicks():
+    ui = preview("dictating")
+    window = ui["window"]
+    try:
+        assert not window.isVisible() and not window.canBecomeKeyWindow()
+        assert window.ignoresMouseEvents()
+    finally:
+        window.close()
+
+
+def test_overlay_process_reads_a_burst_and_exits_with_its_parent():
+    """The real script: several lines at once, then the runtime goes away."""
+    import subprocess
+    import sys
+
+    import pytest
+    pytest.importorskip("AppKit")
+    lines = ['{"phase": "dictating", "text": ""}', '{"level": 0.4}', "junk",
+             '{"phase": "thinking", "text": ""}']
+    result = subprocess.run([sys.executable, overlay.__file__], input="\n".join(lines) + "\n",
+                            text=True, capture_output=True, timeout=20)
+    assert result.returncode == 0 and "Traceback" not in result.stderr, result.stderr
 
 
 def test_live_appkit_placements_are_valid_offscreen():

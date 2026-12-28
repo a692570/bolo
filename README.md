@@ -93,7 +93,7 @@ Dictate twice in a row and Bolo puts a space between the two. It checks the char
 Bolo checks for updates when it starts from the login item or `./restart.sh`.
 If the local checkout can fast-forward to GitHub, Bolo pulls the latest code and rebuilds the release binary before launching.
 
-You can also use **Check for Updates** from the Bolo menu bar icon.
+You can also use **Check for updates** from the Bolo menu bar icon.
 
 Updates are skipped if local files have uncommitted changes, GitHub is unreachable, Rust is missing, or the checkout cannot fast-forward cleanly.
 
@@ -351,11 +351,11 @@ Bolo, prompt that
 
 `polish that` tightens grammar and flow without changing meaning or confidence. `prompt that` restructures the dictation into a concise goal and supporting requirements. Both commands use the configured LiteLLM or Telnyx rewrite path, and both refuse to act if the previous dictation moved or changed.
 
-Bolo also stores your 10 most recent transcripts locally at `~/.bolo/transcripts.json`. Use the menu bar icon to copy the latest transcript or a recent transcript into the clipboard on demand. When cleanup changes the text, Bolo keeps both the raw STT transcript and the cleaned transcript so you can copy either one from history. If you immediately edit inserted text with Backspace or Cmd+A, Bolo marks only that history item as edited and logs a content-free quality signal.
+Bolo also stores your 100 most recent transcripts locally at `~/.bolo/transcripts.json`. Use the menu bar icon to copy the latest transcript or a recent transcript into the clipboard on demand. When cleanup changes the text, Bolo keeps both the raw STT transcript and the cleaned transcript so you can copy either one from history. If you immediately edit inserted text with Backspace or Cmd+A, Bolo marks only that history item as edited and logs a content-free quality signal.
 
-Use **Clear Transcript History** from the menu bar to delete local transcript history, or **Run Health Check** to confirm Bolo can see microphones, the active language, STT mode, and history state.
+Use **Recent dictations > Clear recent dictations** in the menu bar to delete local transcript history. In the Bolo window, **Settings > Speed and errors > Check Bolo** confirms that Bolo can see microphones, the active language, STT mode, and history state.
 
-To rewrite text already in another app, select the text, open the Bolo menu bar icon, and choose **Rewrite Selected Text...**. Bolo captures the selected text through macOS Accessibility, asks what change you want, runs the same LLM backend, then pastes the replacement back into the original app.
+To rewrite text already in another app, select the text, open the Bolo menu bar icon, and choose **Rewrite selected text**. Bolo captures the selected text through macOS Accessibility, asks what change you want, runs the same LLM backend, then pastes the replacement back into the original app.
 
 For quick grammar fixes, choose **Settings > Cleanup > Grammar (local)**, save and restart Bolo. You can also set `BOLO_LLM_CLEANUP="grammar"`. With an English language selected, Bolo fixes common verb errors before paste, such as "Did he went?" to "Did he go?" It skips grammar changes for Auto detect, recognized terminals, quoted examples and voice commands. This mode disables automatic LLM formatting and name repair. Your speech provider and explicit rewrite commands stay the same.
 
@@ -367,13 +367,13 @@ To force LLM cleanup for every dictation, set:
 export BOLO_LLM_CLEANUP="on"
 ```
 
-To disable LLM cleanup entirely, set `BOLO_LLM_CLEANUP="off"` or choose **Settings > Cleanup > Off**, save and restart Bolo. If `BOLO_LLM_CLEANUP` is also exported in the environment Bolo starts from, that value wins over Settings, so remove it there. Name repair is off in this mode too, so Bolo sends no dictated or nearby text to an LLM on its own. Rewrites you ask for, such as **Rewrite Selected Text...** and "Bolo, polish that", still use one.
+To disable LLM cleanup entirely, set `BOLO_LLM_CLEANUP="off"` or choose **Settings > Cleanup > Off** in the Bolo window, which applies at once. If `BOLO_LLM_CLEANUP` is also exported in the environment Bolo starts from, that value comes back each time Bolo starts, so remove it there. Name repair is off in this mode too, so Bolo sends no dictated or nearby text to an LLM on its own. Rewrites you ask for, such as **Rewrite selected text** and "Bolo, polish that", still use one.
 
 Cloud cleanup and rewrites use `Qwen/Qwen3.8-27B` through the public Telnyx API by default. Setting `LITELLM_BASE` routes text operations to your own OpenAI-compatible endpoint instead, with `LITELLM_KEY` for authentication and `Kimi-K2.5` as its default model. Set `BOLO_LLM_MODEL` to override the model. Cloud text requests may include nearby text from your focused app. Name repair also sends vocabulary terms.
 
 When LLM cleanup runs, Bolo also reads the frontmost app and nearby cursor text through macOS Accessibility so cleanup can choose natural spacing, capitalization, and continuation. That context is used only for cleanup prompting.
 
-Cleanup style is selected automatically for common email, chat, and notes apps. To override an app, use **Set Cleanup Style for Current App...** from the menu bar and enter `default`, `email`, `chat`, or `notes`.
+Cleanup style is selected automatically for common email, chat, and notes apps. To override an app, use **Style in this app** in the menu bar while that app is in front, or **Styles > Add an app** in the Bolo window.
 
 Overrides are saved in `~/.bolo/prompt_bindings.json`:
 
@@ -413,7 +413,7 @@ Bolo's built-in vocabulary holds only its own name and Telnyx. Bolo merges your 
 
 Beyond exact aliases, Bolo snaps close mishearings of a vocabulary term ("telnix" to "Telnyx", "Higgs field" to "Higgsfield"). A word that is an ordinary English word or name, an all-caps acronym, or a plural or possessive of the term never snaps, and a phrase only joins into a term when its letters match exactly, so "post", "API", and "based on" stay as spoken. Real words that are mishearings in your world ("chrome" for "cron") belong in aliases.
 
-You can add vocabulary from the menu bar with **Add Vocabulary Term...** and add mishear aliases with **Add Vocabulary Alias...**. New terms are saved to `~/.bolo_vocabulary.json` and start applying immediately.
+You can add vocabulary on the **Words** page of the Bolo window. Fill in only **Write** for a new term, or both fields to replace something Bolo mishears. New terms are saved to `~/.bolo_vocabulary.json` and start applying immediately.
 
 For deterministic phrase fixes after transcription, add replacements in `~/.bolo/replacements.json`:
 
@@ -426,7 +426,7 @@ For deterministic phrase fixes after transcription, add replacements in `~/.bolo
 
 Replacements are applied after local cleanup and before text insertion. Longer replacement triggers win before shorter ones.
 
-You can add these from the menu bar with **Add Correction Rule...**. Rules are saved to `~/.bolo/replacements.json` and apply to the next dictation.
+You can add these by voice (see below) or by editing the file. Rules are saved to `~/.bolo/replacements.json` and apply to the next dictation.
 
 You can also add a correction by voice:
 
@@ -506,7 +506,7 @@ Rust gives Bolo a single compiled runtime with strict linting, safe audio captur
 
 - How do I correct a mistake?
 
-Say `Correct heard phrase to desired phrase`, or use **Add Correction Rule...** from the menu bar. Bolo stores the rule locally in `~/.bolo/replacements.json`.
+Say `Correct heard phrase to desired phrase`. Bolo stores the rule locally in `~/.bolo/replacements.json`.
 
 ## Troubleshooting
 

@@ -1,8 +1,8 @@
 # Bolo product context
 Bolo is a native macOS dictation app that types transcribed speech into the active app.
 The configured dictation key starts recording while held; releasing it sends speech for transcription.
-The dashboard shows actual usage counters, recent saved dictations, full history and dictation settings.
-Settings include the dictation key, microphone, cleanup mode, permission setup and learned words.
+The Bolo window has saved dictations, taught and learned words, cleanup styles and settings.
+Settings include the dictation key, microphone, language, cleanup, API key, offline model and permissions.
 Local DMG distribution to the user and friends is the current release scope.
 The user wants a polished Mac utility with a recognizable Bolo identity and clear permission guidance.
 
@@ -12,4 +12,4 @@ The product benchmark is the care and taste of Monologue and Willow Voice. This 
 
 Preserve the existing event contract and real-data boundaries. Preview transcripts and usage are synthetic and must stay labeled as previews outside the app. Do not add claims about time saved, latency, billing, security or privacy without evidence.
 
-Current refinement: compact operating typography and layout within the existing warm paper, ink and clay brand. The app logo remains recognizable. User rejected the oversized serif dashboard headings and awkward composition of1.9.5.
+Current look: described in DESIGN.md. The earlier warm paper, ink and clay look was rejected as outdated, and so were the oversized serif dashboard headings of 1.9.5.

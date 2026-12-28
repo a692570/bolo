@@ -1,107 +1,96 @@
 #!/usr/bin/env python3
-"""Native macOS status pill overlay for Bolo.
+"""The dictation pill: one line near the bottom of the screen.
 
-Compact nonactivating panel near the bottom of the main display's safe
-area: it never takes keyboard focus, so the user keeps typing or holding
-the dictation key while it is visible. Every state has a clear label
-with a colored cue dot; a phase carrying a text payload shows it as the
-secondary line: the live partial transcript while dictating, and the
-recovery note while release transcribes offline after the stream died.
-The pill wears the shared
-warm palette from bolo_brand (ink surface, ivory text, clay accents,
-moss for success, the failure red for retry) and carries the same
-custom b mark the setup window shows, so dictation and setup read as
-one product.
+Orange means the microphone is on, and nothing else is orange. The bars
+follow the real input level, so a pill that says Listening over flat bars
+means Bolo hears silence. Once the key is up the pill turns dark, first
+writing it down and then typed. The panel never takes focus and ignores
+the mouse, so typing and the held key are untouched while it shows.
 
-Protocol: one JSON object per stdin line with "phase" and optional
-"text". After STALL_TIMEOUT seconds without a message the overlay
-closes itself, so a dead runtime never leaves a stale pill on screen.
+Protocol: one JSON object per stdin line, {"phase", "text"} for a state and
+{"level": 0 to 1} for the bars. The overlay closes itself after
+STALL_TIMEOUT seconds of silence, so a dead runtime leaves nothing behind.
 """
 
 import json
+import math
+import os
 import select
 import sys
 import time
-import warnings
 
 import bolo_brand
-from objc import ObjCPointerWarning
 
-
-warnings.filterwarnings("ignore", category=ObjCPointerWarning)
-
-
-MIN_WIDTH = 240
-MAX_WIDTH = 460
-HEIGHT = 44
-TRANSCRIPT_LINE_H = 14
-BOTTOM_MARGIN = 220
-DOT_SIZE = 8
+HEIGHT = 54
+LIP = 4
+WINDOW_HEIGHT = HEIGHT + LIP
+RADIUS = 17
+LEFT, RIGHT, GAP = 18, 22, 14
+MAX_WIDTH = 620
+BOTTOM_MARGIN = 206
 STALL_TIMEOUT = 45.0
-MARK_SIZE = 20
-MARK_X = 16
-TEXT_X = 46
+FRAME_SECONDS = 0.033
 
+BARS = (10, 18, 30, 22, 34, 26, 14, 28, 20, 12)
+BAR_W, BAR_GAP = 4, 3
+QUIET = 0.22
 
-def phase_palette(dark=True):
-    """Semantic brand colors for the pill surface, always on the warm
-    ink palette from bolo_brand so the cue colors match setup."""
-    return bolo_brand.palette(dark=dark)
+LISTENING, WORKING, DONE, FAILED, PLAIN = "listening", "working", "done", "failed", "plain"
 
-
-# Phase labels and cue colors. "listening" shares the dictating cue so
-# older runtime payloads keep rendering the same way; every runtime
-# phase has an explicit label so the pill never shows a blank line.
+# Every phase the runtime sends, with what the pill says and how it looks.
 PHASES = {
-    "dictating": ("Dictating", ("accent",)),
-    "listening": ("Dictating", ("accent",)),
-    "connecting": ("Connecting", ("muted",)),
-    "thinking": ("Thinking", ("muted",)),
-    "transcribing": ("Thinking", ("muted",)),
-    "processing": ("Thinking", ("muted",)),
-    "inserting": ("Inserting", ("accent",)),
-    "inserted": ("Inserted", ("success",)),
-    "copied": ("Inserted", ("success",)),
-    "success": ("Inserted", ("success",)),
-    "final": ("Done", ("muted",)),
-    "error": ("Try again", ("error",)),
-    "cancelled": ("Cancelled", ("muted",)),
-    "cancelled_saved": ("Cancelled, saved in Dictations", ("muted",)),
+    "dictating": ("Listening", LISTENING),
+    "listening": ("Listening", LISTENING),
+    "connecting": ("Listening", LISTENING),
+    "thinking": ("Writing it down", WORKING),
+    "transcribing": ("Writing it down", WORKING),
+    "processing": ("Writing it down", WORKING),
+    "inserting": ("Writing it down", WORKING),
+    "inserted": ("Typed", DONE),
+    "copied": ("Typed", DONE),
+    "success": ("Typed", DONE),
+    "clipboard": ("Copied", DONE),
+    "final": ("Done", DONE),
+    "error": ("Not transcribed", FAILED),
+    "cancelled": ("Cancelled", PLAIN),
+    "cancelled_saved": ("Cancelled, saved in Dictations", PLAIN),
 }
-
-
-def phase_color(phase, dark=True):
-    """Native cue color for one phase, from the shared brand palette."""
-    key = PHASES.get(phase, PHASES["dictating"])[1][0]
-    return bolo_brand.native_color(phase_palette(dark=dark)[key])
+ICON_W = {
+    LISTENING: len(BARS) * BAR_W + (len(BARS) - 1) * BAR_GAP,
+    WORKING: 31, DONE: 20, FAILED: 20, PLAIN: 0,
+}
 
 
 def phase_label(phase):
     return PHASES.get(phase, PHASES["dictating"])[0]
 
 
-def preview_text(value):
-    """One plain line for the optional live transcript tail."""
-    text = " ".join(str(value or "").split())
-    if len(text) > 56:
-        return "..." + text[-53:]
-    return text
+def phase_look(phase):
+    return PHASES.get(phase, PHASES["dictating"])[1]
 
 
-def is_error_phase(phase):
-    return PHASES.get(phase, PHASES["dictating"])[1] == PHASES["error"][1]
+def tail_words(text, fits):
+    """The newest words that fit on one line, oldest dropped first."""
+    words = str(text or "").split()[-24:]
+    while len(words) > 1 and not fits(words):
+        words = words[1:]
+    return words
 
 
-def pill_width(preview, phase):
-    """Width for one state: text payloads clamp, short labels stay
-    compact instead of stretching to the maximum width. Any phase that
-    carries a note (the dictating partial, the recovery line) sizes for
-    its text; payload-less phases size for their label alone."""
-    text = preview_text(preview)
-    label = phase_label(phase)
-    measured = max(len(text), len(label))
-    width = MIN_WIDTH + measured * 6
-    return max(MIN_WIDTH, min(MAX_WIDTH, width))
+def bar_heights(level):
+    """Bar heights for one input level: flat in silence, full when loud."""
+    level = max(0.0, min(1.0, level))
+    return [max(2.0, bar * (QUIET + (1.0 - QUIET) * level)) for bar in BARS]
+
+
+def ease_level(shown, target):
+    """Rise with the voice at once and settle back slowly."""
+    return shown + (target - shown) * (0.55 if target > shown else 0.18)
+
+
+def dot_strengths(seconds):
+    """Opacity of the three working dots; one full pass a second."""
+    return [0.35 + 0.65 * max(0.0, math.cos(2 * math.pi * (seconds - i / 5.0))) for i in range(3)]
 
 
 # --- Pure placement geometry (no AppKit import needed to test) ---
@@ -138,7 +127,7 @@ def choose_screen(mouse_x, mouse_y, screens):
     return ordered[0] if ordered else None
 
 
-def pill_origin(screen, width, height=HEIGHT, margin=BOTTOM_MARGIN):
+def pill_origin(screen, width, height=WINDOW_HEIGHT, margin=BOTTOM_MARGIN):
     """Center-bottom origin of a pill of `width` inside one screen.
 
     The x is recentered on every width change so the pill grows and
@@ -159,308 +148,229 @@ def pill_origin(screen, width, height=HEIGHT, margin=BOTTOM_MARGIN):
     return left, bottom
 
 
-# The overlay mark view class is registered once per process: PyObjC
-# raises on a second class definition with the same name, so the module
-# caches the class after the first call.
-def _overlay_mark_view_class(NSView):
-    cached = globals().get("_OVERLAY_MARK_VIEW")
+def _views():
+    """The drawing view, registered once per process."""
+    cached = globals().get("_PILL_VIEW")
     if cached is not None:
         return cached
+    from AppKit import NSView
 
-    class _OverlayMarkView(NSView):
-        """The shared b mark drawn with the bolo_brand path."""
+    class BoloPillView(NSView):
+        look = LISTENING
+        string = None
+        level = 0.0
+        started = 0.0
+        still = False
+
+        def isFlipped(self):
+            return True
 
         def drawRect_(self, rect):
-            pal = bolo_brand.palette(dark=True)
-            bolo_brand.draw_mark(
-                0,
-                0,
-                min(self.bounds().size.width, self.bounds().size.height),
-                ink=pal["text"],
-                terminal=pal["accent"],
-                flipped=False,
-            )
+            import bolo_ui as ui
 
-    globals()["_OVERLAY_MARK_VIEW"] = _OverlayMarkView
-    return _OverlayMarkView
+            live = self.look == LISTENING
+            ink = bolo_brand.LIVE_INK if live else (1.0, 1.0, 1.0)
+            width = self.bounds().size.width
+            ui.color(bolo_brand.LIVE_LIP if live else (0, 0, 0)).setFill()
+            ui.rounded(0, LIP, width, HEIGHT, RADIUS).fill()
+            ui.color(bolo_brand.LIVE if live else bolo_brand.LIGHT["key"]).setFill()
+            ui.rounded(0, 0, width, HEIGHT, RADIUS).fill()
+            middle = HEIGHT / 2.0
+            if live:
+                ui.color(ink).setFill()
+                for index, height in enumerate(bar_heights(self.level)):
+                    ui.rounded(LEFT + index * (BAR_W + BAR_GAP), middle - height / 2.0,
+                               BAR_W, height, BAR_W / 2.0).fill()
+            elif self.look == WORKING:
+                seconds = 0.0 if self.still else time.time() - self.started
+                strengths = (1.0, 0.6, 0.3) if self.still else dot_strengths(seconds)
+                for index, strength in enumerate(strengths):
+                    ui.color(ink, strength).setFill()
+                    ui.rounded(LEFT + index * 12, middle - 3.5, 7, 7, 3.5).fill()
+            elif self.look in (DONE, FAILED):
+                failed = self.look == FAILED
+                image = ui.symbol("xmark" if failed else "checkmark", 14.0,
+                                  bolo_brand.DARK["bad"] if failed else ink, ui.SEMIBOLD)
+                if image is not None:
+                    ui.draw_image(image, LEFT + (20 - image.size().width) / 2.0,
+                                  middle - image.size().height / 2.0)
+            if self.string is not None:
+                x = LEFT + ICON_W[self.look] + (GAP if ICON_W[self.look] else 0)
+                height = ui.text_size(self.string)[1]
+                self.string.drawAtPoint_((x, middle - height / 2.0 + 1.0))
+
+    globals()["_PILL_VIEW"] = BoloPillView
+    return BoloPillView
+
+
+def pill_string(phase, text=""):
+    """What the pill says, all in one size and weight."""
+    import bolo_ui as ui
+
+    look = phase_look(phase)
+    ink = bolo_brand.LIVE_INK if look == LISTENING else (1.0, 1.0, 1.0)
+
+    def line(value):
+        return ui.styled(value, bolo_brand.display_font(20, 560, 100), ink)
+
+    room = MAX_WIDTH - LEFT - RIGHT - ICON_W[look] - (GAP if ICON_W[look] else 0)
+    note = " ".join(str(text or "").split())
+    if note and look == LISTENING:
+        words = tail_words(note, lambda some: ui.text_size(line(" ".join(some)))[0] <= room)
+        return line(" ".join(words))
+    if note and ui.text_size(line(note))[0] <= room:
+        return line(note)
+    return line(phase_label(phase))
+
+
+def pill_width(phase, string):
+    import bolo_ui as ui
+
+    icon = ICON_W[phase_look(phase)]
+    width = LEFT + icon + (GAP if icon else 0) + ui.text_size(string)[0] + RIGHT
+    return float(min(MAX_WIDTH, math.ceil(width)))
+
+
+def flat(rect):
+    return (float(rect.origin.x), float(rect.origin.y),
+            float(rect.size.width), float(rect.size.height))
+
+
+def active_screen(follow_mouse=True):
+    """Visible frame of the display being used; the main one without a mouse."""
+    from AppKit import NSEvent, NSScreen
+
+    screens = list(NSScreen.screens() or [])
+    if not screens:
+        return 0.0, 0.0, 1440.0, 900.0
+    if not follow_mouse:
+        return flat(screens[0].visibleFrame())
+    mouse = NSEvent.mouseLocation()
+    frames = [flat(screen.frame()) for screen in screens]
+    return flat(screens[frames.index(choose_screen(mouse.x, mouse.y, frames))].visibleFrame())
+
+
+def floating_panel(panel_class, frame):
+    """A clear, borderless panel above other windows that takes no focus."""
+    import AppKit
+
+    window = panel_class.alloc().initWithContentRect_styleMask_backing_defer_(
+        AppKit.NSMakeRect(*frame),
+        AppKit.NSWindowStyleMaskBorderless | AppKit.NSWindowStyleMaskNonactivatingPanel,
+        AppKit.NSBackingStoreBuffered, False)
+    window.setLevel_(AppKit.NSFloatingWindowLevel + 1)
+    window.setOpaque_(False)
+    window.setBackgroundColor_(AppKit.NSColor.clearColor())
+    window.setHasShadow_(True)
+    window.setHidesOnDeactivate_(False)
+    window.setCollectionBehavior_(
+        AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces
+        | AppKit.NSWindowCollectionBehaviorTransient
+        | AppKit.NSWindowCollectionBehaviorIgnoresCycle)
+    return window
 
 
 def run_overlay(preview=None, initial_phase=None, initial_text=""):
-    """Build the panel and pump stdin until the runtime stops talking.
+    """Show the pill and follow stdin until the runtime stops talking.
 
-    Kept in one function so importing the module never touches AppKit
-    windows: the pure helpers above stay testable without a display.
-    With `preview={"phase": ..., "text": ...}` the panel renders that
-    state and returns before any ordering front or stdin loop: the same
-    window and content view objects (and the same render function) the
-    live protocol path uses, so an offscreen renderer shows the actual
-    pill. The window is never ordered front in preview mode and never
-    activates the app.
+    `preview={"phase", "text", "level"}` builds the same window and view
+    without showing them, for pictures and tests.
     """
-    import os
-
-    from AppKit import (
-        NSApplication,
-        NSApplicationActivationPolicyAccessory,
-        NSDefaultRunLoopMode,
-        NSFont,
-        NSFontWeightMedium,
-        NSMakeRect,
-        NSPanel,
-        NSRunLoop,
-        NSScreen,
-        NSTextAlignmentLeft,
-        NSTextField,
-        NSView,
-        NSViewWidthSizable,
-        NSWindowStyleMaskBorderless,
-        NSWindowStyleMaskNonactivatingPanel,
-        NSFloatingWindowLevel,
-    )
-    from Foundation import NSDate
     import AppKit
 
-    NSColor = AppKit.NSColor
-    preview_mode = isinstance(preview, dict)
-
-    app = NSApplication.sharedApplication()
-    app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
+    live = not isinstance(preview, dict)
+    app = AppKit.NSApplication.sharedApplication()
+    app.setActivationPolicy_(AppKit.NSApplicationActivationPolicyAccessory)
     app.finishLaunching()
-
-    # Active-display selection (idea borrowed from OpenSuperWhisper's
-    # FocusUtils.swift chooseIndicatorPoint(mouseposition:)): the
-    # current global mouse position is the cheapest cue for the screen
-    # the user is working on, needs no accessibility calls and adds no
-    # permissions, and never blocks capture or transcription. The full
-    # screen frame is used for pointer containment so a mouse parked
-    # over the Dock or menu bar still selects that monitor, then the
-    # visibleFrame of the winner places the pill clear of the Dock and
-    # menu bar. The display is chosen once per dictation and stays
-    # stable for the whole session. PyObjC NSRect values are nested
-    # (origin, size) structs, so each is flattened to a plain
-    # x, y, width, height tuple before reaching the pure helpers.
-    def _flat(rect):
-        return (
-            float(rect.origin.x),
-            float(rect.origin.y),
-            float(rect.size.width),
-            float(rect.size.height),
-        )
-
-    visible = []
-    full = []
-    for candidate in NSScreen.screens() or []:
-        visible.append(_flat(candidate.visibleFrame()))
-        full.append(_flat(candidate.frame()))
-    if preview_mode:
-        # Offscreen rendering must not depend on where the pointer
-        # happens to be: the main display is the deterministic preview.
-        chosen_index = 0
-    else:
-        mouse = AppKit.NSEvent.mouseLocation()
-        chosen_frame = choose_screen(mouse.x, mouse.y, full)
-        chosen_index = full.index(chosen_frame) if chosen_frame is not None else 0
-    screen = visible[chosen_index] if visible else (0.0, 0.0, 1440.0, 900.0)
-
-    x, y = pill_origin(screen, MIN_WIDTH)
-
-    window = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
-        NSMakeRect(x, y, MIN_WIDTH, HEIGHT),
-        NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel,
-        2,
-        False,
-    )
-    window.setLevel_(NSFloatingWindowLevel + 1)
-    window.setOpaque_(False)
-    window.setBackgroundColor_(NSColor.clearColor())
-    # The pill must never take focus: it ignores the mouse entirely, so
-    # the user's typing and held dictation key are untouched while it is
-    # up, and it keeps showing when Bolo is not frontmost.
+    # The display is chosen once, so the pill never jumps mid-sentence.
+    screen = active_screen(follow_mouse=live)
+    window = floating_panel(AppKit.NSPanel, (0, 0, 200, WINDOW_HEIGHT))
     window.setIgnoresMouseEvents_(True)
-    window.setHasShadow_(True)
-    window.setHidesOnDeactivate_(False)
-    window.setCollectionBehavior_((1 << 0) | (1 << 3) | (1 << 6))
+    pill = _views().alloc().initWithFrame_(AppKit.NSMakeRect(0, 0, 200, WINDOW_HEIGHT))
+    pill.still = bool(
+        AppKit.NSWorkspace.sharedWorkspace().accessibilityDisplayShouldReduceMotion())
+    pill.started = time.time()
+    window.setContentView_(pill)
 
-    content = NSView.alloc().initWithFrame_(
-        NSMakeRect(0, 0, MIN_WIDTH, HEIGHT)
-    )
-    content.setWantsLayer_(True)
-    content.layer().setCornerRadius_(HEIGHT / 2)
-    content.layer().setMasksToBounds_(True)
-    # Opaque warm ink surface instead of the vibrancy material: the
-    # HUDWindow material washes the transcript out in busy-desktop and
-    # offscreen rendering. Same pill, same layout, legible ivory text on
-    # any background, and it matches the setup window's night surface.
-    content.layer().setBackgroundColor_(
-        bolo_brand.native_color(bolo_brand.NIGHT).CGColor()
-    )
-    window.setContentView_(content)
+    def render(phase, text=""):
+        look = phase_look(phase)
+        if look != pill.look:
+            pill.started = time.time()
+        pill.look = look
+        pill.string = pill_string(phase, text)
+        pill.setAccessibilityLabel_(str(pill.string.string()))
+        width = pill_width(phase, pill.string)
+        x, y = pill_origin(screen, width)
+        window.setFrame_display_(AppKit.NSMakeRect(x, y, width, WINDOW_HEIGHT), True)
+        window.invalidateShadow()
+        pill.setNeedsDisplay_(True)
 
-    # The shared custom b mark, drawn by the same bolo_brand path the
-    # setup window and the icon use: ivory stem and bowl, clay terminal.
-    _OverlayMarkView = _overlay_mark_view_class(AppKit.NSView)
+    if not live:
+        pill.level = float(preview.get("level") or 0.0)
+        render(preview.get("phase") or "dictating", preview.get("text") or "")
+        return {"window": window, "content": pill, "render": render}
 
-    mark = _OverlayMarkView.alloc().initWithFrame_(
-        NSMakeRect(MARK_X, (HEIGHT - MARK_SIZE) / 2.0, MARK_SIZE, MARK_SIZE)
-    )
-    content.addSubview_(mark)
-
-    dot = NSView.alloc().initWithFrame_(
-        NSMakeRect(
-            TEXT_X, (HEIGHT - DOT_SIZE) / 2, DOT_SIZE, DOT_SIZE
-        )
-    )
-    dot.setWantsLayer_(True)
-    dot.layer().setCornerRadius_(DOT_SIZE / 2)
-    dot.layer().setBackgroundColor_(phase_color("dictating").CGColor())
-
-    label = NSTextField.alloc().initWithFrame_(
-        NSMakeRect(TEXT_X + 18, 11, MIN_WIDTH - TEXT_X - 24, 20)
-    )
-    label.setAlignment_(NSTextAlignmentLeft)
-    label.setFont_(NSFont.systemFontOfSize_weight_(13.0, NSFontWeightMedium))
-    label.setTextColor_(bolo_brand.native_color(bolo_brand.palette(dark=True)["text"]))
-    label.setBackgroundColor_(NSColor.clearColor())
-    label.setBezeled_(False)
-    label.setBordered_(False)
-    label.setEditable_(False)
-    label.setSelectable_(False)
-    label.setAutoresizingMask_(NSViewWidthSizable)
-
-    transcript = NSTextField.alloc().initWithFrame_(
-        NSMakeRect(TEXT_X + 18, 3, MIN_WIDTH - TEXT_X - 24, TRANSCRIPT_LINE_H)
-    )
-    transcript.setAlignment_(NSTextAlignmentLeft)
-    transcript.setFont_(NSFont.systemFontOfSize_(11.0))
-    transcript.setTextColor_(
-        bolo_brand.native_color(bolo_brand.palette(dark=True)["muted"])
-    )
-    transcript.setBackgroundColor_(NSColor.clearColor())
-    transcript.setBezeled_(False)
-    transcript.setBordered_(False)
-    transcript.setEditable_(False)
-    transcript.setSelectable_(False)
-    transcript.setAutoresizingMask_(NSViewWidthSizable)
-    transcript.setStringValue_("")
-
-    content.addSubview_(dot)
-    content.addSubview_(label)
-    content.addSubview_(transcript)
-
-    def resize(width):
-        """Recenter the pill horizontally on its chosen display as the
-        width changes, clamped so it never leaves that display."""
-        new_x, _ = pill_origin(screen, width)
-        new_frame = NSMakeRect(
-            new_x,
-            window.frame().origin.y,
-            width,
-            window.frame().size.height,
-        )
-        window.setFrame_display_(new_frame, True)
-
-    def render(phase, preview=""):
-        """Show one state: the phase label always, plus the text
-        payload the runtime sent with it (the transcript tail while
-        dictating, the recovery note while thinking).
-
-        With a text line the label moves to the top line and the
-        payload to the bottom, so the two never overlap inside the
-        44pt pill; without one the label stays vertically centered and
-        the transcript line is empty.
-        """
-        text = phase_label(phase)
-        accent = phase_color(phase)
-        line = preview_text(preview)
-        label.setStringValue_(text)
-        transcript.setStringValue_(line)
-        if line:
-            label.setFrame_(
-                NSMakeRect(
-                    TEXT_X + 18, 22, window.frame().size.width - TEXT_X - 24, 18
-                )
-            )
-            transcript.setHidden_(False)
-        else:
-            # No transcript: the label centers naturally and the empty
-            # transcript line is hidden entirely, so the two frames are
-            # genuinely disjoint instead of invisibly overlapping.
-            label.setFrame_(
-                NSMakeRect(
-                    TEXT_X + 18, (HEIGHT - 18) // 2,
-                    window.frame().size.width - TEXT_X - 24, 18
-                )
-            )
-            transcript.setHidden_(True)
-        transcript.setFrame_(
-            NSMakeRect(
-                TEXT_X + 18, 4, window.frame().size.width - TEXT_X - 24,
-                TRANSCRIPT_LINE_H,
-            )
-        )
-        dot.layer().setBackgroundColor_(accent.CGColor())
-        resize(pill_width(preview, phase))
-
-    phase = "dictating"
-    preview_text_value = ""
-    if preview_mode:
-        phase = preview.get("phase") or "dictating"
-        preview_text_value = preview.get("text") or ""
-    elif initial_phase:
-        # Live entry state sent by the runtime as its first stdin message:
-        # same phase vocabulary, but the panel orders front and keeps
-        # reading updates instead of returning.
-        phase = initial_phase
-        preview_text_value = initial_text or ""
-    render(phase, preview_text_value)
-    if not preview_mode:
-        window.orderFrontRegardless()
-        last_message_at = time.time()
-
-        while True:
-            ready, _, _ = select.select([sys.stdin], [], [], 0)
-            if ready:
-                line = sys.stdin.readline()
-                if line == "":
-                    break
-                try:
-                    message = json.loads(line)
-                except json.JSONDecodeError:
-                    message = {}
-                phase = message.get("phase", phase)
-                # The runtime may attach a text line to any phase: the
-                # partial while dictating, the recovery note while
-                # thinking. Empty text renders as no line at all.
-                preview = message.get("text", "")
-                render(phase, preview)
-                last_message_at = time.time()
-
-            if time.time() - last_message_at > STALL_TIMEOUT:
+    phase, target = initial_phase or "dictating", 0.0
+    render(phase, initial_text or "")
+    window.orderFrontRegardless()
+    last_message_at = time.time()
+    buffer = b""
+    fd = sys.stdin.fileno()
+    while time.time() - last_message_at <= STALL_TIMEOUT:
+        if select.select([fd], [], [], 0)[0]:
+            chunk = os.read(fd, 65536)
+            if not chunk:
                 break
+            buffer += chunk
+            lines = buffer.split(b"\n")
+            buffer = lines.pop()
+            state = None
+            for line in lines:
+                message = parse_message(line)
+                last_message_at = time.time()
+                if "level" in message:
+                    target = message["level"]
+                if "phase" in message:
+                    state = message
+            # Only the newest state matters when several arrived together.
+            if state is not None:
+                phase = state["phase"]
+                render(phase, state.get("text", ""))
+        if phase_look(phase) == LISTENING:
+            level = ease_level(pill.level, target)
+            if abs(level - pill.level) > 0.004:
+                pill.level = level
+                pill.setNeedsDisplay_(True)
+        elif phase_look(phase) == WORKING and not pill.still:
+            pill.setNeedsDisplay_(True)
+        AppKit.NSRunLoop.mainRunLoop().runMode_beforeDate_(
+            AppKit.NSDefaultRunLoopMode,
+            AppKit.NSDate.dateWithTimeIntervalSinceNow_(FRAME_SECONDS))
+    window.orderOut_(None)
+    os._exit(0)
 
-            NSRunLoop.mainRunLoop().runMode_beforeDate_(
-                NSDefaultRunLoopMode,
-                NSDate.dateWithTimeIntervalSinceNow_(0.05),
-            )
 
-        window.orderOut_(None)
-        os._exit(0)
-    return {"window": window, "content": content, "render": render}
+def parse_message(line):
+    """One stdin line with only usable fields; damage becomes an empty message."""
+    try:
+        value = json.loads(line)
+    except ValueError:
+        return {}
+    if not isinstance(value, dict):
+        return {}
+    out = {}
+    level = value.get("level")
+    if isinstance(level, (int, float)) and not isinstance(level, bool) and level == level:
+        out["level"] = max(0.0, min(1.0, float(level)))
+    if isinstance(value.get("phase"), str):
+        out["phase"] = value["phase"]
+        out["text"] = value.get("text") if isinstance(value.get("text"), str) else ""
+    return out
 
 
 if __name__ == "__main__":
-    try:
-        first = sys.stdin.readline()
-        if first.strip():
-            initial = json.loads(first)
-        else:
-            initial = {}
-    except ValueError:
-        initial = {}
-    if isinstance(initial, dict) and initial:
-        run_overlay(
-            initial_phase=initial.get("phase") or None,
-            initial_text=initial.get("text", ""),
-        )
-    else:
-        run_overlay()
+    # Unbuffered, so nothing that arrives with the first line is held back
+    # from the select loop in run_overlay.
+    sys.stdin = os.fdopen(0, "rb", 0)
+    first = parse_message(sys.stdin.readline())
+    run_overlay(initial_phase=first.get("phase"), initial_text=first.get("text", ""))
