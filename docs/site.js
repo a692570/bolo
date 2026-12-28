@@ -1,409 +1,572 @@
 "use strict";
 
-const $ = selector => document.querySelector(selector);
-const $$ = selector => document.querySelectorAll(selector);
-const reduced = matchMedia("(prefers-reduced-motion: reduce)");
-const menu = $("#menu");
-function toggleMenu(open) {
-  menu.setAttribute("aria-expanded", String(open));
-  $("#navigation").classList.toggle("open", open);
-  menu.querySelector("use").setAttribute("href", "assets/icons.svg#" + (open ? "x" : "menu"));
-}
-menu.onclick = () => toggleMenu(menu.getAttribute("aria-expanded") !== "true");
-document.addEventListener("click", event => {
-  if (!menu.contains(event.target)) toggleMenu(false);
-});
-document.addEventListener("keydown", event => {
-  if (event.key === "Escape" && menu.getAttribute("aria-expanded") === "true") {
-    toggleMenu(false);
-    menu.focus();
-  }
-});
+const $ = (selector, root = document) => root.querySelector(selector);
+const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+const clamp = (value, low = 0, high = 1) => Math.min(high, Math.max(low, value));
+const calm = matchMedia("(prefers-reduced-motion: reduce)");
 
-const examples = [
-  [$("#spoken").textContent, $("#explanation").textContent, $("#example-output").textContent],
-  ["“Actually, meet me at six.”", "Replace the last dictation while it’s still next to your cursor. Bolo leaves it alone if you’ve edited it.", "Meet me at six."],
-  ["“Bullet book the train”", "Say “bullet” before each item. Say “new paragraph” when you’re ready to move on.", "- Pack the tent\n- Book the train"],
-  ["“Bolo, polish that.”", "Ask the configured language model to tighten the previous dictation. For example, “I’ll, um, get you those notes after lunch” becomes:", "I’ll send you the notes after lunch."],
-  ["“Bolo, prompt that.”", "Turn your last dictation into a prompt for an AI assistant. Here’s an example for a weekend trip.", "Plan a two-day hike near Seattle. Include trail distances and campsites."],
-  ["“Scratch that.”", "Remove your last dictation. If the cursor moved or the text changed, Bolo leaves the document untouched.", "Dictation removed."],
-];
-function choices(selector, select) {
-  const group = $$(selector);
-  group.forEach(button => button.onclick = () => {
-    group.forEach(item => item.setAttribute("aria-pressed", String(item === button)));
-    select(button);
+/* ---------- Words: spoken ones stretch, typed ones hold still ---------- */
+
+// "um" and "uh" are fillers. "heard>typed" is a word whose typed form differs.
+// A trailing number sets how loudly it was said, 0 to 9.
+function phrase(source) {
+  return source.split(" ").map(item => {
+    const [, heard, typed, loud] = item.match(/^([^>\d]+)(?:>([^\d]+))?(\d)?$/);
+    const filler = /^(um+|uh+|hmm+)$/i.test(heard);
+    return { heard, typed: filler ? null : typed || heard, loud: (loud ?? 5) / 9 };
   });
 }
-choices("[data-example]", button => {
-  const example = examples[button.dataset.example];
-  ["#spoken", "#explanation", "#example-output"].forEach((id, index) => {
-    $(id).textContent = example[index];
-  });
-});
-choices("[data-view]", button => {
-  $$("[data-view]").forEach(item => { item.nextElementSibling.hidden = item !== button; });
-  $("#preview").src = "assets/" + button.dataset.view + ".webp";
-  $("#preview").alt = "Bolo " + button.dataset.view + " preview with sample data";
-});
-$("#enlarge").onclick = () => {
-  $("#zoom img").src = $("#preview").src;
-  $("#zoom img").alt = $("#preview").alt;
-  $("#zoom").showModal();
-};
-$$("[data-close]").forEach(button => button.onclick = () => button.closest("dialog").close());
-$$("dialog").forEach(dialog => {
-  dialog.onclick = event => {
-    if (event.target !== dialog) return;
-    const bounds = dialog.getBoundingClientRect();
-    if (event.clientX < bounds.left || event.clientX > bounds.right ||
-        event.clientY < bounds.top || event.clientY > bounds.bottom) dialog.close();
+const spokenStyle = loud => `"wght" ${Math.round(300 + 480 * loud)}, "wdth" ${Math.round(78 + 44 * loud)}`;
+const TYPED_STYLE = '"wght" 600, "wdth" 90';
+
+class Speech {
+  constructor(host) {
+    this.host = host;
+    this.words = [];
+    this.ghost = document.createElement("div");
+    this.ghost.className = "ghost";
+    host.append(this.ghost);
+  }
+  measure(entries, typed) {
+    this.ghost.classList.toggle("typed-width", Boolean(typed));
+    this.ghost.replaceChildren();
+    const spans = entries.map(([text, style]) => {
+      const span = document.createElement("span");
+      span.textContent = text;
+      span.style.fontVariationSettings = style;
+      this.ghost.append(span, " ");
+      return span;
+    });
+    const spots = spans.map(span => [span.offsetLeft, span.offsetTop]);
+    this.ghost.replaceChildren();
+    return spots;
+  }
+  clear() {
+    this.words.forEach(word => word.remove());
+    this.words = [];
+    this.host.classList.remove("heard", "long");
+  }
+  // Show the first `count` tokens as they were spoken.
+  speak(tokens, count = tokens.length) {
+    const spots = this.measure(tokens.map(token => [token.heard, spokenStyle(token.loud)]));
+    tokens.forEach((token, index) => {
+      let word = this.words[index];
+      const [x, y] = spots[index];
+      if (!word) {
+        word = document.createElement("span");
+        word.className = "word";
+        word.style.cssText = `font-variation-settings:"wght" 150,"wdth" 75;transform:translate(${x}px,${y}px)`;
+        this.host.append(word);
+        this.words.push(word);
+        word.offsetWidth; // commit the thin starting state so it can swell
+      }
+      const said = index < count;
+      word.textContent = token.heard;
+      word.classList.toggle("filler", !token.typed);
+      word.style.transform = `translate(${x}px,${y}px)`;
+      word.style.opacity = said ? 1 : 0;
+      word.style.fontVariationSettings = said ? spokenStyle(token.loud) : '"wght" 150, "wdth" 75';
+    });
+  }
+  // Drop the fillers and settle every word where typed text would put it.
+  settle(tokens) {
+    const kept = tokens.filter(token => token.typed);
+    const spots = this.measure(kept.map(token => [token.typed, TYPED_STYLE]), true);
+    let place = 0;
+    tokens.forEach((token, index) => {
+      const word = this.words[index];
+      if (!word) return;
+      if (!token.typed) {
+        word.style.opacity = 0;
+        word.style.fontVariationSettings = '"wght" 150, "wdth" 75';
+        return;
+      }
+      const [x, y] = spots[place++];
+      word.textContent = token.typed;
+      word.style.opacity = 1;
+      word.style.transform = `translate(${x}px,${y}px)`;
+      word.style.fontVariationSettings = TYPED_STYLE;
+    });
+  }
+}
+
+/* ---------- The key: one object that travels between slots ---------- */
+
+const keyButton = $(".key");
+const canvas = $("canvas", keyButton);
+const slots = Object.fromEntries($$(".slot").map(slot => [slot.dataset.slot, slot]));
+const reel = $(".reel");
+const stage = $(".stage");
+const narrow = matchMedia("(max-width: 820px), (max-aspect-ratio: 1/1)");
+const themeColor = $('meta[name="theme-color"]');
+const cap = window.createKey?.(canvas);
+const pose = { press: 0, live: 0, x: 0, y: 0 };
+const goal = { press: 0, live: 0, x: 0, y: 0 };
+let speed = 0, painting = 0, baseSize = 0, heldByHand = false, heldByScene = false, heldByCommand = false;
+
+function paint() {
+  painting = 0;
+  // A stiff spring for the cap, plain easing for light and tilt.
+  speed = (speed + (goal.press - pose.press) * .34) * .56;
+  pose.press += speed;
+  pose.live += (goal.live - pose.live) * .22;
+  pose.x += (goal.x - pose.x) * .12;
+  pose.y += (goal.y - pose.y) * .12;
+  if (calm.matches) Object.assign(pose, goal);
+  const moving = Object.keys(goal).some(name => Math.abs(goal[name] - pose[name]) > .002) || Math.abs(speed) > .002;
+  if (!moving) { Object.assign(pose, goal); speed = 0; }
+  cap.draw(pose);
+  if (moving) wake();
+}
+function wake() {
+  if (cap && !cap.lost && !painting) painting = requestAnimationFrame(paint);
+}
+
+function refreshLive() {
+  const live = heldByHand || heldByCommand;
+  goal.press = goal.live = live || heldByScene ? 1 : 0;
+  document.body.classList.toggle("lit", heldByScene && !live);
+  document.body.classList.toggle("live", live);
+  themeColor.content = live ? "#ff6a1a" : "#dfe2e4";
+  wake();
+}
+
+function placeKey() {
+  const vh = innerHeight;
+  const top = scrollY;
+  const stageTop = reel.getBoundingClientRect().top + top;
+  let slot = slots.hero.getBoundingClientRect(), scene = false;
+  if (narrow.matches) {
+    // No room to travel past the text: leave with the hero, arrive with the stage.
+    const park = slots.stage.getBoundingClientRect();
+    if (!flat && park.top < vh) { slot = park; scene = true; }
+  } else if (!flat && top > vh * .1) {
+    const park = slots.stage.getBoundingClientRect();
+    // Follow the stage slot, but leave the hero slot gradually.
+    const t = clamp((top - vh * .1) / (stageTop - vh * .1));
+    const ease = t * t * (3 - 2 * t);
+    const mix = (from, to) => from + (to - from) * ease;
+    slot = { left: mix(slot.left, park.left), top: mix(slot.top, park.top), width: mix(slot.width, park.width) };
+    scene = t > .6;
+  }
+  const end = slots.end.getBoundingClientRect();
+  if (end.top < vh * 1.3) { slot = end; scene = false; }
+  keyButton.style.transform = `translate(${slot.left}px,${slot.top}px) scale(${slot.width / baseSize})`;
+  keyButton.classList.toggle("scene", scene);
+  keyButton.classList.add("placed");
+  // Light spreads from the key, or from the lower right when it is off screen.
+  const away = slot.top + slot.width < 0 || slot.top > vh;
+  if (!heldByCommand) lightFrom(away ? innerWidth : slot.left + slot.width * .5, away ? vh : slot.top + slot.width * .52);
+  document.documentElement.style.setProperty("--r", slot.width * .8 + "px");
+}
+function lightFrom(x, y) {
+  document.documentElement.style.setProperty("--x", x + "px");
+  document.documentElement.style.setProperty("--y", y + "px");
+}
+
+function sizeKey() {
+  baseSize = slots.hero.getBoundingClientRect().width;
+  keyButton.style.width = keyButton.style.height = baseSize + "px";
+  if (!cap) return;
+  cap.size(Math.round(Math.min(baseSize * Math.min(devicePixelRatio, 2), 1300)));
+  cap.draw(pose);
+  keyButton.classList.toggle("drawn", !cap.lost);
+}
+
+if (matchMedia("(hover: hover)").matches && !calm.matches) {
+  addEventListener("pointermove", event => {
+    goal.x = (event.clientX / innerWidth) * 2 - 1;
+    goal.y = 1 - (event.clientY / innerHeight) * 2;
+    wake();
+  }, { passive: true });
+}
+
+/* ---------- Holding the key in the hero ---------- */
+
+const hero = $(".hero");
+const heroSpeech = new Speech($(".speech", hero));
+const hint = $("#hint");
+const result = $("#result");
+const voice = $("#voice");
+const HEADLINE = phrase("um4 hold>Hold9 a4 key>key,8 talk>talk,9 and3 uh5 your5 mac>Mac8 types6 it>it.5");
+const SAMPLES = [
+  "um4 can>Can5 you4 move8 the3 design6 review7 to4 uh6 Thursday>Thursday?9",
+  "hmm6 the>The4 red9 one5 looks5 better8 but4 uh5 make5 it4 bigger>bigger.9",
+  "uh5 tell>Tell5 mom8 I4 land6 at4 six8 and3 I'm>I’m5 um6 starving>starving.9",
+].map(phrase);
+const onMac = /^Mac/.test(navigator.platform) && !navigator.maxTouchPoints;
+const REST = onMac ? "Hold this, or your real right Option key" : "Hold this key down";
+let take = null, sample = 0, restore = 0;
+hint.textContent = REST;
+
+function say(text) { if (hint.textContent !== text) hint.textContent = text; }
+
+function resetHeadline() {
+  clearTimeout(restore);
+  hero.classList.remove("speaking");
+  heroSpeech.host.classList.add("still");
+  heroSpeech.clear();
+  heroSpeech.host.offsetWidth;
+  heroSpeech.host.classList.remove("still");
+  say(REST);
+}
+
+function endTake(tokens, message) {
+  clearInterval(take?.timer);
+  take = null;
+  heldByHand = false;
+  refreshLive();
+  if (!tokens?.some(token => token.typed)) {
+    resetHeadline();
+    if (message) say(message);
+    return;
+  }
+  heroSpeech.speak(tokens);
+  heroSpeech.settle(tokens);
+  if (tokens === HEADLINE) { restore = setTimeout(resetHeadline, 620); return; }
+  result.textContent = tokens.map(token => token.typed).filter(Boolean).join(" ");
+  say(message || "Typed. Hold to go again");
+  restore = setTimeout(resetHeadline, 6500);
+}
+
+// A sample talks for as long as the key is held, and stops where you let go.
+function startSample(tokens, pace = 235) {
+  const current = take = { tokens, count: 0, sample: true, since: performance.now() };
+  hero.classList.add("speaking");
+  heroSpeech.clear();
+  heroSpeech.speak(tokens, 0);
+  say("Sample dictation. Let go to type it");
+  const step = () => {
+    if (take !== current) return;
+    current.count = Math.min(tokens.length, current.count + 1);
+    heroSpeech.speak(tokens, current.count);
+    if (current.count === tokens.length) clearInterval(current.timer);
   };
-});
-
-let noticeTimer;
-$$("[data-copy]").forEach(button => button.onclick = async () => {
-  const source = document.getElementById(button.dataset.copy);
-  const message = button.closest("dialog") ? $("#status") : $("#notice");
-  try {
-    await navigator.clipboard.writeText(source.textContent);
-    message.textContent = "Copied";
-  } catch {
-    const range = document.createRange();
-    range.selectNodeContents(source);
-    getSelection().removeAllRanges();
-    getSelection().addRange(range);
-    message.textContent = "Text selected. Copy from your browser’s Edit menu.";
-  }
-  if (message.id === "notice") {
-    clearTimeout(noticeTimer);
-    noticeTimer = setTimeout(() => { message.textContent = ""; }, 3000);
-  }
-});
-
-// Keep a working DMG link even when the anonymous GitHub API is rate limited.
-async function updateRelease() {
-  try {
-    const response = await fetch("https://api.github.com/repos/a692570/bolo/releases/latest",
-      { credentials: "omit", referrerPolicy: "no-referrer" });
-    if (!response.ok) return;
-    const release = await response.json();
-    const version = release.tag_name;
-    if (!/^v\d+\.\d+\.\d+$/.test(version)) return;
-    const stem = "Bolo-" + version.slice(1);
-    const file = [stem + ".dmg", stem + "-preview.dmg"].find(name =>
-      release.assets.some(asset => asset.name === name));
-    if (!file) return;
-    $("#download").href = "https://github.com/a692570/bolo/releases/download/" + version + "/" + file;
-    $("#release").firstChild.textContent = version + (file.includes("preview") ? " preview" : "") + " · Release notes ";
-  } catch {
-    // The pinned release works without JavaScript or a successful version check.
-  }
+  current.timer = setInterval(step, pace);
+  setTimeout(step, 60);
 }
-updateRelease();
 
-const levels = [5, 10, 22, 36, 16, 48, 82, 44, 100, 67, 27, 50, 22, 12, 6];
-$$(".signal").forEach(signal => {
-  const bars = signal.closest(".meter") ? levels.concat(levels) : levels;
-  for (const level of bars) {
-    const bar = document.createElement("i");
-    bar.style.setProperty("--level", level + "%");
-    bar.style.setProperty("--delay", -level * 21 + "ms");
-    signal.append(bar);
-  }
-});
-
-// One reversible scene, driven only by document position. No microphone,
-// scroll interception or timer is involved in the illustrated example.
-function setupJourney() {
-  const journey = $(".journey");
-  const stage = $(".stage");
-  const hero = $(".hero-inner");
-  const valley = $(".valley img");
-  const scene = $(".dictation-scene");
-  const take = $(".take");
-  const wave = $$(".take i");
-  const spoken = $(".spoken");
-  const words = $$(".spoken span");
-  const typed = $(".typed");
-  const captions = $$(".caption span");
-  const canPin = matchMedia("(min-height: 560px) and (max-aspect-ratio: 21/10)");
-  let frame, travel = 0, lastProgress = -1;
-
-  function draw() {
-    frame = null;
-    if (!travel) return;
-    const progress = Math.min(1, Math.max(0, -journey.getBoundingClientRect().top / travel));
-    if (progress === lastProgress) return;
-    lastProgress = progress;
-    function ramp(from, to) {
-      const t = Math.max(0, Math.min(1, (progress - from) / (to - from)));
-      return t * t * (3 - 2 * t);
-    }
-
-    const depart = ramp(0, .19);
-    hero.style.opacity = 1 - depart;
-    hero.style.transform = 'translateY(' + (-depart * 10) + '%) scale(' + (1 - .2 * depart) + ')';
-    hero.inert = depart > .95;
-    valley.style.transform = 'scale(' + (1 + .125 * ramp(0, 1)) + ')';
-    const enter = ramp(.12, .22);
-    scene.style.opacity = enter;
-    scene.style.transform = 'translateY(' + ((1 - enter) * 10) + '%)';
-
-    const done = ramp(.73, .86);
-    take.style.transform = 'scale(' + (1.35 - .35 * ramp(.2, .37) - .35 * done) + ')';
-    wave.forEach((bar, i) => {
-      const pulse = Math.sin(i * .49 + progress * 96);
-      bar.style.transform = 'scaleY(' + (.78 + .44 * pulse) * (1 - .87 * done) + ')';
-    });
-    words.forEach((word, i) => {
-      const start = .24 + i * .046;
-      const visible = ramp(start, start + .058);
-      word.style.opacity = visible;
-      word.style.transform = 'translateY(' + ((1 - visible) * .32) + 'em)';
-    });
-    spoken.style.setProperty("--strike", ramp(.62, .7));
-    spoken.style.opacity = 1 - ramp(.73, .80);
-    spoken.style.transform = 'translateY(' + (-.26 * done) + 'em)';
-    typed.style.opacity = ramp(.78, .86);
-    typed.style.transform = 'translateY(' + ((1 - done) * .44) + 'em)';
-    const step = progress < .255 ? 0 : progress < .62 ? 1 : progress < .82 ? 2 : 3;
-    captions.forEach((label, i) => { label.style.opacity = i === step ? 1 : 0; });
-  }
-
-  function queue() {
-    if (travel && !frame) frame = requestAnimationFrame(draw);
-  }
-  function measure() {
-    const enabled = canPin.matches && !reduced.matches;
-    journey.classList.toggle("moving", enabled);
-    lastProgress = -1;
-    travel = enabled ? journey.offsetHeight - stage.offsetHeight : 0;
-    if (enabled) draw();
-    else {
-      hero.inert = false;
-      hero.style.removeProperty("transform");
-      hero.style.removeProperty("opacity");
-      valley.style.removeProperty("transform");
-    }
-  }
-  window.addEventListener("scroll", queue, { passive: true });
-  window.addEventListener("resize", measure);
-  window.addEventListener("pageshow", measure);
-  reduced.addEventListener("change", measure);
-  measure();
+function finishSample() {
+  const { tokens, count, since } = take;
+  if (performance.now() - since < 350) { endTake(null, "Keep holding while you talk"); return; }
+  if (count === tokens.length) { endTake(tokens); return; }
+  // Let go early: type what was said so far.
+  const said = tokens.slice(0, count).map(token => ({ ...token }));
+  const last = said.findLast(token => token.typed);
+  if (last) last.typed = last.typed.replace(/[.,?]*$/, ".");
+  endTake(said);
 }
-setupJourney();
 
-const demo = $("#demo");
-const listen = $("#listen");
-const sample = $("#sample");
-const statusLine = $("#status");
-const transcript = $("#transcript");
-const copyText = $('[data-copy="transcript"]');
-const bars = [...$$(".meter i")];
+function hold() {
+  if (take) { if (!take.auto) return; clearInterval(take.timer); take = null; }
+  clearTimeout(restore);
+  heldByHand = true;
+  refreshLive();
+  if (voice.getAttribute("aria-pressed") === "true" && inHero()) startVoice();
+  else if (inHero()) startSample(SAMPLES[sample++ % SAMPLES.length]);
+  else take = { end: true };
+}
+function release() {
+  if (!take || take.auto) return;
+  if (take.end) { take = null; heldByHand = false; refreshLive(); return; }
+  if (take.sample) finishSample(); else stopVoice();
+}
+const inHero = () => scrollY < innerHeight * .75;
+const inEnd = () => slots.end.getBoundingClientRect().top < innerHeight;
+
+keyButton.addEventListener("pointerdown", event => {
+  if (event.button || !event.isPrimary) return;
+  event.preventDefault();
+  keyButton.focus({ preventScroll: true, focusVisible: false });
+  keyButton.setPointerCapture(event.pointerId);
+  hold();
+});
+for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) keyButton.addEventListener(type, release);
+keyButton.addEventListener("contextmenu", event => event.preventDefault());
+const isHoldKey = event => event.code === "AltRight" ||
+  (event.target === keyButton && (event.code === "Space" || event.code === "Enter"));
+addEventListener("keydown", event => {
+  if (!isHoldKey(event) || heldByScene || !(inHero() || inEnd())) return;
+  event.preventDefault();
+  if (!event.repeat) hold();
+});
+addEventListener("keyup", event => { if (isHoldKey(event)) release(); });
+addEventListener("blur", release);
+document.addEventListener("visibilitychange", () => { if (document.hidden) release(); });
+
+/* ---------- The visitor's own voice, through the browser's speech service ---------- */
+
 const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-let current = null;
-let held = null;
+voice.hidden = !Recognition || !navigator.mediaDevices?.getUserMedia;
+voice.addEventListener("click", () => {
+  const on = voice.getAttribute("aria-pressed") !== "true";
+  voice.setAttribute("aria-pressed", String(on));
+  voice.textContent = on ? "Using your voice" : "Try your own voice";
+  keyButton.setAttribute("aria-label", on ? "Hold to dictate with your microphone" : "Hold to try a sample dictation");
+  say(on ? "Your browser will transcribe. Hold and talk" : REST);
+});
 
-function showText(text, copyable = false) {
-  transcript.textContent = text;
-  transcript.scrollTop = transcript.scrollHeight;
-  copyText.hidden = !copyable;
-}
-
-function resetMeter() {
-  bars.forEach(bar => { bar.style.transform = "scaleY(.15)"; });
-}
-
-function drawMeter(session) {
-  if (reduced.matches) {
-    bars.forEach(bar => { bar.style.transform = ""; });
-    return;
+function cleaned(tokens) {
+  const out = tokens.map(token => ({ ...token }));
+  const kept = out.filter(token => token.typed);
+  if (kept.length) {
+    kept[0].typed = kept[0].typed[0].toUpperCase() + kept[0].typed.slice(1);
+    const last = kept[kept.length - 1];
+    if (!/[.!?]$/.test(last.typed)) last.typed += ".";
   }
-  function draw(time) {
-    if (current !== session || session.stopping) return;
-    const { analyser, bins } = session;
-    if (analyser) analyser.getByteFrequencyData(bins);
-    bars.forEach((bar, index) => {
-      const intensity = analyser ? bins[index + 1] / 255 : (1 + Math.sin(time / 104 + index * .56)) / 2;
-      bar.style.transform = "scaleY(" + (.17 + intensity * .95) + ")";
-    });
-    session.frame = requestAnimationFrame(draw);
-  }
-  session.frame = requestAnimationFrame(draw);
+  return out;
 }
 
-function releaseAudio(session) {
-  cancelAnimationFrame(session.frame);
-  session.stream?.getTracks().forEach(track => track.stop());
-  if (session.context && session.context.state !== "closed") session.context.close().catch(() => {});
-  session.stream = null;
-  session.context = null;
-  resetMeter();
-}
-
-function dispose() {
-  const previous = current;
-  current = null;
-  held = null;
-  if (previous) {
-    clearTimeout(previous.timer);
-    releaseAudio(previous);
-    previous.recognition?.abort();
-  }
-  listen.setAttribute("aria-pressed", "false");
-  listen.querySelector("span").textContent = "Hold to talk";
-  sample.querySelector("span").textContent = "Run sample";
-}
-
-function clean(text) {
-  const stripped = text.replace(/\b(uh+|um+|erm+|hmm+)\b[,!.?]*/gi, "")
-    .replace(/\s+/g, " ").replace(/\s+([,.!?])/g, "$1").trim();
-  if (!stripped) return "";
-  return stripped[0].toUpperCase() + stripped.slice(1) + (/[.!?]$/.test(stripped) ? "" : ".");
-}
-
-function finish(session, error) {
-  if (current !== session) return;
-  const text = clean(session.words);
-  dispose();
-  showText(text || "Your words will appear here.", Boolean(text));
-  statusLine.textContent = error || (text ? "Ready to copy" : "No words heard. Try again or run the sample.");
-}
-
-// The recognition service may deliver the final few words after stop().
-// Keep this session alive until its end event, but stop the meter immediately.
-function stopListening() {
-  const session = current;
-  if (!session || session.sample || session.stopping) return;
-  held = null;
-  if (!session.recognition) {
-    finish(session, "Hold again when microphone access is ready.");
-    return;
-  }
-  session.stopping = true;
-  releaseAudio(session);
-  listen.setAttribute("aria-pressed", "false");
-  listen.querySelector("span").textContent = "Finishing";
-  statusLine.textContent = "Waiting for the last words…";
-  session.timer = setTimeout(() => finish(session, "Browser timed out. Try again."), 4000);
-  try {
-    session.recognition.stop();
-  } catch {
-    finish(session, "Browser recognition stopped. Try again or run the sample.");
-  }
-}
-
-async function startListening(trigger) {
-  if (!demo.open || held || listen.hidden || current?.stopping) return;
-  dispose();
-  held = trigger;
-  const session = { words: "" };
-  current = session;
-  listen.setAttribute("aria-pressed", "true");
-  listen.querySelector("span").textContent = "Release";
-  statusLine.textContent = "Waiting for microphone access…";
-  showText("");
+async function startVoice() {
+  const current = take = { tokens: [], peak: 0 };
+  hero.classList.add("speaking");
+  heroSpeech.clear();
+  say("Waiting for your microphone");
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    if (session !== current) {
-      stream.getTracks().forEach(track => track.stop());
-      return;
-    }
-    session.stream = stream;
-    if (window.AudioContext) {
-      session.context = new AudioContext();
-      session.analyser = session.context.createAnalyser();
-      session.analyser.fftSize = 256;
-      session.bins = new Uint8Array(session.analyser.frequencyBinCount);
-      session.context.createMediaStreamSource(stream).connect(session.analyser);
-    }
-    const recognition = new Recognition();
-    session.recognition = recognition;
-    recognition.lang = "en-US";
-    recognition.continuous = true;
-    recognition.interimResults = true;
+    if (take !== current) { stream.getTracks().forEach(track => track.stop()); return; }
+    current.stream = stream;
+    const context = current.context = new AudioContext();
+    const analyser = context.createAnalyser();
+    const wave = new Float32Array(analyser.fftSize);
+    context.createMediaStreamSource(stream).connect(analyser);
+    current.timer = setInterval(() => {
+      analyser.getFloatTimeDomainData(wave);
+      const level = Math.sqrt(wave.reduce((sum, value) => sum + value * value, 0) / wave.length);
+      current.peak = Math.max(current.peak * .9, level);
+    }, 50);
+    const recognition = current.recognition = new Recognition();
+    recognition.lang = navigator.language.startsWith("en") ? navigator.language : "en-US";
+    recognition.continuous = recognition.interimResults = true;
     recognition.onresult = event => {
-      if (current !== session) return;
-      session.words = Array.from(event.results, result => result[0].transcript.trim()).join(" ");
-      showText(session.words);
+      if (take !== current) return;
+      const words = Array.from(event.results, item => item[0].transcript.trim()).join(" ").split(/\s+/).filter(Boolean).slice(-26);
+      current.tokens = words.map((heard, index) => ({
+        heard,
+        typed: /^(um+|uh+|hmm+)[,.]?$/i.test(heard) ? null : heard,
+        loud: current.tokens[index]?.loud ?? clamp(current.peak * 7, .12, 1),
+      }));
+      heroSpeech.words.splice(words.length).forEach(word => word.remove());
+      heroSpeech.host.classList.toggle("long", words.length > 11);
+      heroSpeech.speak(current.tokens);
     };
     recognition.onerror = event => {
-      if (current !== session) return;
-      const denied = event.error === "not-allowed" || event.error === "service-not-allowed";
-      finish(session, denied ? "Speech permission denied. Try the sample." :
-        "Browser recognition stopped. Try again or run the sample.");
+      if (take !== current || event.error === "no-speech") return;
+      closeVoice(current);
+      endTake(null, event.error === "not-allowed" ? "Your browser blocked the microphone" : "Your browser couldn’t transcribe that");
     };
-    recognition.onend = () => finish(session);
+    recognition.onend = () => {
+      if (take !== current) return;
+      closeVoice(current);
+      endTake(cleaned(current.tokens), current.tokens.length ? "" : "Nothing heard. Hold and try again");
+    };
     recognition.start();
-    drawMeter(session);
-    statusLine.textContent = "Listening in English…";
+    say("Listening. Let go to type it");
   } catch (error) {
-    finish(session, error.name === "NotAllowedError" ? "Microphone blocked. Try the sample." :
-      "Microphone unavailable. Try the sample.");
+    if (take !== current) return;
+    closeVoice(current);
+    endTake(null, error.name === "NotAllowedError" ? "Your browser blocked the microphone" : "No microphone found");
   }
+}
+function closeVoice(session) {
+  clearInterval(session.timer);
+  clearTimeout(session.limit);
+  session.stream?.getTracks().forEach(track => track.stop());
+  if (session.context?.state !== "closed") session.context?.close();
+}
+function stopVoice() {
+  const current = take;
+  if (current.stopping) return;
+  if (!current.recognition) { closeVoice(current); endTake(null, "Microphone ready. Hold and talk"); return; }
+  current.stopping = true;
+  closeVoice(current);
+  heldByHand = false;
+  refreshLive();
+  say("Finishing the last words");
+  current.limit = setTimeout(() => { if (take === current) endTake(cleaned(current.tokens)); }, 3000);
+  try { current.recognition.stop(); } catch { endTake(cleaned(current.tokens)); }
 }
 
-function runSample() {
-  dispose();
-  const session = { sample: true, words: "" };
-  current = session;
-  const words = "um can you send me the uh trail map before Friday".split(" ");
-  statusLine.textContent = "Sample dictation";
-  sample.querySelector("span").textContent = "Replay";
-  drawMeter(session);
-  function tick() {
-    if (current !== session) return;
-    if (words.length === 0) {
-      finish(session, "Sample cleaned up");
-      return;
-    }
-    session.words += (session.words ? " " : "") + words.shift();
-    showText(session.words);
-    session.timer = setTimeout(tick, 210);
+/* ---------- Scenes, driven only by scroll position ---------- */
+
+const SCENES = [
+  "um5 are>Are5 we4 still8 on6 for4 uh6 lunch9 at3 one>one?7",
+  "bullet9 book6 the3 train8",
+  "run>Run7 the3 tests8 and3 fix9 whatever6 broke7 in3 the3 parser>parser.8",
+  "ask>Ask5 Catherine>Katharine9 to3 send6 the3 signed7 contract8 today>today.6",
+].map(phrase);
+const stageSpeech = new Speech($(".speech", stage));
+const titles = $$(".titles li");
+const windows = $$(".win", stage);
+const pill = $(".pill");
+let flat = false, shown = { scene: 0, step: "" };
+
+function playStage() {
+  if (flat) return;
+  const box = reel.getBoundingClientRect();
+  const travel = box.height - innerHeight;
+  const progress = clamp(-box.top / travel, 0, .9999) * SCENES.length;
+  const scene = Math.floor(progress);
+  const p = progress - scene;
+  const tokens = SCENES[scene];
+  // Speech takes the first part of each scene. The typed result holds for the rest,
+  // so it is on screen however fast you scroll.
+  const count = Math.ceil(clamp((p - .06) / .32) * tokens.length);
+  const step = box.top > innerHeight * .15 || p < .06 ? "before" : p < .42 ? "speak" + count : "typed";
+  if (shown.scene === scene && shown.step === step) return;
+  const previous = shown;
+  shown = { scene, step };
+
+  if (previous.scene !== scene) {
+    stageSpeech.clear();
+    titles.forEach((title, index) => title.classList.toggle("on", index === scene));
+    windows.forEach((win, index) => {
+      win.classList.toggle("on", index === scene);
+      win.classList.toggle("past", index < scene);
+      if (index !== scene) win.classList.remove("pasted");
+    });
   }
-  if (reduced.matches) {
-    session.words = words.join(" ");
-    finish(session, "Sample cleaned up");
-  } else tick();
+  const speaking = step.startsWith("speak"), typed = step === "typed";
+  heldByScene = speaking;
+  refreshLive();
+  windows[scene].classList.toggle("pasted", typed);
+  pill.classList.toggle("on", speaking || typed);
+  pill.classList.toggle("done", typed);
+  $("span", pill).textContent = typed ? "Inserted" : "Dictating";
+  if (step === "before") stageSpeech.clear();
+  else stageSpeech.speak(tokens, typed ? tokens.length : count);
+  stageSpeech.host.classList.toggle("heard", typed);
 }
 
-function openDemo() {
-  resetMeter();
-  showText("Your words will appear here.");
-  listen.hidden = !Recognition || !navigator.mediaDevices?.getUserMedia;
-  statusLine.textContent = listen.hidden ? "Browser speech unavailable. Run the sample instead." : "Ready";
-  demo.showModal();
-}
-$$("[data-demo]").forEach(button => { button.onclick = openDemo; });
-demo.onclose = dispose;
-sample.onclick = runSample;
-listen.oncontextmenu = event => event.preventDefault();
-listen.onpointerdown = event => {
-  if (event.button !== 0 || !event.isPrimary) return;
-  event.preventDefault();
-  listen.setPointerCapture(event.pointerId);
-  startListening(event.pointerId);
-};
-function releasePointer(event) {
-  if (held === event.pointerId) stopListening();
-}
-listen.onpointerup = listen.onpointercancel = listen.onlostpointercapture = releasePointer;
-demo.onkeydown = event => {
-  const trigger = event.code;
-  if (event.ctrlKey || event.metaKey || event.repeat) return;
-  if (trigger === "AltRight" || (event.target === listen && ["Space", "Enter"].includes(trigger))) {
-    event.preventDefault();
-    startListening(trigger);
+/* ---------- Voice commands ---------- */
+
+const COMMANDS = [
+  ["Meet me at five.", "Meet me at six.", "Replaces what you just dictated."],
+  ["Meet me at five.", "", "Removes what you just dictated. If you’ve edited it since, Bolo leaves it alone."],
+  ["I’ll, like, probably get you those notes at some point after lunch, if that’s okay.", "I’ll probably send you the notes after lunch, if that’s okay.", "Tightens the wording and keeps your meaning."],
+  ["I need a trip plan, somewhere near Seattle, two days, with hikes, and give me the distances.", "Goal: Plan a two-day hiking trip near Seattle.\n- Include the distance of each hike.", "Turns a ramble into a prompt for an AI assistant."],
+  ["Look it up with tab only.", "Look it up with Tavily.", "Saves the fix. Bolo gets it right from your next dictation on."],
+];
+const paper = $(".paper");
+const commandButtons = $$(".lines button");
+let commandTimer;
+commandButtons.forEach((button, index) => button.addEventListener("click", () => {
+  commandButtons.forEach(other => other.setAttribute("aria-pressed", String(other === button)));
+  const [before, after, note] = COMMANDS[index];
+  clearTimeout(commandTimer);
+  const box = paper.getBoundingClientRect();
+  heldByCommand = !calm.matches;
+  lightFrom(box.left + box.width / 2, box.top + box.height / 2);
+  refreshLive();
+  paper.classList.add("hearing");
+  $(".before", paper).textContent = before;
+  $(".after", paper).textContent = after;
+  $(".note", paper).textContent = note;
+  commandTimer = setTimeout(() => {
+    heldByCommand = false;
+    refreshLive();
+    paper.classList.remove("hearing");
+  }, calm.matches ? 0 : 900);
+}));
+
+/* ---------- The microphone drawing ---------- */
+
+const wave = $(".wave");
+const BARS = 110;
+for (let index = 0; index < BARS; index++) {
+  const at = index / BARS, bar = document.createElement("i");
+  let height = 0;
+  if (at >= .24 && at < .7) {
+    const talk = (at - .24) / .46;
+    const syllables = Math.abs(Math.sin(talk * 31) * Math.sin(talk * 12.3 + .6));
+    height = .1 + .9 * syllables * (.6 + .4 * Math.sin(index * 2.4)) * Math.min(1, talk * 12, (1 - talk) * 9);
+    bar.className = "hot";
+  } else if (at >= .7 && at < .76) {
+    height = .05;
+    bar.className = "hot tail";      // the short recording after you let go
   }
-};
-demo.onkeyup = event => { if (held === event.code) stopListening(); };
-listen.onblur = stopListening;
-window.addEventListener("blur", stopListening);
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden && current) {
-    dispose();
-    statusLine.textContent = "Demo stopped";
+  bar.style.setProperty("--h", Math.max(0, height).toFixed(3));
+  wave.append(bar);
+}
+
+/* ---------- Copy, download link ---------- */
+
+$("#copy").addEventListener("click", async event => {
+  const button = event.currentTarget;
+  try {
+    await navigator.clipboard.writeText($("#command").textContent);
+    button.textContent = "Copied";
+  } catch {
+    getSelection().selectAllChildren($("#command"));
+    button.textContent = "Press ⌘C";
   }
+  setTimeout(() => { button.textContent = "Copy"; }, 2500);
+});
+
+// A phone can't run Bolo, so the button hands the page to the visitor's Mac instead.
+if (/iPhone|Android/.test(navigator.userAgent) && navigator.share) {
+  $$("[data-download]").forEach(link => {
+    link.textContent = link.classList.contains("small") ? "Send to Mac" : "Send to my Mac";
+    link.addEventListener("click", event => {
+      event.preventDefault();
+      navigator.share({ title: document.title, url: "https://a692570.github.io/bolo/" }).catch(() => {});
+    });
+  });
+}
+
+// Point the download buttons at the newest DMG. Without this they open the release page.
+(async () => {
+  try {
+    const response = await fetch("https://api.github.com/repos/a692570/bolo/releases/latest", { credentials: "omit", referrerPolicy: "no-referrer" });
+    if (!response.ok) return;
+    const { tag_name: tag, assets } = await response.json();
+    const file = /^v\d+\.\d+\.\d+$/.test(tag) && assets.find(({ name }) => /^Bolo-[\d.]+(-preview)?\.dmg$/.test(name));
+    if (!file) return;
+    $$("[data-download]").forEach(link => { link.href = `https://github.com/a692570/bolo/releases/download/${tag}/${file.name}`; });
+    $("#release").textContent = `Version ${tag.slice(1)}${file.name.includes("preview") ? " preview" : ""}, macOS 12 or later`;
+  } catch { /* The release page link still works. */ }
+})();
+
+/* ---------- Start ---------- */
+
+let queued = 0;
+function onScroll() {
+  queued ||= requestAnimationFrame(() => { queued = 0; placeKey(); playStage(); });
+}
+function layout() {
+  flat = calm.matches || innerHeight < 520;
+  document.documentElement.classList.toggle("flat", flat);
+  windows.forEach(win => { if (flat) win.classList.add("pasted"); });
+  if (flat) { heldByScene = false; stageSpeech.clear(); refreshLive(); }
+  shown = { scene: -1, step: "" };
+  sizeKey();
+  placeKey();
+  playStage();
+}
+addEventListener("scroll", onScroll, { passive: true });
+let lastWidth = 0;
+addEventListener("resize", () => {
+  // Phones resize on every toolbar change; only a new width needs a full layout.
+  if (innerWidth === lastWidth && "ontouchstart" in window) { onScroll(); return; }
+  lastWidth = innerWidth;
+  if (!take) resetHeadline();
+  layout();
+});
+calm.addEventListener("change", layout);
+lastWidth = innerWidth;
+
+document.fonts.ready.then(() => {
+  layout();
+  if (calm.matches || scrollY > 40 || document.hidden) return;
+  // The headline is dictated: the key presses itself once, says it, and types it.
+  setTimeout(() => {
+    if (take || scrollY > 40) return;
+    heldByHand = true;
+    refreshLive();
+    startSample(HEADLINE, 150);
+    take.auto = true;
+    say(REST);
+    const intro = take;
+    setTimeout(() => { if (take === intro) endTake(HEADLINE); }, 150 * HEADLINE.length + 380);
+  }, 1300);
 });

@@ -4,6 +4,18 @@ Quick fixes for the problems real users hit. If nothing here helps, check the
 logs (`/tmp/bolo.log`, or Settings > Speed and errors > Open the log) and file an issue with
 the tail attached.
 
+## macOS will not open Bolo after you install the DMG
+
+**Cause:** preview builds are not notarized by Apple, so macOS blocks the first
+launch.
+**Fix:** Open Bolo once and close the warning. Then go to System Settings >
+Privacy & Security, scroll down to Security, click Open Anyway next to Bolo and
+click Open in the prompt that follows. On macOS 12, the button is in System
+Preferences > Security & Privacy > General. If it is grayed out, click the padlock
+and enter your password first. macOS remembers the choice for that copy
+of Bolo. Only do this for a DMG from the
+[releases page](https://github.com/a692570/bolo/releases).
+
 ## Nothing pastes, or a notification says Bolo cannot paste
 
 **Cause:** macOS Accessibility is off for Bolo. This permission never shows a
@@ -54,6 +66,18 @@ use Settings > Telnyx API key > Replace.
 **Fix:** Wait a moment and dictate again; Bolo falls back to batch
 transcription automatically.
 
+## A dictation is listed as Not transcribed
+
+**Cause:** every transcription route failed, Bolo quit before the transcript
+arrived, or you cancelled a dictation of 10 seconds or longer with Escape. Bolo
+kept the audio on your Mac so the words are not lost.
+**Fix:** Open Dictations and click Retry to transcribe it again, or Delete to
+remove the audio. If you never want this audio kept, set
+`BOLO_SAVE_FAILED_AUDIO=off` in `~/.bolo/env` and restart Bolo, which also
+deletes the recordings it already kept. If the file already has a
+`BOLO_SAVE_FAILED_AUDIO` line, change it instead of adding a second one. A value
+exported in the environment Bolo starts from wins over the file.
+
 ## No live text in the overlay while recording
 
 **Cause:** live preview rides a streaming connection; when it is off or cannot
@@ -98,7 +122,12 @@ state; pressing it again usually works.
 
 ## Where everything lives
 
-- Logs: `/tmp/bolo.log` (also visible from About Bolo)
+- Logs: `/tmp/bolo.log` (or Settings > Speed and errors > Open the log)
 - Settings and keys: `~/.bolo/env` (edit via the dashboard, not by hand)
-- Learned corrections: `~/.bolo/learned_vocabulary.json` (manage via Learned Words)
-- Cleanup prompt overrides: `~/.bolo/cleanup_prompts.json` (manage via Cleanup prompts)
+- Last 100 transcripts: `~/.bolo/transcripts.json` (clear with Recent dictations >
+  Clear recent dictations in the menu bar)
+- Audio of failed and cancelled dictations: `~/.bolo/failed-audio` (retry or
+  delete in Dictations; Bolo keeps at most 20 recordings and 1 GB, and removes
+  anything older than 7 days at launch and whenever it keeps a new one)
+- Learned corrections: `~/.bolo/learned_vocabulary.json` (manage on the Words page)
+- Cleanup prompt overrides: `~/.bolo/cleanup_prompts.json` (manage on the Styles page)

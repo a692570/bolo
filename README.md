@@ -25,9 +25,15 @@ git clone https://github.com/a692570/bolo.git && cd bolo && ./install.sh
 
 ## Install without a terminal (DMG)
 
-Download the DMG from the [latest GitHub release](https://github.com/a692570/bolo/releases/latest), drag Bolo into Applications and open it. The app includes Python for both Intel and Apple Silicon Macs. Enter your Telnyx API key in the setup window and grant Microphone and Accessibility access.
+Download the DMG from the [latest GitHub release](https://github.com/a692570/bolo/releases/latest), drag Bolo into Applications and open it. The app includes Python for both Intel and Apple Silicon Macs.
 
-Files named `Bolo-<version>-preview.dmg` are preview builds without Apple notarization. See the [build and signing guide](docs/RELEASING.md) for details.
+Files named `Bolo-<version>-preview.dmg` are not notarized by Apple, so macOS blocks the first launch. To open Bolo:
+
+1. Open Bolo from Applications once and close the warning.
+2. Go to **System Settings > Privacy & Security**, scroll down to Security and click **Open Anyway** next to Bolo. On macOS 12, the button is in **System Preferences > Security & Privacy > General**. If it is grayed out, click the padlock and enter your password first.
+3. Click **Open** in the prompt that follows.
+
+Then enter your Telnyx API key in the setup window and grant Microphone and Accessibility access. The [build and signing guide](docs/RELEASING.md) explains how preview builds are signed.
 
 ## Build the DMG yourself
 
@@ -65,7 +71,7 @@ export BOLO_HOTKEY="right_control"
 
 Bolo needs two macOS permissions in **System Settings > Privacy & Security**:
 
-- **Microphone**: Records during dictation, including a short tail after release. Bolo does not save audio by default.
+- **Microphone**: Records during dictation, including a short tail after release. Bolo does not keep the audio of a dictation it transcribed. It does keep the audio of a failed dictation, or of one you cancel after 10 seconds or more, on your Mac so you can retry it. The [FAQ](#faq) lists the limits and how to turn that off.
 - **Accessibility**: Bolo's Python helper pastes text into other apps. Add this managed interpreter:
 
 ```bash
@@ -235,7 +241,7 @@ That creates `~/.bolo/qwen-venv` (Python >= 3.10, pinned qwen3-asr-mlx 0.3.0) an
 
 ### Learned words and the copy-transcript popup
 
-Bolo saves corrections you make within 30 seconds of dictation. It reads the text before the caret once a second and learns when you stop typing, or when you send the message and the field goes blank. Apps that never report their text cannot be learned from. Open **Learned Words** from the menu bar to review them. A first edit appears as **Suggested**. Click **Approve** or make the same correction a second time to activate it across apps. Click **Remove** to forget a suggestion or stop an active correction. Changes take effect on your next dictation. The dashboard counts active corrections and suggestions separately.
+Bolo saves corrections you make within 30 seconds of dictation. It reads the text before the caret once a second and learns when you stop typing, or when you send the message and the field goes blank. Apps that never report their text cannot be learned from. Open **Words** in the Bolo window to review them. After a first edit, the page asks whether to do it every time. Click **Yes, always** or make the same correction a second time to use it across apps. Click **No** to forget it, or the x beside a word to stop a correction. Changes take effect on your next dictation.
 
 A correction can span up to three words on each side, so Bolo learns joins such as "hyper frames" to "HyperFrames", splits such as "Newyork" to "New York", and name fixes. When you fix one word of a name, Bolo keeps the capitalized name words around it in the pair, so "Prakash Joshi Pages" to "Prakash Joshi Pax" never turns the everyday word "pages" into "Pax". A learned phrase only replaces whole words, and longer phrases apply before shorter ones.
 
@@ -359,7 +365,7 @@ Use **Recent dictations > Clear recent dictations** in the menu bar to delete lo
 
 To rewrite text already in another app, select the text, open the Bolo menu bar icon, and choose **Rewrite selected text**. Bolo captures the selected text through macOS Accessibility, asks what change you want, runs the same LLM backend, then pastes the replacement back into the original app.
 
-For quick grammar fixes, choose **Settings > Cleanup > Grammar (local)**, save and restart Bolo. You can also set `BOLO_LLM_CLEANUP="grammar"`. With an English language selected, Bolo fixes common verb errors before paste, such as "Did he went?" to "Did he go?" It skips grammar changes for Auto detect, recognized terminals, quoted examples and voice commands. This mode disables automatic LLM formatting and name repair. Your speech provider and explicit rewrite commands stay the same.
+For quick grammar fixes, choose **Settings > Cleanup > Grammar (local)** in the Bolo window, which applies at once. You can also set `BOLO_LLM_CLEANUP="grammar"`. With an English language selected, Bolo fixes common verb errors before paste, such as "Did he went?" to "Did he go?" It skips grammar changes for Auto detect, recognized terminals, quoted examples and voice commands. This mode disables automatic LLM formatting and name repair. Your speech provider and explicit rewrite commands stay the same.
 
 The default, `auto`, applies the same local English grammar rules before paste and skips background formatting for short, clean dictations. For longer or messy dictations, the LLM formats a copy in history after paste. A word check rejects changes beyond formatting. Devanagari dictations bypass the check for Hinglish transliteration. Set `BOLO_CLEANUP_GATE="off"` to disable the check.
 
@@ -486,13 +492,13 @@ Bolo is a free open source alternative with similar push-to-talk mechanics. Both
 
 - Where does Bolo store my dictations?
 
-Cloud dictation sends audio to your configured transcription service. Bolo stores the ten most recent transcripts in `~/.bolo/transcripts.json`.
+Cloud dictation sends audio to your configured transcription service. Bolo stores your 100 most recent transcripts in `~/.bolo/transcripts.json`.
 
 Bolo keeps the audio of a failed dictation by default, so you can retry it from Dictations. A dictation counts as failed when streaming, the offline tier and cloud batch all come back without a transcript. If a dictation is still recording or transcribing when you choose Quit Bolo, or when Check for Updates installs an update and restarts Bolo, its audio is kept too. So is a dictation of 10 seconds or longer that you cancel with Escape. Taps shorter than a second and recordings with no speech are never kept.
 
 Kept audio lives in `~/.bolo/failed-audio` as WAV files. The folder is readable only by your macOS account and is excluded from Time Machine backups. At launch and after each new failure, Bolo deletes recordings older than 7 days, then the oldest ones beyond 20 recordings or 1 GB in total. The newest recording is never the one deleted. A recording is also deleted once its retry succeeds. Each recording has a small JSON file with its time, length, language hint, the bundle ID of the app you were dictating into and the reason it was kept. There is no transcript in it.
 
-To stop keeping failed and cancelled audio, set `BOLO_SAVE_FAILED_AUDIO=off` in your environment or in `~/.bolo/env`. The next launch deletes everything already kept. Clearing transcript history does not delete kept recordings; use **Delete** in Dictations.
+To stop keeping failed and cancelled audio, set `BOLO_SAVE_FAILED_AUDIO=off` in your environment or in `~/.bolo/env`. If the file already has a `BOLO_SAVE_FAILED_AUDIO` line, change that line, because Bolo reads the first one. The next launch deletes everything already kept. Clearing transcript history does not delete kept recordings; use **Delete** in Dictations.
 
 - Can I change the hotkey from Right Option?
 
@@ -522,9 +528,9 @@ Say `Correct heard phrase to desired phrase`. Bolo stores the rule locally in `~
 
 - **Bolo does not appear in the menu bar**: Check `/tmp/bolo.log` for menu initialization errors and verify you are running the latest `target/release/bolo`.
 
-- **High latency**: Open **Diagnostics** in the dashboard and select a slow attempt. The bar splits the wait after release into hotkey detection, finishing audio, transcription, cleanup and delivery. Timing starts at the macOS key event or, if polling recovered a missed release, at the first observed key change. Delivery includes checking the focused app and waiting for the insertion helper. Background LLM cleanup updates history separately and doesn't count toward that wait.
+- **High latency**: Open **Settings > Speed and errors** in the Bolo window. Each row splits the wait after release into finishing audio, transcription, cleanup and typing. Timing starts at the macOS key event or, if polling recovered a missed release, at the first observed key change. Delivery includes checking the focused app and waiting for the insertion helper. Background LLM cleanup updates history separately and doesn't count toward that wait.
 
-Diagnostics keeps the last 10 attempts in memory, including failures and manual copies. Only successful insertions count toward the median. The timing rows contain no transcript or audio. Restarting Bolo or clearing transcript history clears the rows.
+The page keeps the last 10 attempts in memory, including failures and manual copies. Only successful insertions count toward the median. The timing rows contain no transcript or audio. Restarting Bolo or clearing transcript history clears the rows.
 
 ## License
 
