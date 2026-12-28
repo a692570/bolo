@@ -49,3 +49,11 @@ def test_empty_saved_hotkey_does_not_suppress_onboarding(monkeypatch, tmp_path):
     onboarding.main()
 
     assert env_file.read_text() == "BOLO_HOTKEY=right_control\n"
+
+
+def test_the_installed_app_shows_its_own_icon(monkeypatch, tmp_path):
+    icon = tmp_path / "Bolo.icns"
+    icon.write_bytes(b"icon")
+    monkeypatch.setattr(onboarding, "__file__", str(tmp_path / "onboarding.py"))
+
+    assert onboarding._find_icon() == str(icon)
