@@ -4561,6 +4561,7 @@ impl App {
                 None => match insert_into_focused_app(
                     &self.config.root_dir,
                     &format!("{space}{}", prepared.text),
+                    !self.config.preserve_clipboard,
                 ) {
                     Ok(inserted_by) => {
                         let outcome = if stt.from_local {
@@ -4772,25 +4773,20 @@ impl App {
     /// ignored it looks exactly like one that worked.
     fn watch_paste_landed(self: &Arc<Self>, text: &str, paste_id: u64) {
         let app = Arc::clone(self);
-        let pasted = text.to_owned();
+        let text = text.to_owned();
         if let Err(error) = std::thread::Builder::new()
             .name(String::from("bolo-paste-check"))
             .spawn(move || {
-                let outcome = paste_outcome(paste_id);
-                if backs_up_after_paste(outcome.as_deref()) {
-                    app.back_up_to_clipboard(&pasted);
-                }
-                if outcome.as_deref() == Some("unread") {
+                if paste_was_unread(paste_id) {
                     warn!(
                         "[insert] paste_unread {}",
-                        serde_json::json!({"chars": pasted.chars().count()})
+                        serde_json::json!({"chars": text.chars().count()})
                     );
-                    app.offer_unread_paste(&pasted);
+                    app.offer_unread_paste(&text);
                 }
             })
         {
             warn!("[insert] paste check failed to start: {error}");
-            self.back_up_to_clipboard(text);
         }
     }
 
@@ -6261,8 +6257,13 @@ impl App {
                 select_text_before_caret(&self.config.root_dir, pasted),
                 Ok(true)
             );
+        // The dictation just read from the screen may be on the clipboard for
+        // the user, unless they copied something since.
+        let keep = selected
+            && !self.config.preserve_clipboard
+            && clipboard_text().is_some_and(|text| text.trim() == pasted.trim());
         let swap = selected
-            .then(|| paste_text_tracked(&self.config.root_dir, &repaired).ok())
+            .then(|| paste_text_tracked(&self.config.root_dir, &repaired, keep).ok())
             .flatten();
         let swapped = swap.is_some();
         if can_swap && !swapped {
@@ -6292,12 +6293,7 @@ impl App {
                 "model": &model,
             })
         );
-        // The swap took over from the paste being followed, so the clipboard
-        // backup falls to it.
-        if let Some(paste_id) = swap
-            && !self.config.preserve_clipboard
-            && paste_id.is_none_or(|id| backs_up_after_paste(paste_outcome(id).as_deref()))
-        {
+        if keep && swap == Some(None) {
             self.back_up_to_clipboard(&repaired);
         }
     }
@@ -6814,8 +6810,8 @@ impl App {
     }
 
     /// Leave a dictation on the clipboard for `BOLO_PRESERVE_CLIPBOARD=off`.
-    /// A confirmed paste must settle first: writing while the app may still
-    /// ask for the text hides whether it ever did.
+    /// Not for a paste the daemon follows: it leaves the text there itself,
+    /// and writing sooner would hide whether the app ever read it.
     fn back_up_to_clipboard(&self, text: &str) {
         let text = text.trim();
         if !self.config.preserve_clipboard
@@ -7113,7 +7109,7 @@ impl App {
             info!("paste-last-transcript skipped because history is empty");
             return Ok(());
         };
-        if let Some(paste_id) = paste_text_tracked(&self.config.root_dir, &text)? {
+        if let Some(paste_id) = paste_text_tracked(&self.config.root_dir, &text, false)? {
             self.watch_paste_landed(&text, paste_id);
         }
         info!("pasted last transcript");
@@ -16433,6 +16429,10 @@ fn python3_executable_path() -> String {
         .unwrap_or_else(|| python.display().to_string())
 }
 
+fn clipboard_text() -> Option<String> {
+    Clipboard::new().ok()?.get_text().ok()
+}
+
 fn copy_to_clipboard(text: &str) -> Result<(), AppError> {
     let mut clipboard = Clipboard::new().map_err(|error| AppError::Clipboard(error.to_string()))?;
     clipboard
@@ -16455,11 +16455,23 @@ fn copy_to_clipboard(text: &str) -> Result<(), AppError> {
 #[derive(Debug)]
 enum AccessDaemonRequest {
     Ping,
-    TrustCheck { prompt: bool },
-    Paste { text: String },
-    PasteResult { paste_id: u64 },
-    Type { text: String },
-    SelectBeforeCaret { text: String },
+    TrustCheck {
+        prompt: bool,
+    },
+    /// `keep` leaves the text on the clipboard instead of restoring it.
+    Paste {
+        text: String,
+        keep: bool,
+    },
+    PasteResult {
+        paste_id: u64,
+    },
+    Type {
+        text: String,
+    },
+    SelectBeforeCaret {
+        text: String,
+    },
     ReadContext,
 }
 
@@ -16484,7 +16496,9 @@ impl AccessDaemonRequest {
             Self::TrustCheck { prompt } => {
                 serde_json::json!({"type": "trust_check", "prompt": prompt}).to_string()
             }
-            Self::Paste { text } => serde_json::json!({"type": "paste", "text": text}).to_string(),
+            Self::Paste { text, keep } => {
+                serde_json::json!({"type": "paste", "text": text, "keep": keep}).to_string()
+            }
             Self::PasteResult { paste_id } => {
                 serde_json::json!({"type": "paste_result", "paste_id": paste_id}).to_string()
             }
@@ -16818,26 +16832,19 @@ fn parse_daemon_paste_outcome(reply: &serde_json::Value) -> Option<&str> {
     reply.get("outcome").and_then(serde_json::Value::as_str)
 }
 
-/// Whether a settled paste leaves the clipboard for Bolo to write. An unread
-/// paste already left its text there, and after any other change the clipboard
-/// holds something newer. An unknown ending counts as an ordinary paste.
-fn backs_up_after_paste(outcome: Option<&str>) -> bool {
-    matches!(outcome, None | Some("restored"))
-}
-
-/// Follow one paste until the daemon settles it and return how it ended.
-/// `None` when the daemon never said, which counts as a paste that worked.
-fn paste_outcome(paste_id: u64) -> Option<String> {
+/// Follow one paste until the daemon settles it. True only when the target
+/// app never read the text; every unknown keeps the paste counted as done.
+fn paste_was_unread(paste_id: u64) -> bool {
     let started = Instant::now();
     while started.elapsed() < PASTE_CHECK_TIMEOUT {
         std::thread::sleep(PASTE_CHECK_INTERVAL);
         let reply = request_accessibility_daemon(&AccessDaemonRequest::PasteResult { paste_id });
         match reply.as_ref().and_then(parse_daemon_paste_outcome) {
             Some("pending") => {}
-            outcome => return outcome.map(str::to_owned),
+            outcome => return outcome == Some("unread"),
         }
     }
-    None
+    false
 }
 
 /// `{"type":"type_done","ok":<bool>}` from the daemon.
@@ -17002,14 +17009,18 @@ const fn typing_rung_allowed(paste_error: &AppError) -> bool {
 /// attempt before the caller's manual-copy popup. A Cmd+V the target
 /// silently ignores still reports success here; `watch_paste_landed` finds
 /// out afterwards, and the explicit `type` mode avoids it.
-fn insert_into_focused_app(root_dir: &Path, text: &str) -> Result<InsertedBy, AppError> {
+fn insert_into_focused_app(
+    root_dir: &Path,
+    text: &str,
+    keep: bool,
+) -> Result<InsertedBy, AppError> {
     match insert_method() {
         InsertMethod::Type => {
             ensure_insert_trust(root_dir)?;
             type_text(text)?;
             Ok(InsertedBy::Typing)
         }
-        InsertMethod::Paste => match paste_text_tracked(root_dir, text) {
+        InsertMethod::Paste => match paste_text_tracked(root_dir, text, keep) {
             Ok(paste_id) => Ok(InsertedBy::Paste(paste_id)),
             Err(error) if typing_rung_allowed(&error) => {
                 warn!("[insert] paste failed: {error}; trying direct typing");
@@ -17095,15 +17106,19 @@ fn ensure_insert_trust(root_dir: &Path) -> Result<(), AppError> {
 }
 
 fn paste_text(root_dir: &Path, text: &str) -> Result<(), AppError> {
-    paste_text_tracked(root_dir, text).map(|_paste_id| ())
+    paste_text_tracked(root_dir, text, false).map(|_paste_id| ())
 }
 
 /// Paste `text`, returning the daemon's id for following the paste up. The
 /// fallbacks cannot tell whether a paste was read, so they return `None`.
-fn paste_text_tracked(root_dir: &Path, text: &str) -> Result<Option<u64>, AppError> {
+/// `keep` asks the daemon to leave the text on the clipboard once the paste
+/// settles. It holds the pasteboard's change count, so it never overwrites
+/// something copied since. After a `None` that is left to the caller.
+fn paste_text_tracked(root_dir: &Path, text: &str, keep: bool) -> Result<Option<u64>, AppError> {
     ensure_insert_trust(root_dir)?;
     if let Some(reply) = request_accessibility_daemon(&AccessDaemonRequest::Paste {
         text: text.to_owned(),
+        keep,
     }) && let Some(ok) = parse_daemon_paste_reply(&reply)
     {
         if ok {
@@ -18623,6 +18638,7 @@ mod tests {
             // request is the whole framing contract with the daemon.
             AccessDaemonRequest::Paste {
                 text: String::from("line one\nline two \"quoted\""),
+                keep: false,
             }
             .line(),
         ] {
@@ -18645,11 +18661,13 @@ mod tests {
         let paste: serde_json::Value = serde_json::from_str(
             &AccessDaemonRequest::Paste {
                 text: String::from("line one\nline two \"quoted\""),
+                keep: true,
             }
             .line(),
         )
         .unwrap_or_default();
         assert_eq!(paste["text"], "line one\nline two \"quoted\"");
+        assert_eq!(paste["keep"], true);
         let result: serde_json::Value =
             serde_json::from_str(&AccessDaemonRequest::PasteResult { paste_id: 7 }.line())
                 .unwrap_or_default();
@@ -18682,7 +18700,8 @@ mod tests {
         );
         assert_eq!(
             AccessDaemonRequest::Paste {
-                text: String::new()
+                text: String::new(),
+                keep: false,
             }
             .timeout(),
             ACCESS_DAEMON_ACTION_TIMEOUT
@@ -26079,16 +26098,6 @@ mod tests {
         assert_eq!(target(&press, &read("com.example.mail", None)), None);
         assert_eq!(target(&read("", Some(7)), &read("", None)), None);
         assert_eq!(super::paste_target_pid(Some(&press), None), None);
-    }
-
-    #[test]
-    fn the_clipboard_backup_waits_for_the_paste_and_keeps_newer_contents() {
-        assert!(super::backs_up_after_paste(Some("restored")));
-        assert!(super::backs_up_after_paste(None));
-        // The text is there already, or something newer is.
-        for outcome in ["unread", "skipped", "external_change"] {
-            assert!(!super::backs_up_after_paste(Some(outcome)), "{outcome}");
-        }
     }
 
     #[test]

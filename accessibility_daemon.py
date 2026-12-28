@@ -16,6 +16,8 @@ exactly one response line per request:
   (``"prompt": true`` also opens the System Settings pane when untrusted)
 * ``{"type":"paste","text":...}``
   -> ``{"type":"paste_done","ok":<bool>,"paste_id":<int>}``
+  (``"keep": true`` leaves the text on the clipboard afterwards instead of
+  restoring what was there)
 * ``{"type":"paste_result","paste_id":<int>}``
   -> ``{"type":"paste_result","outcome":...}``: ``pending`` while the paste
   is still open, ``unread`` when the target never read the text (it is then
@@ -51,7 +53,7 @@ then waits for the target app to read the text, plus the 350ms window from
 ``insert_text.py``'s ``BOLO_INSERT_RESTORE_TIMEOUT``, before it restores the
 pasteboard, so the dictation critical path does not pay for either. The
 outcome is logged to stderr as
-``[daemon] paste restore restored|unread|external_change|skipped``;
+``[daemon] paste restore restored|kept|unread|external_change|skipped``;
 ``skipped`` means a newer paste superseded the finalize and the pasteboard
 was left untouched. If a newer paste arrives while a finalize is pending,
 the pending finalize is cancelled and only the newest paste may restore, to
@@ -144,9 +146,10 @@ class PasteRestoreCoordinator:
         self._open_state = None
         self._outcome = "pending"
 
-    def begin(self, text):
+    def begin(self, text, keep=False):
         """Run ``insert_text.start_paste`` as one lock-held section.
 
+        ``keep`` leaves the text on the clipboard in place of the restore.
         Returns ``(generation, state)``; the generation identifies this paste
         to the finalize step. ``state`` is None when the pasteboard refused
         the write, which still cancels any pending finalize: the failed
@@ -166,6 +169,8 @@ class PasteRestoreCoordinator:
                 else None
             )
             state = insert_text.start_paste(text, confirm=True, snapshot=carried)
+            if state is not None:
+                state["keep"] = keep
             self._open_state = state
         return generation, state
 
@@ -179,7 +184,8 @@ class PasteRestoreCoordinator:
         still owns the pasteboard.
 
         Returns "skipped" when a newer paste superseded this one, "unread"
-        when the target never read the text, else the outcome from
+        when the target never read the text, "kept" when ``begin`` was asked
+        to leave it on the clipboard, else the outcome from
         ``insert_text.finalize_paste`` ("restored" or "external_change").
         """
         with self._lock:
@@ -196,8 +202,14 @@ class PasteRestoreCoordinator:
                 ):
                     return "skipped"
                 if not paste_state["provider"].was_read.is_set():
-                    insert_text.leave_on_pasteboard(paste_state)
+                    insert_text.leave_on_pasteboard(paste_state, paste_state["text"])
                     return "unread"
+                if paste_state["keep"]:
+                    # Without the space that only joined it to earlier text.
+                    insert_text.leave_on_pasteboard(
+                        paste_state, paste_state["text"].strip()
+                    )
+                    return "kept"
                 insert_text.restore_pasteboard(
                     paste_state["pasteboard"], paste_state["snapshot"]
                 )
@@ -223,7 +235,7 @@ def handle_paste(request):
     if not text:
         # Mirror insert_text.py: an empty payload is a successful no-op.
         return {"type": "paste_done", "ok": True}
-    generation, state = PASTE_RESTORE.begin(text)
+    generation, state = PASTE_RESTORE.begin(text, keep=request.get("keep") is True)
     if state is None:
         return {"type": "paste_done", "ok": False}
     # Reply the moment Cmd+V is posted; the restore wait would otherwise sit

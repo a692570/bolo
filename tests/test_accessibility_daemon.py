@@ -314,6 +314,37 @@ def test_an_unread_paste_stays_on_the_clipboard_and_is_reported(monkeypatch):
     assert fake.current_text() == "dictated words"
 
 
+def test_a_kept_paste_stays_on_the_clipboard_once_it_was_read(monkeypatch):
+    from test_insert_text import install_mock_paste
+
+    daemon_module, _insert = _fresh_daemon(monkeypatch)
+    fake, _posted = install_mock_paste(
+        monkeypatch, initial_text="user data", restore_timeout=0.05
+    )
+
+    daemon_module.handle_paste({"text": " dictated words", "keep": True})
+    fake.target_reads()
+    assert fake.current_text() == " dictated words"
+    assert _wait_for_restore_worker("bolo-paste-restore-1")
+    assert daemon_module.handle_paste_result({"paste_id": 1})["outcome"] == "kept"
+    assert fake.current_text() == "dictated words"
+
+
+def test_a_copy_made_after_the_read_wins_over_a_kept_paste(monkeypatch):
+    from test_insert_text import install_mock_paste
+
+    daemon_module, _insert = _fresh_daemon(monkeypatch)
+    fake, _posted = install_mock_paste(
+        monkeypatch, initial_text="user data", restore_timeout=1.0
+    )
+
+    daemon_module.handle_paste({"text": "dictated words", "keep": True})
+    fake.target_reads()
+    fake.set_string_externally("copied by the user")
+    assert _wait_for_restore_worker("bolo-paste-restore-1")
+    assert fake.current_text() == "copied by the user"
+
+
 def test_a_copy_made_while_waiting_wins_over_the_unread_paste(monkeypatch):
     from test_insert_text import install_mock_paste
 

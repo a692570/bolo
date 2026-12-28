@@ -378,7 +378,7 @@ def test_a_confirmed_paste_nothing_reads_is_reported(monkeypatch):
     monkeypatch.setattr(insert_text, "READ_TIMEOUT", 0.1)
     state = insert_text.start_paste("dictation", confirm=True)
     assert insert_text.wait_for_read(state) is False
-    insert_text.leave_on_pasteboard(state)
+    insert_text.leave_on_pasteboard(state, "dictation")
     assert fake.current_text() == "dictation"
 
 
