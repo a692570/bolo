@@ -4576,6 +4576,7 @@ impl App {
                             let repair_text = prepared.text.clone();
                             let repair_context = warmup_context;
                             if run_repair
+                                && load_bool_env("BOLO_ENTITY_REPAIR", true)
                                 && let Err(error) = std::thread::Builder::new()
                                     .name(String::from("bolo-entity-repair"))
                                     .spawn(move || {
@@ -6103,7 +6104,8 @@ impl App {
     /// the paste still sits untouched before the caret. The edit-learning
     /// watch is re-aimed at the repaired text first, so the swap never reads
     /// as a user edit (a model fix must not become a learned alias). Off with
-    /// `BOLO_ENTITY_REPAIR=off`; `BOLO_REPAIR_MODEL` overrides the cleanup
+    /// `BOLO_ENTITY_REPAIR=off` and in the Off and Grammar cleanup modes, which
+    /// promise no automatic LLM call; `BOLO_REPAIR_MODEL` overrides the cleanup
     /// model (the 2026-11-01 eval ran Qwen3.8-27B-nothink, DeepSeek-V4.1-Flash,
     /// and MiniMax-M3 at 0.6-0.8 s p50, with zero wrong swaps past the gate).
     #[cfg_attr(test, allow(dead_code))]
@@ -6117,9 +6119,10 @@ impl App {
         context: Option<&AccessibilityContext>,
         generation: u64,
     ) {
-        if self.config.llm_cleanup == CleanupMode::Grammar
-            || !load_bool_env("BOLO_ENTITY_REPAIR", true)
-            || pasted.split_whitespace().count() < 2
+        if matches!(
+            self.config.llm_cleanup,
+            CleanupMode::Off | CleanupMode::Grammar
+        ) || pasted.split_whitespace().count() < 2
         {
             return;
         }
@@ -21950,6 +21953,65 @@ mod tests {
             event_proxy: Mutex::new(None),
             local_whisper: LocalWhisperHandle::default(),
         }
+    }
+
+    /// Runs name repair against a local server and returns the request it
+    /// received, or `None` when repair finished without connecting.
+    fn repair_request(mode: CleanupMode) -> Result<Option<String>, Box<dyn std::error::Error>> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let mut app = provider_cleanup_test_app(mode);
+        app.config.litellm_base = Some(format!("http://{}", listener.local_addr()?));
+        // A proxy set in the environment must not swallow the local request.
+        app.http = reqwest::blocking::Client::builder().no_proxy().build()?;
+        let context = AccessibilityContext {
+            text_before_cursor: String::from("private draft"),
+            ..AccessibilityContext::default()
+        };
+        let repair = std::thread::spawn(move || {
+            app.run_entity_repair("ask Ormis about it", Some(&context), 1);
+        });
+        let mut request = None;
+        loop {
+            // Read the flag first: a connection made before repair finished
+            // is then always seen by the accept below.
+            let finished = repair.is_finished();
+            if let Ok((mut stream, _)) = listener.accept() {
+                stream.set_nonblocking(false)?;
+                let mut received = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                while !String::from_utf8_lossy(&received).contains("private draft") {
+                    let read = std::io::Read::read(&mut stream, &mut chunk)?;
+                    if read == 0 {
+                        break;
+                    }
+                    received.extend_from_slice(&chunk[..read]);
+                }
+                request = Some(String::from_utf8_lossy(&received).into_owned());
+                std::io::Write::write_all(
+                    &mut stream,
+                    b"HTTP/1.1 500 Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                )?;
+            }
+            if finished {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(repair.join().is_ok(), "name repair panicked");
+        Ok(request)
+    }
+
+    #[test]
+    fn cleanup_off_and_grammar_send_no_name_repair_request()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Auto proves the server sees a request when one is made.
+        let sent = repair_request(CleanupMode::Auto)?.unwrap_or_default();
+        assert!(sent.contains("ask Ormis about it"));
+        assert!(sent.contains("private draft"));
+        assert_eq!(repair_request(CleanupMode::Off)?, None);
+        assert_eq!(repair_request(CleanupMode::Grammar)?, None);
+        Ok(())
     }
 
     /// An App with no keys and no learned data, for tests that only exercise
