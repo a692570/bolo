@@ -2,191 +2,215 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Bolo | Open-source voice dictation for Mac</title>
-  <meta name="description" content="Hold a key, speak and release to type in any Mac app. Try Bolo's browser demo, explore voice commands and download the open-source Mac app.">
-  <meta name="theme-color" content="#fff2db">
-  <meta property="og:title" content="Bolo | Voice dictation for Mac">
-  <meta property="og:description" content="Speak into any Mac app with one key. Open source, with cloud and offline transcription.">
-  <meta property="og:image" content="https://a692570.github.io/bolo/assets/valley.webp">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Bolo, free dictation for Mac</title>
+  <meta name="description" content="Hold a key, talk, and your Mac types it. Bolo is free, open-source dictation that works in any Mac app.">
+  <meta name="theme-color" content="#dfe2e4">
+  <link rel="canonical" href="https://a692570.github.io/bolo/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Bolo, free dictation for Mac">
+  <meta property="og:description" content="Hold a key, talk, and your Mac types it.">
+  <meta property="og:image" content="https://a692570.github.io/bolo/assets/share.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="A black Option key glowing orange beside the words: Hold a key, talk, and your Mac types it.">
   <meta property="og:url" content="https://a692570.github.io/bolo/">
+  <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="assets/mark.svg" type="image/svg+xml">
-  <link rel="preload" href="assets/GeistMono-Variable.ttf" as="font" type="font/ttf" crossorigin>
-  <link rel="preload" href="assets/fraunces.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="styles.css?v=valley2">
-  <script defer src="site.js?v=valley2"></script>
+  <link rel="preload" href="assets/anek-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="styles.css?v=key1">
+  <script>document.documentElement.classList.add("js")</script>
+  <script defer src="key.js?v=key1"></script>
+  <script defer src="site.js?v=key1"></script>
 </head>
-<body id="top">
+<body>
   <a class="skip" href="#main">Skip to content</a>
-  <header class="mast">
-    <a href="#top" class="brand" aria-label="Bolo home"><img src="assets/mark.svg" width="36" height="40" alt="">Bolo</a>
-    <nav id="navigation" aria-label="Main">
-      <a href="#flow">How it works</a>
-      <a href="#commands">Voice commands</a>
-      <a href="#faq">FAQ</a>
+  <div class="flood" aria-hidden="true"></div>
+
+  <header class="top">
+    <a class="brand" href="#main"><svg viewBox="0 0 100 100" width="36" height="36" aria-hidden="true"><rect x="4" y="10" width="92" height="88" rx="24"/><g class="cap"><rect x="4" y="2" width="92" height="88" rx="24" fill="#24272b"/><path fill="#fff" transform="translate(18.75 14.75) scale(.625)" d="M83.31 19.9Q73.19 19.9 63.07 19.9Q63.07 54.95 63.07 90Q73.19 90 83.31 90Q83.31 54.95 83.31 19.9ZM59.74 24.99Q76.84 24.99 93.95 24.99Q93.41 17.5 92.88 10Q75.77 10 58.66 10Q59.2 17.5 59.74 24.99ZM7.12 24.99Q47.3 24.99 87.47 24.99Q86.96 17.5 86.45 10Q46.25 10 6.05 10Q6.59 17.5 7.12 24.99ZM31.62 46.81Q44.34 60.42 57.05 74.03Q60.36 70.6 63.67 67.17Q51.65 54.08 39.62 40.99Q35.62 43.9 31.62 46.81ZM13.65 58.76Q13.65 71.76 20.84 78.15Q28.04 84.54 41.08 84.54Q47.52 84.54 51.81 83Q56.11 81.46 58.65 78.8Q61.18 76.14 62.38 72.77Q63.38 72.77 64.38 72.77Q63.88 66.42 63.38 60.07Q62.15 64.6 58.02 67.08Q53.89 69.57 46.57 69.57Q39.88 69.57 36.48 66.87Q33.08 64.18 33.08 58.35Q33.08 57.93 33.08 57.51Q33.08 51.83 36.33 49.05Q39.58 46.27 46.34 46.27Q49.29 46.27 51.96 46.53Q54.63 46.8 57.2 47.33Q56.49 40.35 55.78 33.38Q52.51 32.57 49.11 32.19Q45.7 31.82 41.74 31.82Q28.05 31.82 20.85 38.34Q13.65 44.86 13.65 57.65Q13.65 58.2 13.65 58.76Z"/></g></svg>Bolo</a>
+    <nav aria-label="Main">
+      <a href="https://github.com/a692570/bolo">GitHub</a>
+      <a class="button small" data-download href="https://github.com/a692570/bolo/releases/latest">Download</a>
     </nav>
-    <a class="repo" href="https://github.com/a692570/bolo"><svg class="icon i-github" aria-hidden="true"><use href="assets/icons.svg#github"/></svg> GitHub <svg class="icon i-arrow-up-right" aria-hidden="true"><use href="assets/icons.svg#arrow-up-right"/></svg></a>
-    <button class="icon-button" id="menu" aria-label="Menu" aria-controls="navigation" aria-expanded="false"><svg class="icon i-menu" aria-hidden="true"><use href="assets/icons.svg#menu"/></svg></button>
   </header>
 
+  <!-- One key for the whole page. It travels between the .slot elements. -->
+  <button class="key" type="button" aria-label="Hold to try a sample dictation" aria-describedby="hint">
+    <img src="assets/key.webp" width="900" height="900" alt="">
+    <canvas aria-hidden="true"></canvas>
+    <span class="hit"></span>
+  </button>
+
   <main id="main">
-    <div class="journey">
-      <div class="stage">
-        <section class="hero" aria-label="Bolo for Mac">
-          <picture class="valley">
-            <source media="(max-width: 720px)" srcset="assets/valley-tall.webp">
-            <img src="assets/valley.webp" alt="" fetchpriority="high">
-          </picture>
-          <div class="hero-inner">
-            <h1>
-              <span class="signal" aria-hidden="true"></span>
-              <span class="signature">Bolo</span>
-              <span class="signal" aria-hidden="true"></span>
-            </h1>
-            <p class="pitch">Open-source dictation for Mac.</p>
-            <p class="intro">Hold a key, speak, and release to type in any app.</p>
-            <div class="actions">
-              <a class="button primary" href="#install"><svg class="icon i-apple" aria-hidden="true"><use href="assets/icons.svg#apple"/></svg> <span>Download<span class="for-mac"> for Mac</span></span></a>
-              <button class="button outline" data-demo><svg class="icon i-play" aria-hidden="true"><use href="assets/icons.svg#play"/></svg> Try it live</button>
-            </div>
-            <a class="scroll-cue" href="#flow" aria-label="Skip to how Bolo works"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#arrow-down"/></svg></a>
-          </div>
-          <div class="dictation-scene" aria-hidden="true">
-            <div class="take"><span class="signal"></span><span class="signal"></span><span class="signal"></span></div>
-            <div class="phrase">
-              <p class="spoken"><span class="filler">Um,</span> <span>send</span> <span>me</span> <span>the</span><br><span>trail</span> <span>map</span> <span class="filler">uh,</span> <span>please.</span></p>
-              <p class="typed">Send me the<br>trail map, please.<span class="caret"></span></p>
-            </div>
-            <div class="caption">
-              <span><kbd>⌥</kbd> Hold to speak</span>
-              <span><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#mic"/></svg> Sample dictation</span>
-              <span><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#audio-lines"/></svg> Removing fillers</span>
-              <span><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#check"/></svg> Pasted</span>
-            </div>
-          </div>
-        </section>
-
-        <div class="apps" aria-label="Examples of apps you can dictate into">
-          <span><svg class="icon i-slack" aria-hidden="true"><use href="assets/icons.svg#slack"/></svg> Slack</span><span><svg class="icon i-notion" aria-hidden="true"><use href="assets/icons.svg#notion"/></svg> Notion</span><span><svg class="icon i-gmail" aria-hidden="true"><use href="assets/icons.svg#gmail"/></svg> Gmail</span><span><svg class="icon i-whatsapp" aria-hidden="true"><use href="assets/icons.svg#whatsapp"/></svg> WhatsApp</span><span><svg class="icon i-discord" aria-hidden="true"><use href="assets/icons.svg#discord"/></svg> Discord</span>
-        </div>
-
+    <section class="hero" aria-labelledby="title">
+      <div class="field">
+        <h1 id="title">Hold a key, talk, and your Mac types it.</h1>
+        <div class="speech" aria-hidden="true"></div>
       </div>
-    </div>
-
-    <section id="flow" class="wrap tour">
-      <div>
-        <h2>How Bolo works</h2>
-        <div class="views" role="group" aria-label="App preview">
-          <button data-view="home" aria-pressed="true"><span>01</span>Dictate anywhere</button>
-          <p>Put your cursor in a message, document or terminal. Hold Right Option while you speak. Bolo types the words when you let go.</p>
-          <button data-view="dictations" aria-pressed="false"><span>02</span>Find a past dictation</button>
-          <p hidden>Copy a recent transcript from the menu bar or compare the original and cleaned versions in Dictations. Your history lives on your Mac.</p>
-          <button data-view="settings" aria-pressed="false"><span>03</span>Make it yours</button>
-          <p hidden>Choose your hotkey, microphone and cleanup mode. Teach Bolo the names and technical terms you use every day.</p>
-        </div>
-        <button class="link" data-demo><svg class="icon i-mic" aria-hidden="true"><use href="assets/icons.svg#mic"/></svg> Try the browser demo <svg class="icon i-arrow-up-right" aria-hidden="true"><use href="assets/icons.svg#arrow-up-right"/></svg></button>
+      <div class="pitch">
+        <p class="lead">Bolo is free, open-source dictation for Mac. Use it with a Telnyx API key, or run it entirely on your Mac.</p>
+        <p class="actions">
+          <a class="button" data-download href="https://github.com/a692570/bolo/releases/latest">Download for Mac</a>
+          <button class="button quiet" type="button" id="voice" aria-pressed="false" hidden>Try your own voice</button>
+        </p>
+        <p class="fine" id="release">Version 1.10.5 preview, macOS 12 or later</p>
       </div>
-      <figure>
-        <button id="enlarge" aria-label="Enlarge app preview">
-          <img id="preview" src="assets/home.webp" alt="Bolo Home with example dictations" width="1440" height="996" loading="lazy">
-        </button>
-        <figcaption>Mac app preview &middot; Sample data</figcaption>
-      </figure>
+      <div class="slot" data-slot="hero">
+        <p class="hint" id="hint" role="status">Hold this key down</p>
+      </div>
+      <p class="sr" id="result" aria-live="polite"></p>
     </section>
 
-    <section class="commands" id="commands">
-      <div class="wrap">
-        <h2>Voice commands</h2>
-        <div class="commands-layout">
-          <div class="choices" role="group" aria-label="Command examples">
-            <button aria-pressed="true" data-example="0">Correct a word <svg class="icon i-arrow-right" aria-hidden="true"><use href="assets/icons.svg#arrow-right"/></svg></button>
-            <button aria-pressed="false" data-example="1">Change your mind <svg class="icon i-arrow-right" aria-hidden="true"><use href="assets/icons.svg#arrow-right"/></svg></button>
-            <button aria-pressed="false" data-example="2">Start a list <svg class="icon i-arrow-right" aria-hidden="true"><use href="assets/icons.svg#arrow-right"/></svg></button>
-            <button aria-pressed="false" data-example="3">Polish a message <svg class="icon i-arrow-right" aria-hidden="true"><use href="assets/icons.svg#arrow-right"/></svg></button>
-            <button aria-pressed="false" data-example="4">Make a prompt <svg class="icon i-arrow-right" aria-hidden="true"><use href="assets/icons.svg#arrow-right"/></svg></button>
-            <button aria-pressed="false" data-example="5">Undo a dictation <svg class="icon i-arrow-right" aria-hidden="true"><use href="assets/icons.svg#arrow-right"/></svg></button>
+    <section class="anywhere" aria-labelledby="anywhere-title">
+      <h2 id="anywhere-title">Bolo types wherever your cursor is</h2>
+      <div class="reel">
+        <div class="stage">
+          <div class="field">
+            <div class="speech" aria-hidden="true"></div>
+            <ol class="titles">
+              <li class="on"><h3>Ums and uhs get left out</h3></li>
+              <li><h3>Say “bullet” to add to a list</h3></li>
+              <li><h3>Terminals work too</h3></li>
+              <li><h3>Approve a fix once, and Bolo remembers it</h3></li>
+            </ol>
           </div>
-          <div class="example" aria-live="polite" aria-atomic="true">
-            <div class="sound"><svg class="icon i-audio-lines" aria-hidden="true"><use href="assets/icons.svg#audio-lines"/></svg> <span>Say</span></div>
-            <blockquote id="spoken">“Correct tab only to Tavily”</blockquote>
-            <p id="explanation">Bolo saves a local rule. Next time it hears “tab only”, it types “Tavily”.</p>
-            <p class="output" id="example-output">Look it up with Tavily.</p>
+
+          <div class="desk">
+            <figure class="win chat on">
+              <figcaption>Priya</figcaption>
+              <div class="body">
+                <p class="me">Lunch on Friday?</p>
+                <p class="from">Yes! There’s a new noodle place</p>
+                <p class="from">Right by your office</p>
+              </div>
+              <p class="entry"><span class="typed">Are we still on for lunch at one?</span><i class="caret"></i></p>
+            </figure>
+            <figure class="win notes">
+              <figcaption>Weekend trip</figcaption>
+              <div class="body">
+                <p>- reserve a campsite</p>
+                <p>- pack the tent</p>
+                <p class="entry"><span class="typed">- book the train</span><i class="caret"></i></p>
+              </div>
+            </figure>
+            <figure class="win shell">
+              <figcaption>agent</figcaption>
+              <div class="body">
+                <p>12 passed, 1 failed</p>
+                <p>parser.test.ts: unexpected end of input</p>
+                <p class="entry"><b>&gt;</b> <span class="typed">Run the tests and fix whatever broke in the parser.</span><i class="caret"></i></p>
+              </div>
+            </figure>
+            <figure class="win mail">
+              <figcaption>New message</figcaption>
+              <div class="body">
+                <p class="line"><span>To</span> Sam</p>
+                <p class="line"><span>Subject</span> Contract</p>
+                <p class="entry"><span class="typed">Ask Katharine to send the signed contract today.</span><i class="caret"></i></p>
+                <p class="learned"><s>Catherine</s> <b>Katharine</b> <span>Approved</span></p>
+              </div>
+            </figure>
+            <p class="pill" aria-hidden="true"><i></i><span>Dictating</span></p>
           </div>
+          <div class="slot" data-slot="stage"></div>
         </div>
       </div>
     </section>
 
-    <section class="wrap faq" id="faq">
-      <h2>FAQ</h2>
-      <div>
-        <details open><summary>What does Bolo cost? <svg class="icon i-plus" aria-hidden="true"><use href="assets/icons.svg#plus"/></svg></summary>
-          <p>Bolo is free and open source. Cloud dictation uses your own <a href="https://portal.telnyx.com/">Telnyx API key</a>. Your provider bills you for usage. You can also install a local model for offline dictation.</p>
-        </details>
-        <details><summary>Can I dictate offline? <svg class="icon i-plus" aria-hidden="true"><use href="assets/icons.svg#plus"/></svg></summary>
-          <p>Yes. Install a local speech model and choose offline-only mode. Transcription runs on your Mac, and cloud cleanup and rewrites turn off. See the <a href="https://github.com/a692570/bolo#configuration">configuration guide</a> for model setup.</p>
-        </details>
-        <details><summary>Where do my words go? <svg class="icon i-plus" aria-hidden="true"><use href="assets/icons.svg#plus"/></svg></summary>
-          <p>By default Bolo streams audio to AssemblyAI through Telnyx. Cleanup and name repair also send the text, and some of the text before your cursor, to your configured model. Set Cleanup to Off or Grammar (local) to stop both.</p>
-          <p>Bolo keeps the last ten transcripts on your Mac. Clear them from the menu bar. It also keeps the audio of a failed dictation, or of a long one you cancel, so you can retry it. Delete it in Dictations, or <a href="https://github.com/a692570/bolo#faq">turn that off</a>.</p>
-        </details>
-        <details><summary>How does cleanup work? <svg class="icon i-plus" aria-hidden="true"><use href="assets/icons.svg#plus"/></svg></summary>
-          <p>Local rules remove fillers and fix common English verb errors before paste. For example, “Did you spoke to them?” becomes “Did you speak to them?” In Auto mode a background model can also format the copy in history.</p>
-        </details>
-        <details><summary>Can I change the dictation key? <svg class="icon i-plus" aria-hidden="true"><use href="assets/icons.svg#plus"/></svg></summary>
-          <p>Yes. Choose either Option key, Right Control, Right Shift, Fn, Caps Lock or F1 through F19. You can assign a second key to paste the last transcript again.</p>
-        </details>
-        <details><summary>What does “Bolo” mean? <svg class="icon i-plus" aria-hidden="true"><use href="assets/icons.svg#plus"/></svg></summary>
-          <p>It means “speak” in Hindi.</p>
-        </details>
+    <section class="commands" aria-labelledby="commands-title">
+      <h2 id="commands-title">Change text by talking to it</h2>
+      <div class="split">
+        <div class="lines" role="group" aria-label="Voice commands">
+          <button type="button" aria-pressed="true">“Actually, meet me at six”</button>
+          <button type="button" aria-pressed="false">“Scratch that”</button>
+          <button type="button" aria-pressed="false">“Bolo, polish that”</button>
+          <button type="button" aria-pressed="false">“Bolo, prompt that”</button>
+          <button type="button" aria-pressed="false">“Correct tab only to Tavily”</button>
+        </div>
+        <div class="paper" aria-live="polite">
+          <p class="before">Meet me at five.</p>
+          <p class="after">Meet me at six.</p>
+          <p class="note">Replaces what you just dictated.</p>
+        </div>
       </div>
     </section>
 
-    <section id="install" class="install">
-      <div class="wrap">
-        <h2>Download Bolo</h2>
-        <p>macOS 12 or later &middot; Apple silicon and Intel</p>
-        <a class="button primary" id="download" href="https://github.com/a692570/bolo/releases/download/v1.10.0/Bolo-1.10.0-preview.dmg"><svg class="icon i-apple" aria-hidden="true"><use href="assets/icons.svg#apple"/></svg> Download for Mac</a>
-        <a id="release" href="https://github.com/a692570/bolo/releases/latest">v1.10.0 preview &middot; Release notes <svg class="icon i-arrow-up-right" aria-hidden="true"><use href="assets/icons.svg#arrow-up-right"/></svg></a>
-        <p class="setup">Drag Bolo into Applications and open it. macOS blocks the first launch. Go to System Settings &gt; Privacy &amp; Security (macOS 12: System Preferences &gt; Security &amp; Privacy &gt; General), click Open Anyway, then Open. Enter your Telnyx API key for cloud dictation, and grant Microphone and Accessibility access.</p>
-        <p class="note">Preview builds are not notarized. <a href="https://github.com/a692570/bolo/blob/main/TROUBLESHOOTING.md">Setup help</a></p>
-        <details><summary>Install from source <svg class="icon i-plus" aria-hidden="true"><use href="assets/icons.svg#plus"/></svg></summary>
-          <p>Requires Rust 1.88+, Python 3.9+, cmake, meson and ninja.</p>
-          <div class="terminal"><code id="command">git clone https://github.com/a692570/bolo.git &amp;&amp; cd bolo &amp;&amp; ./install.sh</code>
-            <button class="icon-button" data-copy="command" title="Copy install command" aria-label="Copy install command"><svg class="icon i-copy" aria-hidden="true"><use href="assets/icons.svg#copy"/></svg></button>
-          </div>
-        </details>
+    <section class="mic" aria-labelledby="mic-title">
+      <h2 id="mic-title">The mic stays off until you hold the key</h2>
+      <div class="wave" role="img" aria-label="A flat line, then sound while the key is held, then a flat line again."></div>
+      <ul class="marks">
+        <li>Key down, mic on</li>
+        <li>Key up, mic off within 1.5 seconds</li>
+      </ul>
+
+      <table>
+        <caption>Where your words are turned into text</caption>
+        <thead><tr><td></td><th scope="col">In the cloud, by default</th><th scope="col">On your Mac</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Audio</th><td>Goes to Telnyx under your own API key</td><td>Never leaves your Mac</td></tr>
+          <tr><th scope="row">Cleanup</th><td>Rules on your Mac, plus a language model that may read text near your cursor</td><td>Rules on your Mac</td></tr>
+          <tr><th scope="row">Cost</th><td>Telnyx bills you for what you use</td><td>Free</td></tr>
+          <tr><th scope="row">Setup</th><td>Paste an API key</td><td><a href="https://github.com/a692570/bolo#configuration">Download a 466 MB model and change one setting</a></td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="history" aria-labelledby="history-title">
+      <div class="words">
+        <h2 id="history-title">Get back anything you just said</h2>
+        <p>Bolo keeps your last 100 dictations on your Mac. Copy the cleaned-up text, or the words exactly as they were heard.</p>
       </div>
+      <picture>
+        <source media="(max-width: 820px)" srcset="assets/app-phone.webp" width="580" height="644">
+        <img src="assets/app.webp" width="2080" height="1360" loading="lazy" alt="Recent dictations in Bolo’s window, newest first. Sample data.">
+      </picture>
+    </section>
+
+    <section class="install" id="install" aria-labelledby="install-title">
+      <div class="words">
+        <h2 id="install-title">Set up Bolo</h2>
+        <p class="actions"><a class="button" data-download href="https://github.com/a692570/bolo/releases/latest">Download for Mac</a></p>
+        <p class="fine">Apple silicon and Intel. This preview isn’t notarized by Apple yet. <a href="https://github.com/a692570/bolo/blob/main/TROUBLESHOOTING.md">Setup help</a></p>
+      </div>
+      <ol class="steps">
+        <li><b>Drag Bolo into Applications</b> and open it. macOS blocks the first launch, so click Open Anyway in System Settings &gt; Privacy &amp; Security.</li>
+        <li><b>Paste a Telnyx API key.</b> You can create one in the <a href="https://portal.telnyx.com/">Telnyx portal</a>.</li>
+        <li><b>Allow Microphone and Accessibility.</b> Accessibility is what lets Bolo type into other apps.</li>
+      </ol>
+      <div class="source">
+        <h3>Or build it from source</h3>
+        <p class="command"><code id="command">git clone https://github.com/a692570/bolo.git &amp;&amp; cd bolo &amp;&amp; ./install.sh</code>
+          <button type="button" id="copy">Copy</button></p>
+        <p class="fine">Needs Rust 1.88 and Python 3.9 or later, plus cmake, meson and ninja.</p>
+      </div>
+    </section>
+
+    <section class="questions" aria-labelledby="questions-title">
+      <h2 id="questions-title">Questions</h2>
+      <dl>
+        <div><dt>Can I use a different key?</dt><dd>Yes. Pick left Option, right Control, right Shift, Fn, Caps Lock or any function key.</dd></div>
+        <div><dt>How long can I talk?</dt><dd>Up to 3 minutes at a time. You can change the limit in Bolo’s settings file.</dd></div>
+        <div><dt>Does it touch my clipboard?</dt><dd>Bolo pastes your words, then puts back whatever you had copied.</dd></div>
+        <div><dt>Does Bolo keep my audio?</dt><dd>Only when a dictation fails, or when you cancel one after 10 seconds or more, so you can retry it. That audio stays on your Mac, and you can <a href="https://github.com/a692570/bolo#faq">turn this off</a>.</dd></div>
+        <div><dt>What does it cost?</dt><dd>The app is free under the MIT license. Cloud transcription is billed by Telnyx. Transcribing on your Mac costs nothing.</dd></div>
+      </dl>
+    </section>
+
+    <section class="end" aria-labelledby="end-title">
+      <p class="bolo" lang="hi" aria-hidden="true">बोलो</p>
+      <h2 id="end-title">Bolo is Hindi for “speak”</h2>
+      <p class="actions"><a class="button" data-download href="https://github.com/a692570/bolo/releases/latest">Download for Mac</a></p>
+      <div class="slot" data-slot="end"></div>
     </section>
   </main>
 
   <footer>
-    <div class="wrap">
-      <a class="brand" href="#top"><img src="assets/mark.svg" width="32" height="35" alt="">Bolo</a>
-      <a href="https://github.com/a692570/bolo/blob/main/LICENSE">MIT license</a>
-      <a href="https://github.com/a692570/bolo">GitHub <svg class="icon i-arrow-up-right" aria-hidden="true"><use href="assets/icons.svg#arrow-up-right"/></svg></a>
-      <a class="icon-button" href="#top" title="Back to top" aria-label="Back to top"><svg class="icon i-arrow-up" aria-hidden="true"><use href="assets/icons.svg#arrow-up"/></svg></a>
-    </div>
+    <a class="brand" href="#main"><img src="assets/mark.svg" width="36" height="36" alt="">Bolo</a>
+    <a href="https://github.com/a692570/bolo">GitHub</a>
+    <a href="https://github.com/a692570/bolo/releases">Release notes</a>
+    <a href="https://github.com/a692570/bolo/issues">Report a problem</a>
+    <a href="https://github.com/a692570/bolo/blob/main/LICENSE">MIT license</a>
   </footer>
-
-  <dialog id="demo" aria-labelledby="demo-title">
-    <div class="dialog-bar"><h2 id="demo-title">Try dictation</h2>
-      <button class="icon-button" data-close aria-label="Close demo" title="Close"><svg class="icon i-x" aria-hidden="true"><use href="assets/icons.svg#x"/></svg></button>
-    </div>
-    <p class="note">This demo uses your browser's speech service and simple cleanup rules. The Mac app uses Telnyx or a local model.</p>
-    <div class="demo-text"><p id="transcript" aria-live="polite">Your words will appear here.</p>
-      <button class="icon-button" data-copy="transcript" title="Copy transcript" aria-label="Copy transcript" hidden><svg class="icon i-copy" aria-hidden="true"><use href="assets/icons.svg#copy"/></svg></button>
-    </div>
-    <div class="meter" aria-hidden="true"><span class="signal"></span></div>
-    <p id="status" role="status">Ready</p>
-    <div class="actions">
-      <button id="listen" class="button primary" aria-pressed="false"><svg class="icon i-mic" aria-hidden="true"><use href="assets/icons.svg#mic"/></svg> <span>Hold to talk</span></button>
-      <button id="sample" class="button outline"><svg class="icon i-play" aria-hidden="true"><use href="assets/icons.svg#play"/></svg> <span>Run sample</span></button>
-    </div>
-  </dialog>
-  <dialog id="zoom" aria-label="App preview">
-    <button class="icon-button" data-close title="Close" aria-label="Close preview"><svg class="icon i-x" aria-hidden="true"><use href="assets/icons.svg#x"/></svg></button>
-    <img alt="">
-  </dialog>
-  <div id="notice" role="status"></div>
 </body>
 </html>

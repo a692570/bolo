@@ -121,11 +121,12 @@ state; pressing it again usually works.
 
 ## Where everything lives
 
-- Logs: `/tmp/bolo.log` (also visible from About Bolo)
+- Logs: `/tmp/bolo.log` (or Settings > Speed and errors > Open the log)
 - Settings and keys: `~/.bolo/env` (edit via the dashboard, not by hand)
-- Last ten transcripts: `~/.bolo/transcripts.json` (clear from the menu bar)
+- Last 100 transcripts: `~/.bolo/transcripts.json` (clear with Recent dictations >
+  Clear recent dictations in the menu bar)
 - Audio of failed and cancelled dictations: `~/.bolo/failed-audio` (retry or
   delete in Dictations; Bolo keeps at most 20 recordings and 1 GB, and removes
   anything older than 7 days at launch and whenever it keeps a new one)
-- Learned corrections: `~/.bolo/learned_vocabulary.json` (manage via Learned Words)
-- Cleanup prompt overrides: `~/.bolo/cleanup_prompts.json` (manage via Cleanup prompts)
+- Learned corrections: `~/.bolo/learned_vocabulary.json` (manage on the Words page)
+- Cleanup prompt overrides: `~/.bolo/cleanup_prompts.json` (manage on the Styles page)

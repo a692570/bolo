@@ -241,7 +241,7 @@ That creates `~/.bolo/qwen-venv` (Python >= 3.10, pinned qwen3-asr-mlx 0.3.0) an
 
 ### Learned words and the copy-transcript popup
 
-Bolo saves corrections you make within 30 seconds of dictation. It reads the text before the caret once a second and learns when you stop typing, or when you send the message and the field goes blank. Apps that never report their text cannot be learned from. Open **Learned Words** from the menu bar to review them. A first edit appears as **Suggested**. Click **Approve** or make the same correction a second time to activate it across apps. Click **Remove** to forget a suggestion or stop an active correction. Changes take effect on your next dictation. The dashboard counts active corrections and suggestions separately.
+Bolo saves corrections you make within 30 seconds of dictation. It reads the text before the caret once a second and learns when you stop typing, or when you send the message and the field goes blank. Apps that never report their text cannot be learned from. Open **Words** in the Bolo window to review them. After a first edit, the page asks whether to do it every time. Click **Yes, always** or make the same correction a second time to use it across apps. Click **No** to forget it, or the x beside a word to stop a correction. Changes take effect on your next dictation.
 
 A correction can span up to three words on each side, so Bolo learns joins such as "hyper frames" to "HyperFrames", splits such as "Newyork" to "New York", and name fixes. When you fix one word of a name, Bolo keeps the capitalized name words around it in the pair, so "Prakash Joshi Pages" to "Prakash Joshi Pax" never turns the everyday word "pages" into "Pax". A learned phrase only replaces whole words, and longer phrases apply before shorter ones.
 
@@ -365,7 +365,7 @@ Use **Recent dictations > Clear recent dictations** in the menu bar to delete lo
 
 To rewrite text already in another app, select the text, open the Bolo menu bar icon, and choose **Rewrite selected text**. Bolo captures the selected text through macOS Accessibility, asks what change you want, runs the same LLM backend, then pastes the replacement back into the original app.
 
-For quick grammar fixes, choose **Settings > Cleanup > Grammar (local)**, save and restart Bolo. You can also set `BOLO_LLM_CLEANUP="grammar"`. With an English language selected, Bolo fixes common verb errors before paste, such as "Did he went?" to "Did he go?" It skips grammar changes for Auto detect, recognized terminals, quoted examples and voice commands. This mode disables automatic LLM formatting and name repair. Your speech provider and explicit rewrite commands stay the same.
+For quick grammar fixes, choose **Settings > Cleanup > Grammar (local)** in the Bolo window, which applies at once. You can also set `BOLO_LLM_CLEANUP="grammar"`. With an English language selected, Bolo fixes common verb errors before paste, such as "Did he went?" to "Did he go?" It skips grammar changes for Auto detect, recognized terminals, quoted examples and voice commands. This mode disables automatic LLM formatting and name repair. Your speech provider and explicit rewrite commands stay the same.
 
 The default, `auto`, applies the same local English grammar rules before paste and skips background formatting for short, clean dictations. For longer or messy dictations, the LLM formats a copy in history after paste. A word check rejects changes beyond formatting. Devanagari dictations bypass the check for Hinglish transliteration. Set `BOLO_CLEANUP_GATE="off"` to disable the check.
 
@@ -492,7 +492,7 @@ Bolo is a free open source alternative with similar push-to-talk mechanics. Both
 
 - Where does Bolo store my dictations?
 
-Cloud dictation sends audio to your configured transcription service. Bolo stores the ten most recent transcripts in `~/.bolo/transcripts.json`.
+Cloud dictation sends audio to your configured transcription service. Bolo stores your 100 most recent transcripts in `~/.bolo/transcripts.json`.
 
 Bolo keeps the audio of a failed dictation by default, so you can retry it from Dictations. A dictation counts as failed when streaming, the offline tier and cloud batch all come back without a transcript. If a dictation is still recording or transcribing when you choose Quit Bolo, or when Check for Updates installs an update and restarts Bolo, its audio is kept too. So is a dictation of 10 seconds or longer that you cancel with Escape. Taps shorter than a second and recordings with no speech are never kept.
 
@@ -528,9 +528,9 @@ Say `Correct heard phrase to desired phrase`. Bolo stores the rule locally in `~
 
 - **Bolo does not appear in the menu bar**: Check `/tmp/bolo.log` for menu initialization errors and verify you are running the latest `target/release/bolo`.
 
-- **High latency**: Open **Diagnostics** in the dashboard and select a slow attempt. The bar splits the wait after release into hotkey detection, finishing audio, transcription, cleanup and delivery. Timing starts at the macOS key event or, if polling recovered a missed release, at the first observed key change. Delivery includes checking the focused app and waiting for the insertion helper. Background LLM cleanup updates history separately and doesn't count toward that wait.
+- **High latency**: Open **Settings > Speed and errors** in the Bolo window. Each row splits the wait after release into finishing audio, transcription, cleanup and typing. Timing starts at the macOS key event or, if polling recovered a missed release, at the first observed key change. Delivery includes checking the focused app and waiting for the insertion helper. Background LLM cleanup updates history separately and doesn't count toward that wait.
 
-Diagnostics keeps the last 10 attempts in memory, including failures and manual copies. Only successful insertions count toward the median. The timing rows contain no transcript or audio. Restarting Bolo or clearing transcript history clears the rows.
+The page keeps the last 10 attempts in memory, including failures and manual copies. Only successful insertions count toward the median. The timing rows contain no transcript or audio. Restarting Bolo or clearing transcript history clears the rows.
 
 ## License
 
