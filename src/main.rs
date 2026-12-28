@@ -28,7 +28,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -818,6 +818,9 @@ impl AppState {
 struct ActiveRecording {
     stream: Stream,
     samples: Arc<Mutex<Vec<i16>>>,
+    /// Audio that arrived while a reader held `samples`. Settle it with
+    /// [`settle_captured`] before the recording is read for good.
+    waiting: Arc<Mutex<Vec<i16>>>,
     /// Pre-ASR conditioner shared with the audio callback, when
     /// conditioning is enabled. `finish_recording` locks it once to drain
     /// the sub-frame tail before the stream drops.
@@ -864,6 +867,8 @@ impl ActiveRecording {
         if tail.is_empty() {
             return;
         }
+        // Audio that is still waiting was spoken before this tail.
+        settle_captured(&self.samples, &self.waiting);
         if let Ok(mut samples) = self.samples.lock() {
             samples.extend_from_slice(tail);
         }
@@ -2456,8 +2461,11 @@ enum UserEvent {
         entered: bool,
     },
     /// The app in front, read off the event loop. `None` when it could not
-    /// be told.
-    FrontApp(Option<FrontApp>),
+    /// be told. `asked` is the request it answers.
+    FrontApp {
+        asked: u64,
+        app: Option<FrontApp>,
+    },
     RecordingWatchdog,
     ShowOnboarding,
     ShowDashboard,
@@ -2570,9 +2578,8 @@ fn change_overlay_phase(
 fn send_window_line(window: &mut Option<AppWindow>, line: &serde_json::Value) {
     if let Some(open) = window.as_mut()
         && open.is_running().unwrap_or(true)
-        && let Err(error) = open.send_line(&line.to_string())
     {
-        warn!("window update failed: {error}");
+        open.lines.send(WindowLine::Message(line.to_string()));
     }
 }
 
@@ -3619,8 +3626,15 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                 }
                 read_front_app(&app);
             }
-            TaoEvent::UserEvent(UserEvent::FrontApp(front_app)) => {
-                if let Some(ui) = tray_ui.as_mut() {
+            TaoEvent::UserEvent(UserEvent::FrontApp {
+                asked,
+                app: front_app,
+            }) => {
+                // An answer to an older request may name the app from before
+                // the user switched. The newest one is on its way.
+                if front_app_reads().asked == asked
+                    && let Some(ui) = tray_ui.as_mut()
+                {
                     let own_pids = [&dashboard_window, &onboarding_window]
                         .into_iter()
                         .filter_map(|window| window.as_ref().map(|open| open.child.id()))
@@ -4105,9 +4119,15 @@ impl App {
                 press_bundle_id(&recording.warmup),
             )
         });
+        let waiting = recording
+            .as_ref()
+            .map(|recording| Arc::clone(&recording.waiting));
         // Dropping the capture stops the microphone, closes the streaming
         // socket's audio feed and restores quiet audio.
         drop(recording);
+        if let Some(((samples, _, _), waiting)) = captured.as_ref().zip(waiting) {
+            settle_captured(samples, &waiting);
+        }
         info!(
             "[cancel] dictation_cancelled {}",
             serde_json::json!({"stage": stage, "generation": generation})
@@ -4342,6 +4362,8 @@ impl App {
         // total-samples contract byte exact.
         recording.flush_conditioning_tail();
         drop(recording.stream);
+        // No callback comes anymore to bring in what the last one left.
+        settle_captured(&recording.samples, &recording.waiting);
         // Release the recording's hub reference now that the callback is
         // gone: the streamed dictation upload reaches EOF only when every
         // hub sender is dropped, so leaving this Arc alive burns the
@@ -6931,6 +6953,7 @@ impl App {
         };
         let in_flight = std::mem::take(&mut state.in_flight_audio);
         let recording = state.active.as_ref().and_then(|recording| {
+            settle_captured(&recording.samples, &recording.waiting);
             let samples = recording.samples.lock().ok()?.clone();
             Some((
                 samples,
@@ -7951,7 +7974,10 @@ impl App {
         if removed {
             save_prompt_bindings(&prompt_bindings_path(&self.home), &bindings)?;
             *stored = bindings;
-            info!("[style] {bundle_id} is automatic");
+            info!(
+                "[style] {bundle_id}{} is automatic",
+                if bundle_id.is_empty() { app_name } else { "" }
+            );
         }
         drop(stored);
         Ok(removed)
@@ -8305,12 +8331,14 @@ fn start_recording(
     // Both the audio callback and finish_recording's tail flush need the
     // conditioner; the recording keeps the clone the flush locks.
     let recording_conditioner = conditioner.as_ref().map(Arc::clone);
+    let waiting = Arc::new(Mutex::new(Vec::new()));
     let stream = match supported.sample_format() {
         SampleFormat::I16 => build_stream::<i16>(
             &device,
             &config,
             channels,
             Arc::clone(&samples),
+            Arc::clone(&waiting),
             Arc::clone(hub),
             conditioner,
         )?,
@@ -8319,6 +8347,7 @@ fn start_recording(
             &config,
             channels,
             Arc::clone(&samples),
+            Arc::clone(&waiting),
             Arc::clone(hub),
             conditioner,
         )?,
@@ -8327,6 +8356,7 @@ fn start_recording(
             &config,
             channels,
             Arc::clone(&samples),
+            Arc::clone(&waiting),
             Arc::clone(hub),
             conditioner,
         )?,
@@ -8354,6 +8384,7 @@ fn start_recording(
     Ok(ActiveRecording {
         stream,
         samples,
+        waiting,
         conditioner: recording_conditioner,
         hub: Some(Arc::clone(hub)),
         started_at: Instant::now(),
@@ -9298,29 +9329,67 @@ const BOLO_BUNDLE_ID: &str = "com.a692570.bolo";
 /// Bundle id of the interpreter that runs Bolo's windows.
 const PYTHON_BUNDLE_ID: &str = "org.python.python";
 
-/// True while the app in front is being read, so pointer events do not pile
-/// up reads.
-static FRONT_APP_READING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// One reader at a time looks up the app in front. A request that comes in
+/// while it is busy makes it look again, because its answer may name the app
+/// from before the user switched.
+#[derive(Default)]
+struct FrontAppReads {
+    asked: u64,
+    reading: bool,
+}
+
+impl FrontAppReads {
+    /// Ask for a read. True when the caller has to start the reader.
+    const fn ask(&mut self) -> bool {
+        self.asked += 1;
+        !std::mem::replace(&mut self.reading, true)
+    }
+
+    /// Whether an answer to request `asked` is current. If so the reader is
+    /// done, otherwise it has to look again.
+    const fn finish(&mut self, asked: u64) -> bool {
+        let current = self.asked == asked;
+        self.reading = !current;
+        current
+    }
+}
+
+static FRONT_APP_READS: Mutex<FrontAppReads> = Mutex::new(FrontAppReads {
+    asked: 0,
+    reading: false,
+});
+
+fn front_app_reads() -> MutexGuard<'static, FrontAppReads> {
+    FRONT_APP_READS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Read which app is in front, off the event loop: it asks another process.
 fn read_front_app(app: &Arc<App>) {
-    use std::sync::atomic::Ordering;
-
-    if FRONT_APP_READING.swap(true, Ordering::SeqCst) {
+    if !front_app_reads().ask() {
         return;
     }
     let reader = Arc::clone(app);
     let spawned = std::thread::Builder::new()
         .name(String::from("bolo-front-app"))
         .spawn(move || {
-            let front_app = read_accessibility_context(&reader.config.root_dir)
-                .and_then(|context| front_app_from(&context));
-            FRONT_APP_READING.store(false, Ordering::SeqCst);
-            reader.send_user_event(UserEvent::FrontApp(front_app));
+            loop {
+                let asked = front_app_reads().asked;
+                let front_app = read_accessibility_context(&reader.config.root_dir)
+                    .and_then(|context| front_app_from(&context));
+                if front_app_reads().finish(asked) {
+                    reader.send_user_event(UserEvent::FrontApp {
+                        asked,
+                        app: front_app,
+                    });
+                    return;
+                }
+            }
         });
     if let Err(error) = spawned {
         warn!("front app read failed to start: {error}");
-        FRONT_APP_READING.store(false, Ordering::SeqCst);
+        front_app_reads().reading = false;
     }
 }
 
@@ -10175,10 +10244,95 @@ fn fetch_latest_release() -> Result<Option<UpdateNotice>, String> {
     Ok(None)
 }
 
+/// Lines on their way to a window, written by a thread of their own. A pipe
+/// holds far less than 100 long dictations, so writing from the event loop
+/// would stop the menu, the pill and the recording limit until the window
+/// has read them all.
+struct WindowLines {
+    shared: Arc<(Mutex<WindowQueue>, Condvar)>,
+}
+
+#[derive(Default)]
+struct WindowQueue {
+    lines: VecDeque<WindowLine>,
+    closed: bool,
+}
+
+enum WindowLine {
+    /// Everything the window shows. Only the newest one matters.
+    Facts(String),
+    /// Any other message. All of these arrive, in order.
+    Message(String),
+}
+
+impl WindowLines {
+    fn start(mut pipe: impl Write + Send + 'static) -> Result<Self, AppError> {
+        let shared = Arc::new((Mutex::new(WindowQueue::default()), Condvar::new()));
+        let queue = Arc::clone(&shared);
+        let _writer = std::thread::Builder::new()
+            .name(String::from("bolo-window-writer"))
+            .spawn(move || {
+                while let Some(line) = Self::next(&queue) {
+                    let (WindowLine::Facts(line) | WindowLine::Message(line)) = line;
+                    if let Err(error) = writeln!(pipe, "{line}").and_then(|()| pipe.flush()) {
+                        warn!("window update failed: {error}");
+                        Self::lock(&queue).closed = true;
+                        return;
+                    }
+                }
+            })?;
+        Ok(Self { shared })
+    }
+
+    fn lock(shared: &(Mutex<WindowQueue>, Condvar)) -> MutexGuard<'_, WindowQueue> {
+        shared
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The next line to write, or `None` once closed and empty.
+    fn next(shared: &(Mutex<WindowQueue>, Condvar)) -> Option<WindowLine> {
+        shared
+            .1
+            .wait_while(Self::lock(shared), |queue| {
+                queue.lines.is_empty() && !queue.closed
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lines
+            .pop_front()
+    }
+
+    /// Queue a line. Never waits for the window.
+    fn send(&self, line: WindowLine) {
+        let mut queue = Self::lock(&self.shared);
+        if queue.closed {
+            return;
+        }
+        if matches!(line, WindowLine::Facts(_)) {
+            queue
+                .lines
+                .retain(|waiting| matches!(waiting, WindowLine::Message(_)));
+        }
+        queue.lines.push_back(line);
+        drop(queue);
+        self.shared.1.notify_one();
+    }
+}
+
+impl Drop for WindowLines {
+    /// The writer finishes what is queued and closes the pipe, which is how
+    /// the window learns to exit.
+    fn drop(&mut self) {
+        Self::lock(&self.shared).closed = true;
+        self.shared.1.notify_one();
+    }
+}
+
 /// A spawned `app_window.py` helper process.
 struct AppWindow {
     child: Child,
-    stdin: ChildStdin,
+    lines: WindowLines,
     /// Reader half of the helper's stdout; the Accessibility screen asks
     /// for the runtime's real trust reading there, and the event loop
     /// answers on stdin. Drained by a reader thread once pumping starts.
@@ -10200,12 +10354,6 @@ impl AppWindow {
             .try_wait()
             .map(|status| status.is_none())
             .map_err(AppError::Io)
-    }
-
-    fn send_line(&mut self, line: &str) -> Result<(), AppError> {
-        writeln!(self.stdin, "{line}")?;
-        self.stdin.flush()?;
-        Ok(())
     }
 
     /// Start the stdout reader thread. The helper writes one JSON request
@@ -10403,7 +10551,11 @@ enum DashboardAction {
         name: String,
         profile: CleanupProfile,
     },
-    UnbindApp(String),
+    /// Take back a picked style. An old pick may have only a name.
+    UnbindApp {
+        bundle_id: String,
+        name: String,
+    },
     DownloadModel(OfflineModel),
     FixAccessibility,
     CheckUpdates,
@@ -10454,6 +10606,17 @@ impl DashboardRequestLine {
         Ok(Some(text).filter(|text| !text.is_empty()))
     }
 
+    /// Text the window sends back exactly as Bolo listed it, to name a saved
+    /// row. It is only compared, so a long or multi-line one is fine.
+    fn listed_text(&self, name: &str) -> Result<&str, String> {
+        match self.fields.get(name) {
+            None | Some(serde_json::Value::Null) => Ok(""),
+            Some(value) => value
+                .as_str()
+                .ok_or_else(|| String::from("That value is not text.")),
+        }
+    }
+
     fn bundle_id(&self) -> Result<String, String> {
         self.text("bundle_id")?
             .filter(|id| app_styles::is_bundle_id(id))
@@ -10467,11 +10630,11 @@ impl DashboardRequestLine {
             .text("kind")?
             .and_then(TaughtKind::parse)
             .ok_or_else(|| String::from("Unknown kind of word."))?;
-        let heard = self.text("heard")?.unwrap_or_default();
-        let write = self.text("write")?.unwrap_or_default();
+        let heard = self.listed_text("heard")?;
+        let write = self.listed_text("write")?;
         // A phrase fix may paste nothing; every other row has a word.
-        if (kind != TaughtKind::Term && heard.is_empty())
-            || (kind != TaughtKind::Replacement && write.is_empty())
+        if (kind != TaughtKind::Term && heard.trim().is_empty())
+            || (kind != TaughtKind::Replacement && write.trim().is_empty())
         {
             return Err(String::from("Unknown word."));
         }
@@ -10569,7 +10732,17 @@ fn typed_dashboard_action(
                 profile,
             })
         }
-        "unbind_app" => request.bundle_id().map(DashboardAction::UnbindApp),
+        "unbind_app" => {
+            let bundle_id = request.listed_text("bundle_id")?.trim();
+            let name = request.listed_text("name")?.trim();
+            if bundle_id.is_empty() && name.is_empty() {
+                return Err(String::from("Unknown app."));
+            }
+            Ok(DashboardAction::UnbindApp {
+                bundle_id: bundle_id.to_owned(),
+                name: name.to_owned(),
+            })
+        }
         "download_model" => match request.text("model")? {
             Some("english") => Ok(DashboardAction::DownloadModel(OfflineModel::English)),
             Some("multilingual") => Ok(DashboardAction::DownloadModel(OfflineModel::Multilingual)),
@@ -10915,9 +11088,9 @@ fn open_dashboard_window(app: &App, window_slot: &mut Option<AppWindow>) {
             return;
         };
         let activation = serde_json::json!({"type": "dashboard_activate"});
-        if let Err(error) = window.send_line(&activation.to_string()) {
-            warn!("dashboard activation failed: {error}");
-        }
+        window
+            .lines
+            .send(WindowLine::Message(activation.to_string()));
         return;
     }
     drop(window_slot.take());
@@ -10966,11 +11139,7 @@ fn refresh_dashboard_window(app: &App, window_slot: &mut Option<AppWindow>) {
     };
     if window.is_running().unwrap_or(true) {
         match dashboard_update_payload(app) {
-            Ok(update) => {
-                if let Err(error) = window.send_line(&update) {
-                    warn!("dashboard update failed: {error}");
-                }
-            }
+            Ok(update) => window.lines.send(WindowLine::Facts(update)),
             Err(error) => warn!("dashboard update payload failed: {error}"),
         }
     }
@@ -11031,10 +11200,10 @@ fn handle_dashboard_action(app: &Arc<App>, action: DashboardAction) -> serde_jso
             app.bind_app(&bundle_id, &name, profile).map(|()| true),
             ["Saved.", ""],
         ),
-        DashboardAction::UnbindApp(bundle_id) => saved_reply(
+        DashboardAction::UnbindApp { bundle_id, name } => saved_reply(
             app,
             "styles",
-            app.unbind_app(&bundle_id, ""),
+            app.unbind_app(&bundle_id, &name),
             ["Removed.", "That app already uses its automatic style."],
         ),
         DashboardAction::DownloadModel(model) => {
@@ -11227,13 +11396,13 @@ fn spawn_app_window(root_dir: &Path, payload: &str) -> Result<AppWindow, AppErro
         .stdout
         .take()
         .ok_or_else(|| AppError::MenuBar(String::from("app window stdout unavailable")))?;
-    let mut window = AppWindow {
+    let lines = WindowLines::start(stdin)?;
+    lines.send(WindowLine::Message(payload.to_owned()));
+    Ok(AppWindow {
         child,
-        stdin,
+        lines,
         stdout_reader: Some(stdout),
-    };
-    window.send_line(payload)?;
-    Ok(window)
+    })
 }
 
 /// Onboarding payload for the progressive wizard. The helper owns screen
@@ -11426,11 +11595,10 @@ fn open_onboarding_window(
         .map_or(Ok(false), AppWindow::is_running)
         .unwrap_or(false);
     if already_running {
-        if activate
-            && let Some(window) = window_slot.as_mut()
-            && let Err(error) = window.send_line(&onboarding_activate_line(unix_time_ms()))
-        {
-            warn!("onboarding activate request failed: {error}");
+        if activate && let Some(window) = window_slot.as_mut() {
+            window.lines.send(WindowLine::Message(
+                onboarding_activate_line(unix_time_ms()),
+            ));
         }
         return;
     }
@@ -11479,11 +11647,8 @@ fn answer_window_request(app: &App, window_slot: &mut Option<AppWindow>, request
         AccessibilityTrust::Trusted
     );
     let reply = onboarding_trust_reply(trusted);
-    if let Err(error) = window.send_line(&reply.to_string()) {
-        warn!("window trust reply failed: {error}");
-    } else {
-        info!("answered onboarding trust request (trusted={trusted})");
-    }
+    window.lines.send(WindowLine::Message(reply.to_string()));
+    info!("answered onboarding trust request (trusted={trusted})");
 }
 
 /// The onboarding `trust_reply` line. `restart_needed` stays in the
@@ -11537,10 +11702,7 @@ fn mark_onboarding_try_it_complete(
         "insert_trusted": insert_trusted,
         "detail": onboarding_try_it_done_detail(),
     });
-    if let Err(error) = window.send_line(&update.to_string()) {
-        warn!("onboarding try-it update failed: {error}");
-        return;
-    }
+    window.lines.send(WindowLine::Message(update.to_string()));
     info!("onboarding try-it step complete");
 }
 
@@ -11678,6 +11840,7 @@ fn build_stream<T>(
     config: &StreamConfig,
     channels: usize,
     samples: Arc<Mutex<Vec<i16>>>,
+    waiting: Arc<Mutex<Vec<i16>>>,
     hub: Arc<AudioHub>,
     conditioner: Option<Arc<Mutex<AudioConditioner>>>,
 ) -> Result<Stream, AppError>
@@ -11698,8 +11861,6 @@ where
     // Reused conditioned-output buffer: grows once to callback size, then
     // every push reuses the capacity instead of re-allocating.
     let mut staged: Vec<i16> = Vec::new();
-    // Samples that arrived while a reader held the master buffer.
-    let mut waiting: Vec<i16> = Vec::new();
     device
         .build_input_stream(
             config,
@@ -11736,7 +11897,7 @@ where
                         // stream never drops samples.
                         None => &mono,
                     };
-                store_captured(&samples, &mut waiting, processed);
+                store_captured(&samples, &waiting, processed);
                 hub.on_audio(processed);
             },
             |error| {
@@ -11747,15 +11908,25 @@ where
         .map_err(|error| AppError::AudioStream(error.to_string()))
 }
 
-/// Add captured samples to the master buffer without ever blocking the audio
-/// callback. Samples that meet a busy lock wait in `waiting` and go in, in
-/// order, with the next callback, so a reader can never cost the user audio.
-fn store_captured(samples: &Mutex<Vec<i16>>, waiting: &mut Vec<i16>, processed: &[i16]) {
+/// Add captured samples to the master buffer without waiting for a reader of
+/// it. Samples that meet a busy buffer go to `waiting` and are added, in
+/// order, with the next callback or by [`settle_captured`] when none comes.
+fn store_captured(samples: &Mutex<Vec<i16>>, waiting: &Mutex<Vec<i16>>, processed: &[i16]) {
+    let Ok(mut waiting) = waiting.lock() else {
+        return;
+    };
     if let Ok(mut guard) = samples.try_lock() {
-        guard.append(waiting);
+        guard.append(&mut waiting);
         guard.extend_from_slice(processed);
     } else {
         waiting.extend_from_slice(processed);
+    }
+}
+
+/// Add what is still waiting to the master buffer, once its reader is done.
+fn settle_captured(samples: &Mutex<Vec<i16>>, waiting: &Mutex<Vec<i16>>) {
+    if let (Ok(mut samples), Ok(mut waiting)) = (samples.lock(), waiting.lock()) {
+        samples.append(&mut waiting);
     }
 }
 
@@ -17820,50 +17991,51 @@ mod tests {
         CleanupPromptCache, CleanupPromptEntry, CleanupPromptFile, Config, CorrectionOutcome,
         DASHBOARD_TEXT_LIMIT, DIAGNOSTICS_LIMIT, DashboardAction, DictationCommandKind,
         DictationWarmup, EMPTY_RETRY_MIN_DURATION_MS, EchoVerdict, EscapeHotkey, FrontApp,
-        HotkeyAction, HotkeyHelper, InsertMethod, LANGUAGES, LEARNING_UNREADABLE_LINE,
-        LaunchRequestAction, LearnedPair, LearnedVocabulary, LiveSettings, LocalSttMode,
-        LocalWhisperHandle, LockMeta, MENU_CLEAR_HISTORY, MENU_COPY_LAST, MENU_LANGUAGE,
-        MENU_MICROPHONE, MENU_OPEN, MENU_QUIT, MENU_RECENT, MENU_REWRITE, MENU_STYLE,
-        MENU_STYLE_AUTOMATIC, MENU_UPDATES, MicrophoneDescriptor, MicrophoneSelection,
-        ONBOARDING_MARKER_VERSION, OfflineModel, OnboardingStatus, OverlayPhase, PYTHON_BUNDLE_ID,
-        PauseGate, PreparedText, PromptBinding, RECENT_MENU_LIMIT, RecordingCommand,
-        RecordingEvent, RecordingFsm, STREAMING_DRAIN_MIN, STREAMING_SAMPLE_RATE,
+        FrontAppReads, HotkeyAction, HotkeyHelper, InsertMethod, LANGUAGES,
+        LEARNING_UNREADABLE_LINE, LaunchRequestAction, LearnedPair, LearnedVocabulary,
+        LiveSettings, LocalSttMode, LocalWhisperHandle, LockMeta, MENU_CLEAR_HISTORY,
+        MENU_COPY_LAST, MENU_LANGUAGE, MENU_MICROPHONE, MENU_OPEN, MENU_QUIT, MENU_RECENT,
+        MENU_REWRITE, MENU_STYLE, MENU_STYLE_AUTOMATIC, MENU_UPDATES, MicrophoneDescriptor,
+        MicrophoneSelection, ONBOARDING_MARKER_VERSION, OfflineModel, OnboardingStatus,
+        OverlayPhase, PYTHON_BUNDLE_ID, PauseGate, PreparedText, PromptBinding, RECENT_MENU_LIMIT,
+        RecordingCommand, RecordingEvent, RecordingFsm, STREAMING_DRAIN_MIN, STREAMING_SAMPLE_RATE,
         STT_RETRY_SAMPLE_RATE, STYLES, SettingsChange, StreamingConnectionState, StreamingProvider,
         StreamingRecording, StreamingTranscript, SttFallback, SttResult, TRANSCRIPT_HISTORY_LIMIT,
         TaughtKind, TaughtWord, TextReplacement, TranscriptHistoryEntry, UpdateNotice,
-        UpdateOutcome, UsageCounters, WizardSpec, accessibility_fix_detail, aligned_span_score,
-        app_context, apply_text_replacements, apply_vocabulary_corrections_with_matches, arbitrate,
-        batch_retry_plan, batch_transcript_after_echo, build_cleanup_user_content,
-        build_rewrite_user_content, build_stt_prompt, canonicalize_known_terms,
-        change_overlay_phase, chunk_samples_for, cleanup_decision, cleanup_max_tokens,
-        cleanup_profile, cleanup_prompt, cleanup_prompt_overrides, cleanup_prompts_path,
-        consume_open_dashboard_request_at, contains_word_verbatim, content_words,
-        dashboard_accessibility_state, dashboard_action_scope, dashboard_cleanup_mode,
-        dashboard_payload, dashboard_provider_label, derive_word_correction,
-        downsample_wav_16k_mono, edit_distance, edit_learning_text_diverged, empty_retry_engages,
-        empty_transcript_error, enforce_learned_vocabulary_cap, escape_hotkey_line,
-        fallback_reason_after_trust_recheck, final_refine_choice,
-        final_streaming_result_is_ready_elapsed, finalize_accessibility_context,
-        format_transcript_style, front_app_from, front_app_style, handle_dashboard_action,
-        handle_launch_request_for_state, handshake_with_deadline, insert_fallback_reason,
-        is_blocklisted_correction, is_bolo_window, is_known_no_speech_transcript,
-        is_supported_hotkey, learning_spec, load_cleanup_prompt_file, load_learned_vocabulary,
-        load_usage_counters_at, load_vocabulary_usage, load_vocabulary_with_learned,
-        long_pause_duration, mark_stream_died_mid_session, megabytes, menu_title,
-        microphone_labels, non_empty_transcript, normalize_microphone_value,
-        offline_preview_enabled, onboarding_activate_line, onboarding_status_at,
-        onboarding_trust_reply, overlay_accepts_preview, override_or_builtin_prompt_from,
-        parse_accessibility_trust, parse_command, parse_daemon_context_reply,
-        parse_daemon_paste_outcome, parse_daemon_paste_reply, parse_daemon_select_reply,
-        parse_daemon_trust_reply, parse_daemon_type_reply, parse_dashboard_request_line,
-        parse_insert_method, parse_latest_release, parse_popup_copy_text, parse_release_version,
+        UpdateOutcome, UsageCounters, WindowLine, WindowLines, WizardSpec,
+        accessibility_fix_detail, aligned_span_score, app_context, apply_text_replacements,
+        apply_vocabulary_corrections_with_matches, arbitrate, batch_retry_plan,
+        batch_transcript_after_echo, build_cleanup_user_content, build_rewrite_user_content,
+        build_stt_prompt, canonicalize_known_terms, change_overlay_phase, chunk_samples_for,
+        cleanup_decision, cleanup_max_tokens, cleanup_profile, cleanup_prompt,
+        cleanup_prompt_overrides, cleanup_prompts_path, consume_open_dashboard_request_at,
+        contains_word_verbatim, content_words, dashboard_accessibility_state,
+        dashboard_action_scope, dashboard_cleanup_mode, dashboard_payload,
+        dashboard_provider_label, derive_word_correction, downsample_wav_16k_mono, edit_distance,
+        edit_learning_text_diverged, empty_retry_engages, empty_transcript_error,
+        enforce_learned_vocabulary_cap, escape_hotkey_line, fallback_reason_after_trust_recheck,
+        final_refine_choice, final_streaming_result_is_ready_elapsed,
+        finalize_accessibility_context, format_transcript_style, front_app_from, front_app_style,
+        handle_dashboard_action, handle_launch_request_for_state, handshake_with_deadline,
+        insert_fallback_reason, is_blocklisted_correction, is_bolo_window,
+        is_known_no_speech_transcript, is_supported_hotkey, learning_spec,
+        load_cleanup_prompt_file, load_learned_vocabulary, load_usage_counters_at,
+        load_vocabulary_usage, load_vocabulary_with_learned, long_pause_duration,
+        mark_stream_died_mid_session, megabytes, menu_title, microphone_labels,
+        non_empty_transcript, normalize_microphone_value, offline_preview_enabled,
+        onboarding_activate_line, onboarding_status_at, onboarding_trust_reply,
+        overlay_accepts_preview, override_or_builtin_prompt_from, parse_accessibility_trust,
+        parse_command, parse_daemon_context_reply, parse_daemon_paste_outcome,
+        parse_daemon_paste_reply, parse_daemon_select_reply, parse_daemon_trust_reply,
+        parse_daemon_type_reply, parse_dashboard_request_line, parse_insert_method,
+        parse_latest_release, parse_popup_copy_text, parse_release_version,
         parse_replacements_json, parse_stt_fallbacks, parse_u64_env_value, parse_update_outcome,
         paste_intact_in_context, preview_text_is_new, preview_trailing_window,
         preview_trailing_window_samples, prompts_spec, read_vocabulary_file,
         read_vocabulary_usage_file, recent_menu_labels, record_learned_correction, reload_is_busy,
         remove_bolo_env_value_at, remove_fillers, request_accessibility_daemon,
         resolve_microphone_selection, retry_failed_primary, sanitize_transcript_history,
-        save_usage_counters_at, set_streaming_connection, set_streaming_error,
+        save_usage_counters_at, set_streaming_connection, set_streaming_error, settle_captured,
         should_exit_for_key_reload, speech_stats, stable_streaming_best_is_ready_elapsed,
         store_captured, streaming_batch_fallback_reason, streaming_connection,
         streaming_preview_tail, streaming_provider_from_config, streaming_status_label,
@@ -22404,10 +22576,6 @@ mod tests {
                 },
             ),
             (
-                json!({"action": "unbind_app", "bundle_id": "com.apple.mail"}),
-                DashboardAction::UnbindApp(String::from("com.apple.mail")),
-            ),
-            (
                 json!({"action": "download_model", "model": "english"}),
                 DashboardAction::DownloadModel(OfflineModel::English),
             ),
@@ -22660,7 +22828,10 @@ mod tests {
         let unbind = || {
             handle_dashboard_action(
                 &app,
-                DashboardAction::UnbindApp(String::from("com.apple.mail")),
+                DashboardAction::UnbindApp {
+                    bundle_id: String::from("com.apple.mail"),
+                    name: String::new(),
+                },
             )
         };
         assert_eq!(unbind()["ok"], true);
@@ -22670,6 +22841,95 @@ mod tests {
         );
         assert_eq!(unbind()["ok"], false);
         drop(fs::remove_dir_all(&app.home));
+    }
+
+    #[test]
+    fn a_slow_window_never_holds_up_its_sender() -> Result<(), AppError> {
+        /// A pipe that takes nothing until the gate opens.
+        struct Slow {
+            gate: mpsc::Receiver<()>,
+            taken: mpsc::Sender<String>,
+        }
+        impl std::io::Write for Slow {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let _opened = self.gate.recv();
+                let _sent = self.taken.send(String::from_utf8_lossy(bytes).into_owned());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (gate, closed) = mpsc::channel();
+        let (taken, got) = mpsc::channel();
+        let lines = WindowLines::start(Slow {
+            gate: closed,
+            taken,
+        })?;
+        // Nothing is read yet, and none of these wait for it.
+        lines.send(WindowLine::Message(String::from("first")));
+        lines.send(WindowLine::Facts(String::from("old facts")));
+        lines.send(WindowLine::Message(String::from("reply")));
+        lines.send(WindowLine::Facts(String::from("new facts")));
+        lines.send(WindowLine::Message(String::from("phase")));
+        // Closing still delivers what is queued, then ends the pipe.
+        drop(lines);
+        drop(gate);
+        assert_eq!(
+            got.iter().collect::<String>(),
+            "first\nreply\nnew facts\nphase\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_slow_look_at_the_front_app_is_repeated_when_asked_again() {
+        let mut reads = FrontAppReads::default();
+        assert!(reads.ask(), "the first request starts the reader");
+        let slow = reads.asked;
+        assert!(!reads.ask(), "one reader at a time");
+        assert!(
+            !reads.finish(slow),
+            "an answer from before the switch is not used"
+        );
+        let newest = reads.asked;
+        assert!(reads.finish(newest));
+        assert!(reads.ask(), "the next request starts a new reader");
+    }
+
+    #[test]
+    fn everything_the_window_lists_can_be_named_back() {
+        use serde_json::json;
+
+        let long = format!("Best regards,\n{}", "Sam ".repeat(80));
+        for (heard, write) in [
+            ("my sign off", long.as_str()),
+            (long.as_str(), "x"),
+            ("um", ""),
+        ] {
+            assert_eq!(
+                dashboard_request(&json!({
+                    "action": "remove_word", "kind": "replacement", "heard": heard, "write": write
+                })),
+                Ok(DashboardAction::RemoveWord(TaughtWord {
+                    kind: TaughtKind::Replacement,
+                    heard: heard.to_owned(),
+                    write: write.to_owned(),
+                }))
+            );
+        }
+        for (bundle_id, name) in [("com.apple.mail", ""), ("", "Old App")] {
+            assert_eq!(
+                dashboard_request(&json!({
+                    "action": "unbind_app", "bundle_id": bundle_id, "name": name
+                })),
+                Ok(DashboardAction::UnbindApp {
+                    bundle_id: bundle_id.to_owned(),
+                    name: name.to_owned(),
+                })
+            );
+        }
+        assert!(dashboard_request(&json!({"action": "unbind_app", "name": " "})).is_err());
     }
 
     #[test]
@@ -22822,20 +23082,27 @@ mod tests {
     #[test]
     fn reading_the_level_never_costs_audio() {
         let samples = Mutex::new(vec![1, 2]);
-        let mut waiting = Vec::new();
+        let waiting = Mutex::new(Vec::new());
         {
             // The level reader holds the lock while two callbacks arrive.
             let _reader = samples.lock();
-            store_captured(&samples, &mut waiting, &[3, 4]);
-            store_captured(&samples, &mut waiting, &[5]);
+            store_captured(&samples, &waiting, &[3, 4]);
+            store_captured(&samples, &waiting, &[5]);
         }
-        assert_eq!(waiting, [3, 4, 5]);
-        store_captured(&samples, &mut waiting, &[6]);
-        assert!(waiting.is_empty());
+        assert!(waiting.lock().is_ok_and(|waiting| *waiting == [3, 4, 5]));
+        store_captured(&samples, &waiting, &[6]);
+        assert!(waiting.lock().is_ok_and(|waiting| waiting.is_empty()));
+        {
+            // This one meets a reader too, and the stream stops after it.
+            let _reader = samples.lock();
+            store_captured(&samples, &waiting, &[7]);
+        }
+        settle_captured(&samples, &waiting);
+        settle_captured(&samples, &waiting);
         assert!(
             samples
                 .lock()
-                .is_ok_and(|stored| *stored == [1, 2, 3, 4, 5, 6])
+                .is_ok_and(|stored| *stored == [1, 2, 3, 4, 5, 6, 7])
         );
     }
 

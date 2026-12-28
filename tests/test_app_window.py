@@ -1504,6 +1504,28 @@ def test_runtime_input_waits_for_a_complete_line_without_blocking():
         assert app_window.parse_update(runtime_input.read_line()) == {"text": "caf\u00e9"}
 
 
+def test_a_long_history_is_read_in_a_few_ticks():
+    """100 long dictations are about half a megabyte in one line."""
+    import threading
+    import time
+
+    ours, theirs = os.pipe()
+    line = b"x" * 530000 + b"\n"
+
+    def write():
+        with os.fdopen(theirs, "wb") as pipe:
+            pipe.write(line)
+
+    with os.fdopen(ours, "rb") as parent:
+        runtime_input = app_window.RuntimeInput(parent)
+        threading.Thread(target=write, daemon=True).start()
+        got, ticks = None, 0
+        while got is None and ticks < 100:
+            time.sleep(0.01)
+            got, ticks = runtime_input.read_line(), ticks + 1
+    assert len(got) == len(line) and ticks <= 15
+
+
 def test_timer_invalidated_when_run_raises(monkeypatch):
     """The finally invalidates the timer even if run() raises."""
     pytest.importorskip("AppKit")

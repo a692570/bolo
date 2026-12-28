@@ -230,7 +230,8 @@ def test_build_action_checks_every_value():
     assert build("remove_word", kind="other", heard="", write="JSON") is None
     assert build("bind_app", bundle_id="com.apple.mail", name="Mail", profile="email")
     assert build("bind_app", bundle_id="com.apple.mail", name="Mail", profile="poem") is None
-    assert build("unbind_app", bundle_id="../etc") is None
+    assert build("unbind_app") is None and build("unbind_app", bundle_id=" ", name="") is None
+    assert build("unbind_app", name="Old App")["name"] == "Old App"
     assert build("download_model", model="english") and build("download_model", model="x") is None
     assert build("open_log") and build("open_log", path="/etc/passwd") is None
     assert build("erase_disk") is None
@@ -503,6 +504,20 @@ def test_add_and_remove_words():
                                "kind": "alias", "heard": "jason", "write": "JSON"}
 
 
+def test_every_listed_word_can_be_removed():
+    signature = "Best regards,\n" + "Sam " * 80
+    taught = [{"kind": "replacement", "heard": "my sign off", "write": signature},
+              {"kind": "replacement", "heard": "um", "write": ""}]
+    view = open_view("words", taught=taught)
+    assert len(view.parts["removes"]) == 2
+    for index, word in enumerate(taught):
+        view.parts["removes"][index].performClick_(None)
+        assert view.sent.pop() == dict(word, type="dashboard_action", action="remove_word")
+    # A row that cannot be sent says so.
+    view.remove_word({"taught": {"kind": "alias", "heard": "", "write": "x"}})
+    assert view.sent == [] and "Bolo couldn\u2019t remove that. Try again." in texts(view.content)
+
+
 def test_update_does_not_touch_a_half_typed_word():
     view = open_view("words")
     view.parts["write"].setStringValue_("Teln")
@@ -583,6 +598,45 @@ def test_style_apps_can_be_added_and_removed(tmp_path):
     assert view.sent == [] and "Bolo can\u2019t use that app." in texts(view.content)
 
 
+def test_an_old_pick_with_only_a_name_is_shown_and_can_be_removed(tmp_path):
+    view = open_view("styles", prompts=prompts_payload(tmp_path, apps=[
+        {"id": "", "name": "Old App"}, {"id": "", "name": ""}]))
+    view.show_style("email")
+    assert "Old App" in texts(view.content) and list(view.parts["unbind"]) == ["Old App"]
+    view.parts["unbind"]["Old App"].performClick_(None)
+    assert view.sent.pop() == {"type": "dashboard_action", "action": "unbind_app",
+                               "name": "Old App"}
+
+
+def test_instructions_stay_below_the_apps(tmp_path):
+    def prompts(count):
+        return prompts_payload(tmp_path, apps=[
+            {"id": "com.example.a{0}".format(n), "name": "Some long app {0}".format(n)}
+            for n in range(count)])
+
+    def gap(view):
+        apps, title = view.parts["apps"].frame(), view.parts["prompt_title"].frame()
+        box = view.parts["prompt"].bolo_box.frame()
+        assert box.origin.y == title.origin.y + 29
+        footer = view.parts["style_footer"].frame()
+        assert box.origin.y + box.size.height < footer.origin.y
+        return title.origin.y - (apps.origin.y + apps.size.height)
+
+    view = open_view("styles", prompts=prompts(1))
+    view.show_style("email")
+    top = view.parts["prompt_title"].frame().origin.y
+    assert gap(view) == 28
+    view.parts["prompt"].setString_("Half a sent")
+    view.apply_update(fixture_dashboard(prompts=prompts(8)))
+    assert gap(view) == 28 and view.parts["prompt_title"].frame().origin.y > top
+    assert str(view.parts["prompt"].string()) == "Half a sent"
+    # A wider window needs fewer rows.
+    narrow = view.parts["prompt_title"].frame().origin.y
+    view.window.setContentSize_((2000, 800))
+    view.resized()
+    assert gap(view) == 28 and view.parts["prompt_title"].frame().origin.y < narrow
+
+
 def test_settings_save_one_field_at_a_time():
     view = open_view("settings")
     view.change("cleanup_mode", "grammar")
@@ -645,7 +699,50 @@ def test_an_update_never_wipes_a_key_being_pasted():
     assert str(view.parts["key_field"].stringValue()) == "half"
 
 
+def test_an_update_never_wipes_the_first_key():
+    view = open_view("settings", key_present=False)
+    field = view.parts["key_field"]
+    view.window.makeFirstResponder_(field)
+    field.currentEditor().insertText_replacementRange_("half", (0, 0))
+    assert view.key_draft == "half"
+    view.apply_update(fixture_dashboard(key_present=False))
+    assert view.parts["key_field"] is field and str(field.stringValue()) == "half"
+    # An answer to another setting still shows, and typing goes on.
+    field.currentEditor().setSelectedRange_((2, 0))
+    view.apply_reply({"type": "dashboard_action_reply", "scope": "settings", "ok": False,
+                      "message": "Not saved.", "dashboard": fixture_dashboard(key_present=False)})
+    field = view.parts["key_field"]
+    assert "Not saved." in texts(view.content) and str(field.stringValue()) == "half"
+    assert field.currentEditor().selectedRange().location == 2
+
+
+def test_a_key_that_cannot_be_saved_says_so(monkeypatch):
+    class Now:
+        def __init__(self, target, daemon):
+            self.start = target
+
+    def full(*_):
+        raise OSError(28, "No space left on device")
+
+    view = open_view("settings", key_present=False)
+    monkeypatch.setattr("threading.Thread", Now)
+    monkeypatch.setattr(view, "on_main", lambda call: call())
+    monkeypatch.setitem(app_window.PROVIDER_KEY_FETCHERS, "telnyx", lambda key: 200)
+    monkeypatch.setattr(app_window.bolo_env, "write_env_value", full)
+    view.parts["key_field"].setStringValue_("KEY1")
+    view.save_key()
+    assert str(view.parts["key_save"].title()) == "Save" and view.parts["key_save"].isEnabled()
+    assert any("couldn\u2019t save it (No space left on device)" in line
+               for line in texts(view.content))
+    assert view.sent == [] and str(view.parts["key_field"].stringValue()) == "KEY1"
+
+
 def test_settings_offer_the_missing_permission():
+    broken = open_view("settings", accessibility_state="unavailable")
+    assert str(broken.parts["allow"].title()) == "Fix Accessibility"
+    assert not any(line.lower().endswith("allowed") for line in texts(broken.content))
+    click(broken, "allow")
+    assert broken.sent == [{"type": "dashboard_action", "action": "fix_accessibility"}]
     view = open_view("settings", accessibility_state="warn")
     click(view, "allow")
     assert view.sent == [{"type": "dashboard_action", "action": "fix_accessibility"}]

@@ -133,6 +133,28 @@ def test_key_is_checked_before_setup_moves_on(open_setup, monkeypatch):
     assert "Step 2 of 5" in texts(ui["content"])
 
 
+def test_a_key_that_cannot_be_saved_says_so(open_setup, monkeypatch):
+    class Now:
+        def __init__(self, target, daemon):
+            self.start = target
+
+    def refused(*_):
+        raise PermissionError(13, "Permission denied")
+
+    ui = open_setup(KEY)
+    view = ui["setup"]
+    before = title(ui)
+    monkeypatch.setattr(setup_window.threading, "Thread", Now)
+    monkeypatch.setattr(view, "on_main", lambda call: call())
+    monkeypatch.setitem(app_window.PROVIDER_KEY_FETCHERS, "telnyx", lambda key: 200)
+    monkeypatch.setattr(app_window.bolo_env, "write_env_value", refused)
+    view.parts["key"].setStringValue_("KEY1")
+    view.parts["primary"].performClick_(None)
+    assert view.screen == KEY and not view.checking and title(ui) == before
+    assert any("couldn\u2019t save it (Permission denied)" in line for line in texts(ui["content"]))
+    assert str(view.parts["key"].stringValue()) == "KEY1"
+
+
 def test_key_step_links_to_the_portal():
     assert app_window.WIZARD_PROVIDERS == ("telnyx",)
     assert app_window.WIZARD_PROVIDER_LINKS["telnyx"] == "https://portal.telnyx.com/"

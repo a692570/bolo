@@ -36,6 +36,7 @@ const KNOWN_APPS: [(&str, &str); 13] = [
 /// One app listed under a style.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub(crate) struct StyleApp {
+    /// Empty for an old pick that was saved with only an app name.
     pub(crate) id: String,
     pub(crate) name: String,
     /// True for an app Bolo matches by itself; absent for the user's own.
@@ -57,8 +58,7 @@ pub(crate) const fn style_label(profile: CleanupProfile) -> &'static str {
 pub(crate) fn apps_for(profile: CleanupProfile, bindings: &[PromptBinding]) -> Vec<StyleApp> {
     let picked = bindings
         .iter()
-        // A pick without a bundle id cannot be named back to the runtime.
-        .filter(|binding| binding.profile == profile && !binding.bundle_id.trim().is_empty())
+        .filter(|binding| binding.profile == profile)
         .map(|binding| StyleApp {
             id: binding.bundle_id.trim().to_owned(),
             name: readable_name(binding),
@@ -102,7 +102,8 @@ pub(crate) fn app_context(bundle_id: &str, name: &str) -> AccessibilityContext {
 }
 
 /// Take away the user's pick for an app, including an old pick that names it
-/// only by app name. Returns whether there was one.
+/// only by app name. `bundle_id` is empty to take away just that one. Returns
+/// whether there was one.
 pub(crate) fn remove_binding(
     bindings: &mut Vec<PromptBinding>,
     bundle_id: &str,
@@ -111,7 +112,8 @@ pub(crate) fn remove_binding(
     let before = bindings.len();
     let mut names = vec![app_name.trim().to_owned()];
     bindings.retain(|binding| {
-        let matches = binding.bundle_id.trim().eq_ignore_ascii_case(bundle_id);
+        let matches =
+            !bundle_id.is_empty() && binding.bundle_id.trim().eq_ignore_ascii_case(bundle_id);
         if matches {
             names.push(binding.app_name.trim().to_owned());
         }
@@ -185,7 +187,7 @@ mod tests {
         let bindings = [
             binding("com.apple.mail", "", CleanupProfile::Chat),
             binding("com.example.desk", "Desk", CleanupProfile::Chat),
-            // Named only by app name: it cannot be sent back, so no row.
+            // An old pick that names only the app still applies, so it shows.
             binding("", "Old App", CleanupProfile::Chat),
         ];
         let chat = apps_for(CleanupProfile::Chat, &bindings);
@@ -195,7 +197,11 @@ mod tests {
             "a pick without a name gets the known one"
         );
         assert_eq!(chat[1].name, "Desk");
-        assert!(chat[2..].iter().all(|app| app.builtin));
+        assert_eq!(
+            (chat[2].id.as_str(), chat[2].name.as_str()),
+            ("", "Old App")
+        );
+        assert!(chat[3..].iter().all(|app| app.builtin));
         assert!(
             apps_for(CleanupProfile::Email, &bindings)
                 .iter()
@@ -214,6 +220,18 @@ mod tests {
         assert_eq!(bindings.len(), 1);
         assert_eq!(bindings[0].app_name, "Desk");
         assert!(!remove_binding(&mut bindings, "com.apple.mail", ""));
+    }
+
+    #[test]
+    fn an_old_pick_by_name_can_be_taken_away_alone() {
+        let mut bindings = vec![
+            binding("", "Old App", CleanupProfile::Chat),
+            binding("", "Other App", CleanupProfile::Chat),
+            binding("com.example.desk", "Desk", CleanupProfile::Chat),
+        ];
+        assert!(remove_binding(&mut bindings, "", "Old App"));
+        let left: Vec<&str> = bindings.iter().map(|one| one.app_name.as_str()).collect();
+        assert_eq!(left, ["Other App", "Desk"]);
     }
 
     #[test]

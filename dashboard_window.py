@@ -124,9 +124,9 @@ def validate_dashboard(value):
         ],
     }
     out["taught"] = [
-        {"kind": item["kind"], "heard": _text(item, "heard"), "write": item["write"]}
+        {"kind": item["kind"], "heard": _text(item, "heard"), "write": _text(item, "write")}
         for item in _dicts(value.get("taught"))
-        if item.get("kind") in WORD_KINDS and _text(item, "write")
+        if _listed_word(item.get("kind"), _text(item, "heard"), _text(item, "write"))
     ]
     prompts = value.get("prompts") if isinstance(value.get("prompts"), dict) else {}
     out["prompts"] = {
@@ -136,9 +136,10 @@ def validate_dashboard(value):
         "profiles": [
             {"key": item["key"], "label": _text(item, "label") or item["key"].title(),
              "builtin": _text(item, "builtin"), "override": _text(item, "override") or None,
-             "apps": [{"id": app["id"], "name": _text(app, "name") or app["id"],
+             "apps": [{"id": _text(app, "id"), "name": _text(app, "name") or app["id"],
                        "builtin": app.get("builtin") is True}
-                      for app in _dicts(item.get("apps")) if _text(app, "id")]}
+                      for app in _dicts(item.get("apps"))
+                      if _text(app, "id") or _text(app, "name")]}
             for item in _dicts(prompts.get("profiles")) if item.get("key") in STYLE_KEYS
         ],
     }
@@ -256,6 +257,14 @@ def _word(value, empty=False):
     return value
 
 
+def _listed_word(kind, heard, write):
+    """Whether a row Bolo listed can be named back to it. A saved fix may be
+    long, span lines or write nothing; it still has to be removable."""
+    if kind not in WORD_KINDS or not isinstance(heard, str) or not isinstance(write, str):
+        return False
+    return bool((kind == "term" or heard.strip()) and (kind == "replacement" or write.strip()))
+
+
 def build_action(action, **values):
     """One request object, or None when a value is not one Bolo accepts."""
     request = {"type": "dashboard_action", "action": action}
@@ -274,18 +283,22 @@ def build_action(action, **values):
         }
         if not values or not all(k in checks and checks[k](v) for k, v in values.items()):
             return None
-    elif action in ("add_word", "remove_word"):
+    elif action == "remove_word":
+        if not _listed_word(values.get("kind"), values.get("heard"), values.get("write")):
+            return None
+    elif action == "add_word":
         write, heard = _word(values.get("write")), _word(values.get("heard") or "", empty=True)
         if write is None or heard is None:
             return None
         values = dict(values, write=write, heard=heard)
-        if action == "remove_word" and values.get("kind") not in WORD_KINDS:
-            return None
-    elif action in ("bind_app", "unbind_app"):
+    elif action == "bind_app":
         if not BUNDLE_ID.match(values.get("bundle_id") or ""):
             return None
-        if action == "bind_app" and (values.get("profile") not in STYLE_KEYS
-                                     or not _word(values.get("name"))):
+        if values.get("profile") not in STYLE_KEYS or not _word(values.get("name")):
+            return None
+    elif action == "unbind_app":
+        # An old pick may have only a name.
+        if not _text(values, "bundle_id").strip() and not _text(values, "name").strip():
             return None
     elif action == "download_model":
         if values.get("model") not in MODEL_TITLES:
@@ -592,7 +605,7 @@ class Dashboard:
         elif self.page == "styles":
             self._style_apps()
             self._style_footer()
-        elif self.page == "settings" and (self.replacing_key or self.capturing):
+        elif self.page == "settings" and (self.key_in_use() or self.capturing):
             pass
         else:
             self.render_page()
@@ -617,9 +630,18 @@ class Dashboard:
         self.note(scope, None if silent else message, ok)
         if isinstance(reply.get("dashboard"), dict):
             self.apply_update(reply["dashboard"])
-        elif not (self.replacing_key or self.capturing):
+        elif not (self.key_in_use() or self.capturing):
+            self.render_page()
+        if scope == self.page == "settings" and self.key_in_use() and not self.capturing:
+            # The update above left the page alone; the answer still shows.
             self.render_page()
         return True
+
+    def key_in_use(self):
+        """Whether the API key field holds something a rebuild could disturb."""
+        view = self.parts.get("key_field") if self.page == "settings" else None
+        return self.replacing_key or self.checking_key or (
+            view is not None and (bool(view.stringValue()) or view.currentEditor() is not None))
 
     def set_phase(self, phase):
         live = phase in LIVE_PHASES
@@ -692,11 +714,21 @@ class Dashboard:
 
     def render_page(self):
         body = self.parts["body"]
+        editor = self.parts["key_field"].currentEditor() if "key_field" in self.parts else None
+        caret = editor.selectedRange() if editor is not None else None
         self.ui.clear(body)
         for name in list(self.parts):
             if name not in ("side", "body", "nav", "hold", "keycap"):
                 del self.parts[name]
         getattr(self, "_page_" + self.page)(body)
+        if caret is not None and "key_field" in self.parts:
+            # The person was typing a key: put the cursor back.
+            view = self.parts["key_field"]
+            self.window.makeFirstResponder_(view)
+            length = len(str(view.stringValue()))
+            start = min(caret.location, length)
+            if view.currentEditor() is not None:
+                view.currentEditor().setSelectedRange_((start, min(caret.length, length - start)))
 
     def _heading(self, body, title):
         self.ui.label(body, self.ui.styled(
@@ -1011,6 +1043,8 @@ class Dashboard:
                 box.setFrame_(self.ui.NSMakeRect(x, 119, width, 38))
             self.parts["add"].setFrameOrigin_((40 + 2 * (width + 14), 119))
             self._word_table()
+        elif self.page == "styles":
+            self._style_apps()
 
     def add_word(self, sender=None):
         for name in ("heard", "write"):
@@ -1087,7 +1121,7 @@ class Dashboard:
             self.parts["removes"].append(ui.button(
                 table, "", look, (40 + width - 34, top + 6, 34, 34),
                 lambda _, row=row: self.remove_word(row), pin=ui.PIN_RIGHT,
-                label="Remove {0}".format(row["write"])))
+                label="Remove {0}".format(row["write"] or row["heard"])))
             top += 46
         table.setFrameSize_((size.width, max(top + 20, size.height - y)))
 
@@ -1095,7 +1129,9 @@ class Dashboard:
         import app_window
 
         if "taught" in row:
-            self.send("remove_word", **row["taught"])
+            if not self.send("remove_word", **row["taught"]):
+                self.note("words", "Bolo couldn\u2019t remove that. Try again.", False)
+                self._word_table()
             return
         pair = row["pair"]
         done, error = app_window.update_learned_pair(
@@ -1142,9 +1178,10 @@ class Dashboard:
         self.parts["apps"] = ui.box(body, (40, 193, size.width - 80, 34), pin=ui.WIDTH_SIZABLE)
         used = self._style_apps()
         top = 193 + used + 28
-        ui.label(body, ui.styled("Instructions for the cleanup model",
-                                 ui.system_font(15, ui.SEMIBOLD), colors["ink"]),
-                 40, top, 400, wrap=False)
+        self.parts["prompt_title"] = ui.label(body, ui.styled("Instructions for the cleanup model",
+                                                              ui.system_font(15, ui.SEMIBOLD),
+                                                              colors["ink"]),
+                                              40, top, 400, wrap=False)
         view = ui.editor(body, colors, (40, top + 29, size.width - 80, size.height - top - 29 - 78),
                          "Instructions for the cleanup model", line_height=23.2,
                          on_change=self.style_typed, pin=ui.WIDTH_SIZABLE | ui.HEIGHT_SIZABLE)
@@ -1172,22 +1209,24 @@ class Dashboard:
         width = holder.bounds().size.width
         x, y = 0.0, 0.0
         chips = [("Every other app", None)] if self.style == "default" else []
-        chips += [(app["name"], None if app["builtin"] else app["id"]) for app in profile["apps"]
+        chips += [(app["name"], None if app["builtin"] else app) for app in profile["apps"]
                   if not app["builtin"] or self.installed(app["id"])]
         self.parts["unbind"] = {}
-        for title, bundle in chips:
+        for title, app in chips:
             string = ui.styled(title, ui.system_font(14), colors["ink"])
-            chip_width = ui.text_size(string)[0] + 26 + (20 if bundle else 0)
+            chip_width = ui.text_size(string)[0] + 26 + (20 if app else 0)
             if x and x + chip_width > width:
                 x, y = 0.0, y + 42
             chip = ui.box(holder, (x, y, chip_width, 34), colors["chip"], radius=9)
             ui.label(chip, string, 13, 8, chip_width, wrap=False)
-            if bundle:
+            if app:
+                # An old pick may have only a name.
+                named = {"bundle_id": app["id"]} if app["id"] else {"name": app["name"]}
                 look = ui.make_look(icon=ui.symbol("xmark", 9.5, colors["soft"], ui.SEMIBOLD),
                                     gap=0.0, radius=8.0)
-                self.parts["unbind"][bundle] = ui.button(
+                self.parts["unbind"][app["id"] or app["name"]] = ui.button(
                     chip, "", look, (chip_width - 30, 2, 30, 30),
-                    lambda _, bundle=bundle: self.send("unbind_app", bundle_id=bundle),
+                    lambda _, named=named: self.send("unbind_app", **named),
                     label="Stop using this style in {0}".format(title))
             x += chip_width + 8
         if x and x + 110 > width:
@@ -1195,7 +1234,19 @@ class Dashboard:
         self.parts["add_app"] = ui.link(holder, "Add an app", colors, x + (10 if x else 0), y,
                                         self.add_app)
         holder.setFrameSize_((width, y + 34))
+        self._place_prompt(y + 34)
         return y + 34
+
+    def _place_prompt(self, used):
+        """Keep the instructions below the chips when those take another row."""
+        if "prompt" not in self.parts:
+            return
+        top = 193 + used + 28
+        title, box = self.parts["prompt_title"], self.parts["prompt"].bolo_box
+        title.setFrameOrigin_((title.frame().origin.x, top))
+        size = self.parts["body"].bounds().size
+        box.setFrame_(self.ui.NSMakeRect(40, top + 29, size.width - 80,
+                                         size.height - top - 29 - 78))
 
     @staticmethod
     def installed(bundle_id):
@@ -1367,7 +1418,7 @@ class Dashboard:
             save.setEnabled_(not self.checking_key)
             view = ui.field(body, colors, (right - 84 - 12 - 270, y + 11, 270, 36),
                             "Paste your key", "Telnyx API key", secure=True,
-                            on_enter=self.save_key, pin=ui.PIN_RIGHT, size=13.5)
+                            on_change=self.key_typed, on_enter=self.save_key, pin=ui.PIN_RIGHT, size=13.5)
             view.setStringValue_(self.key_draft)
             self.parts.update(key_field=view, key_save=save)
             if self.replacing_key:
@@ -1463,13 +1514,15 @@ class Dashboard:
     def _permissions(self, body, y, right):
         ui, colors = self.ui, self.colors
         microphone = True if self.preview else self.microphone_allowed()
-        accessibility = self.data["accessibility_state"] != "warn"
+        accessibility = self.data["accessibility_state"] == "ok"
         if accessibility and microphone is not False:
-            both = microphone and self.data["accessibility_state"] == "ok"
-            self._status(body, "Both allowed" if both else "Allowed", y, right)
+            self._status(body, "Both allowed" if microphone else "Allowed", y, right)
             return
         if not accessibility:
-            title, call = "Allow Accessibility", lambda _: self.send("fix_accessibility")
+            # "unavailable" means the check itself fails; the same request repairs it.
+            title = ("Allow" if self.data["accessibility_state"] == "warn" else "Fix") \
+                + " Accessibility"
+            call = lambda _: self.send("fix_accessibility")
         else:
             title, call = "Allow the microphone", self.open_microphone_settings
         look = ui.key_look(colors)
@@ -1530,6 +1583,9 @@ class Dashboard:
             self.change("hotkey", hotkey)
             self._sidebar()
         self.render_page()
+
+    def key_typed(self, text):
+        self.key_draft = text
 
     def toggle_key(self, sender=None):
         self.replacing_key = not self.replacing_key

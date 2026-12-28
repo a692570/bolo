@@ -549,9 +549,17 @@ def validate_and_save_key(
         )
     verdict = classify_key_response(status)
     if verdict == "valid":
-        bolo_env.write_env_value(
-            env_path, WIZARD_PROVIDER_ENV_NAMES[provider], key
-        )
+        try:
+            bolo_env.write_env_value(
+                env_path, WIZARD_PROVIDER_ENV_NAMES[provider], key
+            )
+        except (OSError, ValueError) as error:
+            reason = getattr(error, "strerror", None) or type(error).__name__
+            print("[app-window] key not saved: {0}".format(reason), file=sys.stderr, flush=True)
+            return (
+                "error",
+                "The key works, but Bolo couldn\u2019t save it ({0}). Try again.".format(reason),
+            )
         # The model is NOT pinned here on purpose: the shipped default lives
         # in the Rust config loader, so future default changes reach new and
         # existing installs instead of being frozen by an env pin written at
@@ -586,18 +594,19 @@ class RuntimeInput:
         self.buffer = b""
 
     def read_line(self, *, wait=False):
-        """Return a line, an empty string on EOF, or None when still waiting."""
+        """Return a line, an empty string on EOF, or None when still waiting.
+
+        Takes everything that is there: a long history is many pipe loads.
+        """
         fd = self.stream.fileno()
         while b"\n" not in self.buffer and (
             wait or select.select([fd], [], [], 0)[0]
         ):
-            chunk = os.read(fd, 8192)
+            chunk = os.read(fd, 65536)
             if not chunk:
                 line, self.buffer = self.buffer, b""
                 return line.decode("utf-8")
             self.buffer += chunk
-            if not wait:
-                break
         line, newline, remaining = self.buffer.partition(b"\n")
         if newline:
             self.buffer = remaining

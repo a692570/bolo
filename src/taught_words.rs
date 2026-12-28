@@ -124,7 +124,10 @@ pub(crate) fn add_alias(home: &Path, heard: &str, term: &str) -> Result<bool, Ap
     {
         return Ok(false);
     }
-    values.retain_mut(|value| !(has_alias(value, heard) && drop_alias(value, heard)));
+    // The word it stood for stays, with or without other misheard words.
+    for value in values.iter_mut().filter(|value| has_alias(value, heard)) {
+        let _none_left = drop_alias(value, heard);
+    }
     if let Some(value) = values.iter_mut().find(|value| has_term(value, term)) {
         let written = vocabulary_value_term(value).unwrap_or_else(|| term.to_owned());
         let mut aliases = aliases_of(value, &written);
@@ -158,6 +161,8 @@ pub(crate) fn remove(home: &Path, word: &TaughtWord) -> Result<bool, AppError> {
             return true;
         }
         removed = true;
+        // The window lists such an entry only by its misheard words, so
+        // removing the last row removes the entry.
         !drop_alias(value, &word.heard)
     });
     if removed {
@@ -219,8 +224,7 @@ fn aliases_of(value: &serde_json::Value, term: &str) -> Vec<String> {
         .collect()
 }
 
-/// Take one misheard word out of an entry. Returns true when none is left,
-/// which means the entry goes too: it was only ever listed by those words.
+/// Take one misheard word out of an entry. Returns true when none is left.
 fn drop_alias(value: &mut serde_json::Value, alias: &str) -> bool {
     let Some(term) = vocabulary_value_term(value) else {
         return false;
@@ -292,9 +296,15 @@ mod tests {
         assert!(add_alias(&home, "shunade", "Sinead")?);
         assert!(!add_alias(&home, "Shunade", "Sinead")?);
         assert_eq!(list(&home), [word(TaughtKind::Alias, "shunade", "Sinead")]);
-        // The same sound now means someone else.
+        // The same sound now means someone else. The first name stays known.
         assert!(add_alias(&home, "shunade", "Shunit")?);
-        assert_eq!(list(&home), [word(TaughtKind::Alias, "shunade", "Shunit")]);
+        assert_eq!(
+            list(&home),
+            [
+                word(TaughtKind::Term, "", "Sinead"),
+                word(TaughtKind::Alias, "shunade", "Shunit"),
+            ]
+        );
         fs::remove_dir_all(&home)?;
         Ok(())
     }

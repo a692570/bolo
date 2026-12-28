@@ -409,6 +409,12 @@ class BoloSecureField(AppKit.NSSecureTextField):
             _typing(self, True)
         return accepted
 
+    def textDidChange_(self, note):
+        AppKit.NSSecureTextField.textDidChange_(self, note)
+        call = getattr(self, "on_change", None)
+        if call is not None:
+            call(str(self.stringValue()))
+
     def textDidEndEditing_(self, note):
         _typing(self, False)
         AppKit.NSSecureTextField.textDidEndEditing_(self, note)
