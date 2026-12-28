@@ -23877,6 +23877,14 @@ mod tests {
             OverlayPhase::Dictating,
             Some("half a sentence"),
         )?;
+        let heard = root.join("heard");
+        let times_heard = |count| {
+            eventually(|| {
+                fs::read_to_string(&heard)
+                    .is_ok_and(|lines| lines.matches("half a sentence").count() == count)
+            })
+        };
+        assert!(times_heard(1));
         let frozen = pill_id(overlay.as_ref());
         super::replace_stuck_overlay(&mut overlay, &root);
         assert_eq!(pill_id(overlay.as_ref()), frozen, "it gets time to answer");
@@ -23891,12 +23899,7 @@ mod tests {
         }
         super::replace_stuck_overlay(&mut overlay, &root);
         assert_ne!(pill_id(overlay.as_ref()), frozen);
-        let heard = root.join("heard");
-        assert!(
-            eventually(|| fs::read_to_string(&heard)
-                .is_ok_and(|lines| lines.matches("half a sentence").count() == 2)),
-            "the new pill was not told what to show"
-        );
+        assert!(times_heard(2), "the new pill was not told what to show");
         super::close_native_overlay(&mut overlay);
         fs::remove_dir_all(root)?;
         Ok(())
