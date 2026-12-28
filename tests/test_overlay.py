@@ -52,9 +52,9 @@ def test_parse_message_keeps_only_usable_fields():
     assert parse(b'{"level": 0.25}') == {"level": 0.25}
     assert parse('{"level": 7}') == {"level": 1.0}
     assert parse('{"phase": "dictating", "text": 5}') == {"phase": "dictating", "text": ""}
-    assert parse('{"hide": true, "answer": true}') == {"hide": True, "answer": True}
+    assert parse('{"hide": true}') == {"hide": True}
     for bad in ("", "nope", "[]", '{"level": true}', '{"level": "loud"}', '{"level": NaN}',
-                '{"phase": 3}', '{"hide": 1}', '{"hide": false}', '{"answer": "yes"}'):
+                '{"phase": 3}', '{"hide": 1}', '{"hide": false}'):
         assert parse(bad) == {}
 
 
@@ -259,31 +259,31 @@ class FakePill:
                 "render": lambda phase, text: log.append((phase, text))}
 
     def host(self):
-        return overlay.PillHost(lambda: self.log.append(("answer",)), self.open)
+        return overlay.PillHost(lambda count: self.log.append(("answer", count)), self.open)
 
 
 def test_each_dictation_gets_a_new_window_in_the_same_process():
     pill = FakePill()
     host = pill.host()
-    show = {"phase": "dictating", "text": "", "answer": True}
-    hide = {"hide": True, "answer": True}
+    show = {"phase": "dictating", "text": ""}
+    hide = {"hide": True}
     host.handle([show], 0.0)
-    assert pill.log == [("open", 1), ("dictating", ""), ("front", 1), ("answer",)]
+    assert pill.log == [("open", 1), ("dictating", ""), ("front", 1), ("answer", 1)]
     host.handle([{"phase": "thinking", "text": "x"}], 1.0)
-    assert pill.log[4:] == [("thinking", "x")]
+    assert pill.log[4:] == [("thinking", "x"), ("answer", 1)]
     host.handle([hide], 2.0)
     host.handle([show], 3.0)
-    assert pill.log[5:] == [("close", 1), ("answer",), ("open", 2), ("dictating", ""),
-                            ("front", 2), ("answer",)]
+    assert pill.log[6:] == [("close", 1), ("answer", 1), ("open", 2), ("dictating", ""),
+                            ("front", 2), ("answer", 1)]
 
 
 def test_messages_that_arrive_together_keep_their_order():
-    show = {"phase": "dictating", "text": "", "answer": True}
-    hide = {"hide": True, "answer": True}
+    show = {"phase": "dictating", "text": ""}
+    hide = {"hide": True}
     # A dictation that ended before the pill could open never flashes.
     pill = FakePill()
     pill.host().handle([show, hide], 0.0)
-    assert pill.log == [("answer",), ("answer",)]
+    assert pill.log == [("answer", 2)]
     # A new dictation right behind the old one opens its own window.
     pill = FakePill()
     host = pill.host()
@@ -291,7 +291,7 @@ def test_messages_that_arrive_together_keep_their_order():
     before = len(pill.log)
     host.handle([hide, show], 1.0)
     assert pill.log[before:] == [("close", 1), ("open", 2), ("dictating", ""), ("front", 2),
-                                 ("answer",), ("answer",)]
+                                 ("answer", 2)]
 
 
 def test_bars_start_flat_and_a_silent_runtime_hides_the_pill():
@@ -328,7 +328,7 @@ def test_overlay_process_answers_and_stays_until_its_parent_leaves():
                                stdout=subprocess.PIPE, text=True)
     try:
         for message in ({"phase": "dictating", "text": ""}, {"hide": True}) * 2:
-            process.stdin.write(json.dumps(dict(message, answer=True)) + "\n")
+            process.stdin.write(json.dumps(message) + "\n")
             process.stdin.flush()
             assert process.stdout.readline() == "ok\n"
         assert process.poll() is None

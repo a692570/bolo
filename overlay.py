@@ -12,11 +12,11 @@ AppKit takes far longer than showing the pill. Each dictation gets a new
 window, so the pill opens on the display and Space in use at that moment.
 
 Protocol: one JSON object per stdin line. {"phase", "text"} shows a state,
-{"level": 0 to 1} moves the bars and {"hide": true} puts the pill away. A
-message with "answer": true gets one line on stdout once it is done, so the
-runtime can replace a pill that is stuck. The pill also hides after
-STALL_TIMEOUT seconds without a message, and the process ends when stdin
-closes, so a dead runtime leaves nothing behind.
+{"level": 0 to 1} moves the bars and {"hide": true} puts the pill away. Every
+line gets one line back on stdout once it is done, so the runtime can replace
+a pill that is stuck. The pill also hides after STALL_TIMEOUT seconds without
+a message, and the process ends when stdin closes, so a dead runtime leaves
+nothing behind.
 """
 
 import json
@@ -383,10 +383,9 @@ class PillHost:
 
     def handle(self, messages, now):
         """Apply messages in order; only the newest state is drawn."""
-        state, answers = None, 0
+        state = None
         for message in messages:
             self.heard_at = now
-            answers += message.get("answer", False)
             if "level" in message:
                 self.target = message["level"]
             if "phase" in message:
@@ -396,8 +395,8 @@ class PillHost:
                 self.hide()
         if state is not None:
             self.show(state["phase"], state.get("text", ""))
-        for _ in range(answers):
-            self.answer()
+        if messages:
+            self.answer(len(messages))
 
     def show(self, phase, text):
         opening = self.ui is None
@@ -430,9 +429,9 @@ class PillHost:
             pill.setNeedsDisplay_(True)
 
 
-def answer():
+def answer(count):
     try:
-        os.write(1, b"ok\n")
+        os.write(1, b"ok\n" * count)
     except OSError:
         pass
 
@@ -503,9 +502,8 @@ def parse_message(line):
     if isinstance(value.get("phase"), str):
         out["phase"] = value["phase"]
         out["text"] = value.get("text") if isinstance(value.get("text"), str) else ""
-    for flag in ("hide", "answer"):
-        if value.get(flag) is True:
-            out[flag] = True
+    if value.get("hide") is True:
+        out["hide"] = True
     return out
 
 
