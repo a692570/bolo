@@ -82,12 +82,14 @@ const MIN_RECORDING: Duration = Duration::from_millis(300);
 /// A press at least this long was meant as a dictation. A quicker one counts
 /// only when it holds enough speech, and ends quietly when it does not.
 const DELIBERATE_PRESS: Duration = Duration::from_secs(1);
-/// Speech a quick press must hold to be transcribed. Accidental presses
-/// measured 120 and 220 ms (2026-12-23); "yes", "no", "okay", "hi", "done",
-/// "sure" and "stop" from three system voices, scaled to the quietest tenth
-/// of real dictations, measured 240 ms and up in every frame alignment
-/// (2026-12-28).
-const QUICK_PRESS_MIN_SPEECH: Duration = Duration::from_millis(240);
+/// Speech a quick press must hold to be transcribed. Of two accidental presses
+/// on record, one filled six 20 ms frames and one eleven (2026-12-23). "Yes",
+/// "no", "okay", "hi", "done", "sure" and "stop" from three system voices all
+/// pass at the level of the quietest twentieth of real dictations (2026-12-28).
+const QUICK_PRESS_MIN_SPEECH: Duration = Duration::from_millis(220);
+/// Frame width for that measurement. Half of `SPEECH_FRAME_MS`, so a quiet word
+/// loses little where it starts and ends partway through a frame.
+const QUICK_PRESS_FRAME_MS: usize = 10;
 const RECORDING_WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_RECORDING_SECONDS: u64 = 180;
 const SPEECH_RMS_THRESHOLD: f32 = 0.006;
@@ -1612,16 +1614,21 @@ fn is_empty_stt_answer(answer: &Result<String, AppError>) -> bool {
 /// Whether a press shorter than `DELIBERATE_PRESS` still holds a spoken word.
 ///
 /// A sound that starts or ends partway through a frame still fills that whole
-/// frame, which can add 20 ms. The lowest count over four frame alignments
+/// frame, which can add a frame's length. The lowest count over four frame alignments
 /// removes most of that, so the answer barely depends on when the key went down.
 fn quick_press_has_word(samples: &[i16], sample_rate: u32) -> bool {
-    let frame_len = frame_len_for(sample_rate);
+    let frame_len = (frame_len_for(sample_rate) * QUICK_PRESS_FRAME_MS / SPEECH_FRAME_MS).max(1);
     let speech_frames = (0..4)
         .filter_map(|quarter| samples.get(frame_len * quarter / 4..))
-        .map(|shifted| speech_stats(shifted, sample_rate).speech_frame_count)
+        .map(|shifted| {
+            shifted
+                .chunks_exact(frame_len)
+                .filter(|frame| frame_rms(frame) >= SPEECH_RMS_THRESHOLD)
+                .count()
+        })
         .min()
         .unwrap_or(0);
-    let speech_ms = speech_frames.saturating_mul(SPEECH_FRAME_MS);
+    let speech_ms = speech_frames.saturating_mul(QUICK_PRESS_FRAME_MS);
     speech_ms as u128 >= QUICK_PRESS_MIN_SPEECH.as_millis()
 }
 
@@ -3168,6 +3175,7 @@ fn run_hotkey_helper(
                     app.handle_press(delay.unwrap_or_default())
                 } else {
                     app.finish_active_recording(RecordingEvent::Release, observed)
+                        .map(|_finished| ())
                 };
                 if let Err(error) = result {
                     error!("{error}");
@@ -3563,17 +3571,19 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                 };
                 if stale {
                     warn!("recording watchdog: auto-releasing at the {max_seconds}s limit");
-                    if let Err(error) = app.force_release() {
-                        error!("{error}");
+                    match app.force_release() {
+                        // Off the event loop: posting a notification runs a
+                        // process, and the overlay must keep up meanwhile.
+                        Ok(true) => drop(std::thread::spawn(move || {
+                            show_notification(
+                                "Bolo",
+                                &format!("Recording stopped at the {max_seconds}-second limit."),
+                            );
+                        })),
+                        // The key came up first, so the limit stopped nothing.
+                        Ok(false) => {}
+                        Err(error) => error!("{error}"),
                     }
-                    // Off the event loop: posting a notification runs a
-                    // process, and the overlay must keep up meanwhile.
-                    drop(std::thread::spawn(move || {
-                        show_notification(
-                            "Bolo",
-                            &format!("Recording stopped at the {max_seconds}-second limit."),
-                        );
-                    }));
                 }
                 // Request a background microphone scan and update the menu
                 // from the last completed snapshot on this watchdog tick.
@@ -3812,7 +3822,7 @@ impl App {
         Ok(())
     }
 
-    fn force_release(self: &Arc<Self>) -> Result<(), AppError> {
+    fn force_release(self: &Arc<Self>) -> Result<bool, AppError> {
         self.finish_active_recording(RecordingEvent::WatchdogTimeout, None)
     }
 
@@ -3861,22 +3871,29 @@ impl App {
         self.send_user_event(UserEvent::HideOverlayAfter(CANCEL_OVERLAY_HOLD));
         // Off the hotkey reader: a long take is several megabytes to write.
         let app = Arc::clone(self);
-        let _keeper = std::thread::Builder::new()
-            .name(String::from("bolo-cancel-keep"))
-            .spawn(move || {
-                if let Some((samples, sample_rate, target_bundle_id)) = captured {
-                    if let Ok(samples) = samples.lock() {
-                        app.keep_cancelled_samples(
-                            generation,
-                            &samples,
-                            sample_rate,
-                            target_bundle_id,
-                        );
-                    }
-                } else {
-                    app.keep_cancelled_in_flight_audio(generation);
+        let keep = Arc::new(move || {
+            if let Some((samples, sample_rate, target_bundle_id)) = &captured {
+                if let Ok(samples) = samples.lock() {
+                    app.keep_cancelled_samples(
+                        generation,
+                        &samples,
+                        *sample_rate,
+                        target_bundle_id.clone(),
+                    );
                 }
-            })?;
+            } else {
+                app.keep_cancelled_in_flight_audio(generation);
+            }
+        });
+        let keeper = Arc::clone(&keep);
+        if let Err(error) = std::thread::Builder::new()
+            .name(String::from("bolo-cancel-keep"))
+            .spawn(move || keeper())
+        {
+            // The audio exists nowhere else, so a short stall beats losing it.
+            warn!("[cancel] keeper thread failed to start: {error}");
+            keep();
+        }
         Ok(())
     }
 
@@ -3968,11 +3985,13 @@ impl App {
         Ok(true)
     }
 
+    /// End the active recording and start its pipeline. False when there was
+    /// no recording left to end.
     fn finish_active_recording(
         self: &Arc<Self>,
         event: RecordingEvent,
         observed: Option<u64>,
-    ) -> Result<(), AppError> {
+    ) -> Result<bool, AppError> {
         let recording = {
             let mut state = self.lock_state()?;
             let finish = state.recording_fsm.handle(event) == RecordingCommand::FinishRecording;
@@ -3994,6 +4013,7 @@ impl App {
             taken.map(|recording| (recording, generation))
         };
         self.sync_escape_hotkey();
+        let finished = recording.is_some();
         if let Some((recording, generation)) = recording {
             let app = Arc::clone(self);
             let released_at = Instant::now();
@@ -4046,7 +4066,7 @@ impl App {
                 )));
             }
         }
-        Ok(())
+        Ok(finished)
     }
 
     #[expect(
@@ -4417,7 +4437,7 @@ impl App {
         };
         let current = read_accessibility_context(&self.config.root_dir);
         let moved = target_changed(press_context.as_ref(), current.as_ref());
-        let target_pid = current.as_ref().and_then(|context| context.focused_pid);
+        let target_pid = paste_target_pid(press_context.as_ref(), current.as_ref());
         let command = {
             let mut state = self.lock_state()?;
             // The insert gate: the state machine decides under one lock
@@ -4541,6 +4561,7 @@ impl App {
                 None => match insert_into_focused_app(
                     &self.config.root_dir,
                     &format!("{space}{}", prepared.text),
+                    !self.config.preserve_clipboard,
                 ) {
                     Ok(inserted_by) => {
                         let outcome = if stt.from_local {
@@ -4553,7 +4574,7 @@ impl App {
                             at: Instant::now(),
                             ..insert
                         });
-                        self.remember_result(&stt.text, &prepared.text, Some(&prepared))?;
+                        self.record_result(&stt.text, &prepared.text, Some(&prepared))?;
                         if let Some(learning) = self.lock_state()?.edit_learning.as_mut() {
                             learning.target_pid = target_pid;
                         }
@@ -4563,6 +4584,8 @@ impl App {
                         let run_repair = matches!(inserted_by, InsertedBy::Paste(_));
                         if let InsertedBy::Paste(Some(paste_id)) = inserted_by {
                             self.watch_paste_landed(&prepared.text, paste_id);
+                        } else {
+                            self.back_up_to_clipboard(&prepared.text);
                         }
                         if !run_repair {
                             info!("[repair] skipped reason=typed_insert");
@@ -6232,12 +6255,20 @@ impl App {
         if can_swap {
             aim_learning(&repaired);
         }
-        let swapped = can_swap
+        let selected = can_swap
             && matches!(
                 select_text_before_caret(&self.config.root_dir, pasted),
                 Ok(true)
-            )
-            && paste_text(&self.config.root_dir, &repaired).is_ok();
+            );
+        // The dictation just read from the screen may be on the clipboard for
+        // the user, unless they copied something since.
+        let keep = selected
+            && !self.config.preserve_clipboard
+            && clipboard_text().is_some_and(|text| text.trim() == pasted.trim());
+        let swap = selected
+            .then(|| paste_text_tracked(&self.config.root_dir, &repaired, keep).ok())
+            .flatten();
+        let swapped = swap.is_some();
         if can_swap && !swapped {
             aim_learning(pasted);
         }
@@ -6252,7 +6283,7 @@ impl App {
                 insert.text.clone_from(&repaired);
                 insert.at = Instant::now();
             }
-            state.last_result = Some(repaired);
+            state.last_result = Some(repaired.clone());
         }
         info!(
             "[repair] applied {}",
@@ -6265,6 +6296,9 @@ impl App {
                 "model": &model,
             })
         );
+        if keep && swap == Some(None) {
+            self.back_up_to_clipboard(&repaired);
+        }
     }
 
     fn start_deferred_cleanup(
@@ -6773,6 +6807,31 @@ impl App {
         text: &str,
         prepared: Option<&PreparedText>,
     ) -> Result<(), AppError> {
+        self.record_result(raw, text, prepared)?;
+        self.back_up_to_clipboard(text);
+        Ok(())
+    }
+
+    /// Leave a dictation on the clipboard for `BOLO_PRESERVE_CLIPBOARD=off`.
+    /// Not for a paste the daemon follows: it leaves the text there itself,
+    /// and writing sooner would hide whether the app ever read it.
+    fn back_up_to_clipboard(&self, text: &str) {
+        let text = text.trim();
+        if !self.config.preserve_clipboard
+            && !text.is_empty()
+            && let Err(error) = copy_to_clipboard(text)
+        {
+            warn!("clipboard backup failed: {error}");
+        }
+    }
+
+    /// Record a result in history and arm the watches on it.
+    fn record_result(
+        &self,
+        raw: &str,
+        text: &str,
+        prepared: Option<&PreparedText>,
+    ) -> Result<(), AppError> {
         let entry = TranscriptHistoryEntry::new(raw, text);
         if entry.text.is_empty() {
             return Ok(());
@@ -6794,16 +6853,11 @@ impl App {
             state.correction_until = Some(Instant::now() + CORRECTION_WINDOW);
             state.post_insert_watch = post_insert_watch;
             state.edit_learning = edit_learning;
-            state.history.push_front(entry.clone());
+            state.history.push_front(entry);
             state.history.truncate(TRANSCRIPT_HISTORY_LIMIT);
             state.persist_history();
         }
         self.send_user_event(UserEvent::HistoryChanged);
-        if !self.config.preserve_clipboard
-            && let Err(error) = copy_to_clipboard(&entry.text)
-        {
-            warn!("clipboard backup failed: {error}");
-        }
         Ok(())
     }
 
@@ -7058,7 +7112,7 @@ impl App {
             info!("paste-last-transcript skipped because history is empty");
             return Ok(());
         };
-        if let Some(paste_id) = paste_text_tracked(&self.config.root_dir, &text)? {
+        if let Some(paste_id) = paste_text_tracked(&self.config.root_dir, &text, false)? {
             self.watch_paste_landed(&text, paste_id);
         }
         info!("pasted last transcript");
@@ -16371,6 +16425,10 @@ fn python3_executable_path() -> String {
         .unwrap_or_else(|| python.display().to_string())
 }
 
+fn clipboard_text() -> Option<String> {
+    Clipboard::new().ok()?.get_text().ok()
+}
+
 fn copy_to_clipboard(text: &str) -> Result<(), AppError> {
     let mut clipboard = Clipboard::new().map_err(|error| AppError::Clipboard(error.to_string()))?;
     clipboard
@@ -16393,11 +16451,23 @@ fn copy_to_clipboard(text: &str) -> Result<(), AppError> {
 #[derive(Debug)]
 enum AccessDaemonRequest {
     Ping,
-    TrustCheck { prompt: bool },
-    Paste { text: String },
-    PasteResult { paste_id: u64 },
-    Type { text: String },
-    SelectBeforeCaret { text: String },
+    TrustCheck {
+        prompt: bool,
+    },
+    /// `keep` leaves the text on the clipboard instead of restoring it.
+    Paste {
+        text: String,
+        keep: bool,
+    },
+    PasteResult {
+        paste_id: u64,
+    },
+    Type {
+        text: String,
+    },
+    SelectBeforeCaret {
+        text: String,
+    },
     ReadContext,
 }
 
@@ -16422,7 +16492,9 @@ impl AccessDaemonRequest {
             Self::TrustCheck { prompt } => {
                 serde_json::json!({"type": "trust_check", "prompt": prompt}).to_string()
             }
-            Self::Paste { text } => serde_json::json!({"type": "paste", "text": text}).to_string(),
+            Self::Paste { text, keep } => {
+                serde_json::json!({"type": "paste", "text": text, "keep": keep}).to_string()
+            }
             Self::PasteResult { paste_id } => {
                 serde_json::json!({"type": "paste_result", "paste_id": paste_id}).to_string()
             }
@@ -16933,14 +17005,18 @@ const fn typing_rung_allowed(paste_error: &AppError) -> bool {
 /// attempt before the caller's manual-copy popup. A Cmd+V the target
 /// silently ignores still reports success here; `watch_paste_landed` finds
 /// out afterwards, and the explicit `type` mode avoids it.
-fn insert_into_focused_app(root_dir: &Path, text: &str) -> Result<InsertedBy, AppError> {
+fn insert_into_focused_app(
+    root_dir: &Path,
+    text: &str,
+    keep: bool,
+) -> Result<InsertedBy, AppError> {
     match insert_method() {
         InsertMethod::Type => {
             ensure_insert_trust(root_dir)?;
             type_text(text)?;
             Ok(InsertedBy::Typing)
         }
-        InsertMethod::Paste => match paste_text_tracked(root_dir, text) {
+        InsertMethod::Paste => match paste_text_tracked(root_dir, text, keep) {
             Ok(paste_id) => Ok(InsertedBy::Paste(paste_id)),
             Err(error) if typing_rung_allowed(&error) => {
                 warn!("[insert] paste failed: {error}; trying direct typing");
@@ -17026,15 +17102,19 @@ fn ensure_insert_trust(root_dir: &Path) -> Result<(), AppError> {
 }
 
 fn paste_text(root_dir: &Path, text: &str) -> Result<(), AppError> {
-    paste_text_tracked(root_dir, text).map(|_paste_id| ())
+    paste_text_tracked(root_dir, text, false).map(|_paste_id| ())
 }
 
 /// Paste `text`, returning the daemon's id for following the paste up. The
 /// fallbacks cannot tell whether a paste was read, so they return `None`.
-fn paste_text_tracked(root_dir: &Path, text: &str) -> Result<Option<u64>, AppError> {
+/// `keep` asks the daemon to leave the text on the clipboard once the paste
+/// settles. It holds the pasteboard's change count, so it never overwrites
+/// something copied since. After a `None` that is left to the caller.
+fn paste_text_tracked(root_dir: &Path, text: &str, keep: bool) -> Result<Option<u64>, AppError> {
     ensure_insert_trust(root_dir)?;
     if let Some(reply) = request_accessibility_daemon(&AccessDaemonRequest::Paste {
         text: text.to_owned(),
+        keep,
     }) && let Some(ok) = parse_daemon_paste_reply(&reply)
     {
         if ok {
@@ -17073,6 +17153,21 @@ fn target_changed(
             && press.app_name != now.app_name)
         || matches!((press.focused_pid, now.focused_pid), (Some(a), Some(b)) if a != b)
         || (now.writable == Some(false) && press.writable != Some(false))
+}
+
+/// The process a paste goes into. An app still building its accessibility
+/// tree can lose its focused element between two reads, so the press-time
+/// process stands in while the same app is in front.
+fn paste_target_pid(
+    press: Option<&AccessibilityContext>,
+    now: Option<&AccessibilityContext>,
+) -> Option<i32> {
+    let now = now?;
+    now.focused_pid.or_else(|| {
+        press
+            .filter(|press| !press.bundle_id.is_empty() && press.bundle_id == now.bundle_id)
+            .and_then(|press| press.focused_pid)
+    })
 }
 
 /// Why a ready transcript skips the live Cmd+V insert and goes to the
@@ -18090,17 +18185,20 @@ mod tests {
     #[test]
     fn a_quick_press_needs_a_spoken_word() {
         // 16 samples per millisecond, with quiet around the sound.
-        let has_word = |quiet_before: usize, sound_ms: usize| {
+        let has_word = |quiet_before: usize, sound_ms: usize, level: i16| {
             let mut samples = vec![0_i16; quiet_before];
-            samples.extend(vec![1_000; sound_ms * 16]);
+            samples.extend(vec![level; sound_ms * 16]);
             samples.extend(vec![0; 4_000]);
             super::quick_press_has_word(&samples, 16_000)
         };
-        // Wherever the sound falls inside a 20 ms frame. Counted once, 210 ms
-        // touches 12 frames from some of these starts and would pass.
+        // Wherever the sound falls inside a frame.
         for quiet_before in (0..320).step_by(16) {
-            assert!(!has_word(quiet_before, 210), "{quiet_before}");
-            assert!(has_word(quiet_before, 240), "{quiet_before}");
+            assert!(!has_word(quiet_before, 200, 1_000), "{quiet_before}");
+            assert!(has_word(quiet_before, 220, 1_000), "{quiet_before}");
+            // Barely above the speech threshold, a frame the sound only partly
+            // fills counts as quiet.
+            assert!(!has_word(quiet_before, 210, 220), "{quiet_before}");
+            assert!(has_word(quiet_before, 230, 220), "{quiet_before}");
         }
         assert!(!super::quick_press_has_word(&[], 16_000));
     }
@@ -18536,6 +18634,7 @@ mod tests {
             // request is the whole framing contract with the daemon.
             AccessDaemonRequest::Paste {
                 text: String::from("line one\nline two \"quoted\""),
+                keep: false,
             }
             .line(),
         ] {
@@ -18558,11 +18657,13 @@ mod tests {
         let paste: serde_json::Value = serde_json::from_str(
             &AccessDaemonRequest::Paste {
                 text: String::from("line one\nline two \"quoted\""),
+                keep: true,
             }
             .line(),
         )
         .unwrap_or_default();
         assert_eq!(paste["text"], "line one\nline two \"quoted\"");
+        assert_eq!(paste["keep"], true);
         let result: serde_json::Value =
             serde_json::from_str(&AccessDaemonRequest::PasteResult { paste_id: 7 }.line())
                 .unwrap_or_default();
@@ -18595,7 +18696,8 @@ mod tests {
         );
         assert_eq!(
             AccessDaemonRequest::Paste {
-                text: String::new()
+                text: String::new(),
+                keep: false,
             }
             .timeout(),
             ACCESS_DAEMON_ACTION_TIMEOUT
@@ -18762,7 +18864,7 @@ mod tests {
         assert_eq!(command, RecordingCommand::StartRecording);
         app.cancel_dictation()?;
 
-        app.finish_active_recording(RecordingEvent::Release, None)?;
+        assert!(!app.finish_active_recording(RecordingEvent::Release, None)?);
 
         let state = app.lock_state()?;
         assert_eq!(state.processing_jobs, 0);
@@ -26057,6 +26159,33 @@ mod tests {
         // The same text is never compared twice.
         assert_eq!(edit.observe(pasted, Some(done)), None);
         assert_eq!(edit.observe(pasted, None), None);
+    }
+
+    #[test]
+    fn a_paste_keeps_its_process_when_the_second_read_loses_focus() {
+        let read = |bundle_id: &str, focused_pid| AccessibilityContext {
+            bundle_id: bundle_id.to_owned(),
+            focused_pid,
+            ..AccessibilityContext::default()
+        };
+        let target = |press: &AccessibilityContext, now: &AccessibilityContext| {
+            super::paste_target_pid(Some(press), Some(now))
+        };
+        let press = read("com.example.chat", Some(7));
+        assert_eq!(target(&press, &read("com.example.chat", None)), Some(7));
+        assert_eq!(target(&press, &read("com.example.chat", Some(8))), Some(8));
+        // Another app, or one nobody could name, may be what got the text.
+        assert_eq!(target(&press, &read("com.example.mail", None)), None);
+        assert_eq!(target(&read("", Some(7)), &read("", None)), None);
+        assert_eq!(super::paste_target_pid(Some(&press), None), None);
+    }
+
+    #[test]
+    fn the_limit_reports_a_stop_only_when_it_stopped_a_recording() -> Result<(), AppError> {
+        let app = Arc::new(plain_test_app());
+        // The key came up between the watchdog's check and its release.
+        assert!(!app.force_release()?);
+        Ok(())
     }
 
     #[test]

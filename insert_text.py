@@ -333,12 +333,12 @@ def wait_for_read(state) -> bool:
     return was_read.is_set()
 
 
-def leave_on_pasteboard(state):
-    """Turn a promise nobody read into ordinary clipboard text, so the user's
-    own Cmd+V still finds the dictation."""
+def leave_on_pasteboard(state, text):
+    """Replace a passing dictation with ordinary clipboard text, so the user's
+    own Cmd+V still finds it."""
     pasteboard = state["pasteboard"]
     pasteboard.clearContents()
-    pasteboard.setString_forType_(state["text"], NSStringPboardType)
+    pasteboard.setString_forType_(text, NSStringPboardType)
 
 
 def finalize_paste(state, restore_decider=None) -> str:

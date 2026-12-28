@@ -306,6 +306,8 @@ def test_char_before_cursor_keeps_whitespace_and_reports_unknown(monkeypatch):
         ((5, 0), "."),
         ((1, 0), "D"),
         ((0, 0), None),
+        # A selected space: the caret is not a point behind the last text.
+        ((5, 1), None),
         (None, None),
     ):
         monkeypatch.setattr(accessibility_context, "selected_range", lambda _element, c=caret: c)
@@ -331,6 +333,22 @@ def test_an_emoji_at_the_caret_never_leaves_half_a_character(monkeypatch):
         assert accessibility_context.char_before_cursor(object()) == expected
     assert accessibility_context.string_for_range(object(), 4, 2) == "b"
     assert accessibility_context.string_for_range(object(), 0, 4) == "Hi "
+
+
+def test_every_mouse_button_counts_as_input(monkeypatch):
+    quartz = accessibility_context.Quartz
+    for kind in (
+        quartz.kCGEventKeyDown,
+        quartz.kCGEventLeftMouseDown,
+        quartz.kCGEventRightMouseDown,
+        quartz.kCGEventOtherMouseDown,
+    ):
+        monkeypatch.setattr(
+            quartz,
+            "CGEventSourceSecondsSinceLastEventType",
+            lambda _state, asked, latest=kind: 0.5 if asked == latest else 60.0,
+        )
+        assert accessibility_context.input_idle_ms() == 500
 
 
 def test_the_spawned_helper_reports_what_spacing_needs(monkeypatch, capsys):

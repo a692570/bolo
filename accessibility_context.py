@@ -349,9 +349,11 @@ def text_before_cursor(element):
 
 def char_before_cursor(element):
     """The one character before the caret, whitespace included, or None when
-    the app reports no caret position or the caret starts the field."""
+    the app reports no caret position, the caret starts the field or text is
+    selected. ``selected_text`` drops whitespace, so a selected line break
+    shows up only here."""
     selection = selected_range(element)
-    if selection is None or selection[0] == 0:
+    if selection is None or selection[0] == 0 or selection[1] > 0:
         return None
     # Two units, so an emoji arrives whole.
     start = max(0, selection[0] - 2)
@@ -369,6 +371,7 @@ def input_idle_ms():
             Quartz.kCGEventKeyDown,
             Quartz.kCGEventLeftMouseDown,
             Quartz.kCGEventRightMouseDown,
+            Quartz.kCGEventOtherMouseDown,
         )
     )
     return int(seconds * 1000)
