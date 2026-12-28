@@ -112,7 +112,8 @@ def display_font(size, weight=520, width=94):
     """Anek Latin at one weight (100 to 800) and width (75 to 125 percent).
 
     The file sits beside this module and is read directly, so nothing is
-    installed on the Mac. Without it the system font takes over.
+    installed on the Mac. Without it the system font takes over. Each font is
+    made once: macOS never frees these, and the pill's process runs for days.
     """
     import CoreText
     from AppKit import NSFont
@@ -125,10 +126,13 @@ def display_font(size, weight=520, width=94):
     if _FONT["base"] is None:
         # NSFontWeight runs from -0.8 to 0.8 with 400 at zero.
         return NSFont.systemFontOfSize_weight_(size, max(-0.6, min(0.6, (weight - 400) / 700.0)))
-    axes = {0x77676874: weight, 0x77647468: width}  # wght, wdth
-    descriptor = CoreText.CTFontDescriptorCreateCopyWithAttributes(
-        _FONT["base"], {CoreText.kCTFontVariationAttribute: axes})
-    return CoreText.CTFontCreateWithFontDescriptor(descriptor, size, None)
+    wanted = (size, weight, width)
+    if wanted not in _FONT:
+        axes = {0x77676874: weight, 0x77647468: width}  # wght, wdth
+        descriptor = CoreText.CTFontDescriptorCreateCopyWithAttributes(
+            _FONT["base"], {CoreText.kCTFontVariationAttribute: axes})
+        _FONT[wanted] = CoreText.CTFontCreateWithFontDescriptor(descriptor, size, None)
+    return _FONT[wanted]
 
 
 def is_dark(appearance):

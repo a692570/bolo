@@ -7,16 +7,24 @@ means Bolo hears silence. Once the key is up the pill turns dark, first
 writing it down and then typed. The panel never takes focus and ignores
 the mouse, so typing and the held key are untouched while it shows.
 
-Protocol: one JSON object per stdin line, {"phase", "text"} for a state and
-{"level": 0 to 1} for the bars. The overlay closes itself after
-STALL_TIMEOUT seconds of silence, so a dead runtime leaves nothing behind.
+The runtime starts this process once and keeps it, because loading Python and
+AppKit takes far longer than showing the pill. Each dictation gets a new
+window, so the pill opens on the display and Space in use at that moment.
+
+Protocol: one JSON object per stdin line. {"phase", "text"} shows a state,
+{"level": 0 to 1} moves the bars and {"hide": true} puts the pill away. A
+message with "answer": true gets one line on stdout once it is done, so the
+runtime can replace a pill that is stuck. The pill also hides after
+STALL_TIMEOUT seconds without a message, and the process ends when stdin
+closes, so a dead runtime leaves nothing behind.
 """
 
 import json
 import math
 import os
-import select
+import queue
 import sys
+import threading
 import time
 
 import bolo_brand
@@ -29,6 +37,8 @@ LEFT, RIGHT, GAP = 18, 22, 14
 MAX_WIDTH = 620
 BOTTOM_MARGIN = 206
 STALL_TIMEOUT = 45.0
+# How long the main thread gets to finish once the runtime is gone.
+EXIT_TIMEOUT = 2.0
 FRAME_SECONDS = 0.033
 
 BARS = (10, 18, 30, 22, 34, 26, 14, 28, 20, 12)
@@ -270,21 +280,23 @@ def floating_panel(panel_class, frame):
     return window
 
 
-def run_overlay(preview=None, initial_phase=None, initial_text=""):
-    """Show the pill and follow stdin until the runtime stops talking.
-
-    `preview={"phase", "text", "level"}` builds the same window and view
-    without showing them, for pictures and tests.
-    """
+def start_app():
     import AppKit
 
-    live = not isinstance(preview, dict)
     app = AppKit.NSApplication.sharedApplication()
     app.setActivationPolicy_(AppKit.NSApplicationActivationPolicyAccessory)
     app.finishLaunching()
+    return app
+
+
+def open_pill(follow_mouse=True):
+    """A new pill window, not yet on screen."""
+    import AppKit
+
     # The display is chosen once, so the pill never jumps mid-sentence.
-    screen = active_screen(follow_mouse=live)
+    screen = active_screen(follow_mouse=follow_mouse)
     window = floating_panel(AppKit.NSPanel, (0, 0, 200, WINDOW_HEIGHT))
+    window.setReleasedWhenClosed_(False)
     window.setIgnoresMouseEvents_(True)
     pill = _views().alloc().initWithFrame_(AppKit.NSMakeRect(0, 0, 200, WINDOW_HEIGHT))
     pill.still = bool(
@@ -305,48 +317,174 @@ def run_overlay(preview=None, initial_phase=None, initial_text=""):
         window.invalidateShadow()
         pill.setNeedsDisplay_(True)
 
-    if not live:
-        pill.level = float(preview.get("level") or 0.0)
-        render(preview.get("phase") or "dictating", preview.get("text") or "")
-        return {"window": window, "content": pill, "render": render}
+    return {"window": window, "content": pill, "render": render}
 
-    phase, target = initial_phase or "dictating", 0.0
-    render(phase, initial_text or "")
-    window.orderFrontRegardless()
-    last_message_at = time.time()
+
+def run_overlay(preview):
+    """Build the pill for `{"phase", "text", "level"}` without showing it."""
+    start_app()
+    ui = open_pill(follow_mouse=False)
+    ui["content"].level = float(preview.get("level") or 0.0)
+    ui["render"](preview.get("phase") or "dictating", preview.get("text") or "")
+    return ui
+
+
+def warm_up():
+    """Draw every look once, so fonts and symbols are loaded before they are needed."""
+    ui = open_pill()
+    pill = ui["content"]
+    for phase in ("dictating", "thinking", "copied", "error", "cancelled"):
+        ui["render"](phase)
+        bounds = pill.bounds()
+        pill.cacheDisplayInRect_toBitmapImageRep_(
+            bounds, pill.bitmapImageRepForCachingDisplayInRect_(bounds))
+    ui["window"].close()
+
+
+def read_messages(fd, inbox, wake):
+    """Pass stdin lines to the main thread, then None when the runtime is gone."""
     buffer = b""
-    fd = sys.stdin.fileno()
-    while time.time() - last_message_at <= STALL_TIMEOUT:
-        if select.select([fd], [], [], 0)[0]:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            buffer += chunk
-            lines = buffer.split(b"\n")
-            buffer = lines.pop()
-            state = None
-            for line in lines:
-                message = parse_message(line)
-                last_message_at = time.time()
-                if "level" in message:
-                    target = message["level"]
-                if "phase" in message:
-                    state = message
-            # Only the newest state matters when several arrived together.
-            if state is not None:
-                phase = state["phase"]
-                render(phase, state.get("text", ""))
-        if phase_look(phase) == LISTENING:
-            level = ease_level(pill.level, target)
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        lines = (buffer + chunk).split(b"\n")
+        buffer = lines.pop()
+        for line in lines:
+            inbox.put(parse_message(line))
+        wake()
+    inbox.put(None)
+    wake()
+    # Reached only when the main thread is stuck.
+    time.sleep(EXIT_TIMEOUT)
+    os._exit(0)
+
+
+def waiting(inbox):
+    """Everything that has arrived, oldest first."""
+    messages = []
+    while True:
+        try:
+            messages.append(inbox.get_nowait())
+        except queue.Empty:
+            return messages
+
+
+class PillHost:
+    """Shows one pill at a time and keeps the process ready for the next."""
+
+    def __init__(self, answer, open_window=open_pill):
+        self.answer = answer
+        self.open_window = open_window
+        self.ui = None
+        self.phase = None
+        self.target = 0.0
+        self.heard_at = 0.0
+
+    def handle(self, messages, now):
+        """Apply messages in order; only the newest state is drawn."""
+        state, answers = None, 0
+        for message in messages:
+            self.heard_at = now
+            answers += message.get("answer", False)
+            if "level" in message:
+                self.target = message["level"]
+            if "phase" in message:
+                state = message
+            if message.get("hide"):
+                state = None
+                self.hide()
+        if state is not None:
+            self.show(state["phase"], state.get("text", ""))
+        for _ in range(answers):
+            self.answer()
+
+    def show(self, phase, text):
+        opening = self.ui is None
+        if opening:
+            self.ui = self.open_window()
+        self.phase = phase
+        self.ui["render"](phase, text)
+        if opening:
+            self.ui["window"].orderFrontRegardless()
+
+    def hide(self):
+        if self.ui is not None:
+            self.ui["window"].close()
+        self.ui, self.phase, self.target = None, None, 0.0
+
+    def tick(self, now):
+        """One animation frame."""
+        if self.ui is None:
+            return
+        if now - self.heard_at > STALL_TIMEOUT:
+            self.hide()
+            return
+        pill, look = self.ui["content"], phase_look(self.phase)
+        if look == LISTENING:
+            level = ease_level(pill.level, self.target)
             if abs(level - pill.level) > 0.004:
                 pill.level = level
                 pill.setNeedsDisplay_(True)
-        elif phase_look(phase) == WORKING and not pill.still:
+        elif look == WORKING and not pill.still:
             pill.setNeedsDisplay_(True)
-        AppKit.NSRunLoop.mainRunLoop().runMode_beforeDate_(
-            AppKit.NSDefaultRunLoopMode,
-            AppKit.NSDate.dateWithTimeIntervalSinceNow_(FRAME_SECONDS))
-    window.orderOut_(None)
+
+
+def answer():
+    try:
+        os.write(1, b"ok\n")
+    except OSError:
+        pass
+
+
+def serve():
+    """Follow stdin until the runtime closes it."""
+    import AppKit
+    import Foundation
+    import objc
+
+    app = start_app()
+    # Without this macOS slows a process that shows nothing, and the pill
+    # would be late after a quiet hour. It does not keep the Mac awake.
+    activity = Foundation.NSProcessInfo.processInfo().beginActivityWithOptions_reason_(
+        Foundation.NSActivityUserInitiatedAllowingIdleSystemSleep
+        | Foundation.NSActivityLatencyCritical,
+        "Show the dictation pill at once")
+    inbox = queue.SimpleQueue()
+
+    def wake():
+        with objc.autorelease_pool():
+            app.postEvent_atStart_(
+                AppKit.NSEvent.otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2_(  # noqa: E501
+                    AppKit.NSEventTypeApplicationDefined, (0, 0), 0, 0, 0, None, 0, 0, 0),
+                False)
+
+    host = PillHost(answer)
+    with objc.autorelease_pool():
+        warm_up()
+    threading.Thread(target=read_messages, args=(sys.stdin.fileno(), inbox, wake),
+                     daemon=True).start()
+    frame_at = 0.0
+    while activity is not None:
+        with objc.autorelease_pool():
+            if host.ui is None:
+                until = AppKit.NSDate.distantFuture()
+            else:
+                until = AppKit.NSDate.dateWithTimeIntervalSinceNow_(
+                    max(0.0, frame_at - time.monotonic()))
+            event = app.nextEventMatchingMask_untilDate_inMode_dequeue_(
+                AppKit.NSEventMaskAny, until, AppKit.NSDefaultRunLoopMode, True)
+            if event is not None:
+                app.sendEvent_(event)
+            messages = waiting(inbox)
+            now = time.monotonic()
+            if None in messages:
+                break
+            host.handle(messages, now)
+            if now >= frame_at:
+                frame_at = now + FRAME_SECONDS
+                host.tick(now)
+    host.hide()
     os._exit(0)
 
 
@@ -365,12 +503,11 @@ def parse_message(line):
     if isinstance(value.get("phase"), str):
         out["phase"] = value["phase"]
         out["text"] = value.get("text") if isinstance(value.get("text"), str) else ""
+    for flag in ("hide", "answer"):
+        if value.get(flag) is True:
+            out[flag] = True
     return out
 
 
 if __name__ == "__main__":
-    # Unbuffered, so nothing that arrives with the first line is held back
-    # from the select loop in run_overlay.
-    sys.stdin = os.fdopen(0, "rb", 0)
-    first = parse_message(sys.stdin.readline())
-    run_overlay(initial_phase=first.get("phase"), initial_text=first.get("text", ""))
+    serve()
