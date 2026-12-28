@@ -17,6 +17,21 @@ if ! command -v python3 &>/dev/null; then
   exit 1
 fi
 
+# whisper.cpp builds with cmake, the audio processing library with meson and
+# ninja. Check here so a missing tool does not fail the build minutes later.
+missing_tools=()
+# The Rust build runs $CMAKE instead of cmake when it is set.
+command -v "${CMAKE:-cmake}" &>/dev/null || missing_tools+=(cmake)
+for tool in meson ninja; do
+  command -v "$tool" &>/dev/null || missing_tools+=("$tool")
+done
+if [ "${#missing_tools[@]}" -gt 0 ]; then
+  echo "ERROR: Bolo needs these build tools: ${missing_tools[*]}"
+  echo "Install them with Homebrew (https://brew.sh), then run ./install.sh again:"
+  echo "  brew install ${missing_tools[*]}"
+  exit 1
+fi
+
 chmod +x "$BOLO_DIR/ensure-python-env.sh"
 helper_python="$("$BOLO_DIR/ensure-python-env.sh" --sync)"
 

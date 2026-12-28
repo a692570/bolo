@@ -301,6 +301,65 @@ def test_char_before_cursor_keeps_whitespace_and_reports_unknown(monkeypatch):
         "string_for_range",
         lambda _element, start, length: text[start : start + length],
     )
-    for caret, expected in (((6, 0), " "), ((5, 0), "."), ((0, 0), None), (None, None)):
+    for caret, expected in (
+        ((6, 0), " "),
+        ((5, 0), "."),
+        ((1, 0), "D"),
+        ((0, 0), None),
+        # A selected space: the caret is not a point behind the last text.
+        ((5, 1), None),
+        (None, None),
+    ):
         monkeypatch.setattr(accessibility_context, "selected_range", lambda _element, c=caret: c)
         assert accessibility_context.char_before_cursor(object()) == expected
+
+
+def test_an_emoji_at_the_caret_never_leaves_half_a_character(monkeypatch):
+    """Ranges count UTF-16 units, and half an emoji is JSON the runtime
+    rejects, which used to cost it the daemon."""
+    text = accessibility_context.NSString.stringWithString_("Hi 😀b")
+
+    def copy_range(_element, _attribute, asked, _out):
+        return 0, text.substringWithRange_((asked.location, asked.length))
+
+    monkeypatch.setattr(accessibility_context.AX, "AXValueCreate", lambda _kind, asked: asked)
+    monkeypatch.setattr(
+        accessibility_context.AX, "AXUIElementCopyParameterizedAttributeValue", copy_range
+    )
+    for caret, expected in ((5, "😀"), (6, "b"), (3, " ")):
+        monkeypatch.setattr(
+            accessibility_context, "selected_range", lambda _element, c=caret: (c, 0)
+        )
+        assert accessibility_context.char_before_cursor(object()) == expected
+    assert accessibility_context.string_for_range(object(), 4, 2) == "b"
+    assert accessibility_context.string_for_range(object(), 0, 4) == "Hi "
+
+
+def test_every_mouse_button_counts_as_input(monkeypatch):
+    quartz = accessibility_context.Quartz
+    for kind in (
+        quartz.kCGEventKeyDown,
+        quartz.kCGEventLeftMouseDown,
+        quartz.kCGEventRightMouseDown,
+        quartz.kCGEventOtherMouseDown,
+    ):
+        monkeypatch.setattr(
+            quartz,
+            "CGEventSourceSecondsSinceLastEventType",
+            lambda _state, asked, latest=kind: 0.5 if asked == latest else 60.0,
+        )
+        assert accessibility_context.input_idle_ms() == 500
+
+
+def test_the_spawned_helper_reports_what_spacing_needs(monkeypatch, capsys):
+    element = use_fake_element(monkeypatch, {"AXRole": "AXTextArea", "AXValue": "hi"})
+    monkeypatch.setattr(accessibility_context, "char_before_cursor", lambda _element: ".")
+    monkeypatch.setattr(accessibility_context, "input_idle_ms", lambda: 1200)
+    run_context_main(monkeypatch, element)
+    output = json.loads(capsys.readouterr().out)
+    assert output["char_before_cursor"] == "."
+    assert output["input_idle_ms"] == 1200
+
+    secure = use_fake_element(monkeypatch, {"AXSubrole": "AXSecureTextField"})
+    run_context_main(monkeypatch, secure)
+    assert json.loads(capsys.readouterr().out)["char_before_cursor"] is None

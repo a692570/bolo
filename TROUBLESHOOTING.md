@@ -1,7 +1,7 @@
 # Troubleshooting Bolo
 
 Quick fixes for the problems real users hit. If nothing here helps, check the
-logs (`/tmp/bolo.log`, or About Bolo from the menu bar) and file an issue with
+logs (`/tmp/bolo.log`, or Settings > Speed and errors > Open the log) and file an issue with
 the tail attached.
 
 ## macOS will not open Bolo after you install the DMG
@@ -31,8 +31,8 @@ checked once more before it falls back to the copy popup.
 **Cause:** the entry belongs to an earlier Bolo build. Each preview build has
 a new code signature, so macOS keeps showing the old entry as on but does not
 apply it to the new build.
-**Fix:** open the Bolo menu bar menu and choose More > Fix Accessibility
-Permission. It resets only Bolo's own Accessibility entry (the same as
+**Fix:** open Bolo, go to Settings and press **Allow Accessibility** next to
+Mac permissions. It resets only Bolo's own Accessibility entry (the same as
 `tccutil reset Accessibility com.a692570.bolo`), opens the Accessibility
 list, and tells you to add Bolo with the plus button and turn it on. Bolo
 starts pasting by itself once you do. If Bolo is already trusted, the action
@@ -44,19 +44,20 @@ changes nothing.
 device gives it.
 **Fix:** Check the mic's mute switch and gain. Check macOS Sound > Input shows
 your mic moving when you speak. To pin Bolo to a specific mic, use Settings >
-Microphone in the dashboard (the picker writes the choice; Bolo follows the
+Microphone in the Bolo window (the picker writes the choice; Bolo follows the
 system default when nothing is pinned).
 
 ## Setup says an API key is missing
 
 **Cause:** Bolo cannot reach its transcription provider without a key.
 **Fix:** In the setup window, paste your Telnyx API key from
-https://dashboard.telnyx.com/. The key is validated before saving.
+https://portal.telnyx.com/. The key is validated before saving.
 
 ## Transcription fails with 401 Unauthorized
 
 **Cause:** the key on disk is invalid, expired, or was regenerated.
-**Fix:** Re-paste a fresh key in the setup window (it replaces the saved one).
+**Fix:** Re-paste a fresh key in the setup window (it replaces the saved one), or
+use Settings > Telnyx API key > Replace.
 
 ## Transcription fails with 429 or rate limited
 
@@ -81,15 +82,13 @@ exported in the environment Bolo starts from wins over the file.
 **Cause:** live preview rides a streaming connection; when it is off or cannot
 connect, Bolo silently uses batch transcription (still works, slightly slower
 to paste).
-**Fix:** Nothing needed. If you want the preview, check Settings > streaming
-and your connection.
+**Fix:** Nothing needed. If you want the preview, check your connection.
 
 ## Bolo learned a wrong word
 
 **Cause:** correction learning picks up your edits after dictation; a rephrase
 can occasionally look like a correction.
-**Fix:** Open Learned Words from the menu bar and tap the wrong pair to remove
-it. Everything it has learned is listed there.
+**Fix:** Open Bolo, go to Words and press the x beside the wrong pair. Everything it has learned is listed there.
 
 ## Two Bolo copies fight over the microphone
 

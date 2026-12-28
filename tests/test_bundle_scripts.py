@@ -1026,8 +1026,33 @@ def test_build_dmg_stages_and_verifies_dashboard_helper():
     # The dashboard helper is staged into Resources next to app_window.py
     # (both are launched through the same entry point) and the mounted-DMG
     # check proves it survived packaging.
-    assert "dashboard_window.py" in text
-    assert '"Contents/Resources/dashboard_window.py"' in text
+    staged = text.split("for helper in ", 1)[1].split("; do", 1)[0].split()
+    # The windows and the pill draw with these; one missing file means no
+    # window at all, so each is staged and then checked on the mounted DMG.
+    for name in ("dashboard_window.py", "setup_window.py", "bolo_ui.py", "bolo_brand.py",
+                 "AnekLatin.ttf", "AnekLatin-OFL.txt"):
+        assert name in staged, name
+        assert (REPO_ROOT / name).exists(), name
+        assert '"Contents/Resources/{0}"'.format(name) in text, name
+
+
+def test_build_dmg_stages_every_module_the_helpers_import():
+    """A local module imported by a staged helper must be staged too."""
+    import ast
+
+    text = BUILD_DMG.read_text()
+    staged = set(text.split("for helper in ", 1)[1].split("; do", 1)[0].split())
+    for name in sorted(n for n in staged if n.endswith(".py")):
+        for node in ast.walk(ast.parse((REPO_ROOT / name).read_text())):
+            if isinstance(node, ast.Import):
+                modules = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                modules = [node.module or ""]
+            else:
+                continue
+            for module in modules:
+                if (REPO_ROOT / (module + ".py")).exists():
+                    assert module + ".py" in staged, (name, module)
 
 
 def test_make_dmg_layout_round_trips(tmp_path):
@@ -1308,7 +1333,7 @@ def test_make_dmg_background_layout_stays_inside_canvas():
     assert "Applications" in bg.SUBTITLE2
     assert bg.SUBTITLE2_FONT_SIZE < bg.SUBTITLE_FONT_SIZE
     # Brand lockup clears the instructions and the icon band.
-    assert bg.WORDMARK == "bolo"
+    assert bg.WORDMARK == "Bolo"
     assert bg.WORDMARK_CENTER_Y + bg.MARK_GRID_SIZE / 2 < bg.SUBTITLE_CENTER_Y
     assert bg.SUBTITLE2_CENTER_Y < bg.BOLO_POS[1]
 
@@ -1392,19 +1417,33 @@ def test_make_icon_keeps_mark_inside_tile():
 
 
 def test_make_icon_mark_is_upright_in_actual_bitmap():
-    """The ascender and terminal must sit above the bowl, not below it."""
+    """The letter's headline sits at the top, and the key's edge at the bottom."""
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
     import make_icon
     appkit = pytest.importorskip("AppKit")
     rep = make_icon.render(256)
-    x, y = make_icon.mark_origin(256)
-    scale = 256 * make_icon.MARK_GRID_FRACTION / 100
-    stem = rep.colorAtX_y_(round(x + 26 * scale), round(y + 12 * scale))
-    stem = stem.colorUsingColorSpace_(appkit.NSColorSpace.sRGBColorSpace())
-    assert stem.redComponent() > .9 and stem.greenComponent() > .9
-    terminal = rep.colorAtX_y_(round(x + 75 * scale), round(y + 20 * scale))
-    terminal = terminal.colorUsingColorSpace_(appkit.NSColorSpace.sRGBColorSpace())
-    assert terminal.redComponent() < .3 and terminal.greenComponent() < .3
+    left, top, width, height = make_icon.mark_ink_box(256)
+
+    def red(x, y):
+        color = rep.colorAtX_y_(round(x), round(y))
+        return color.colorUsingColorSpace_(appkit.NSColorSpace.sRGBColorSpace()).redComponent()
+
+    assert red(left + width * 0.1, top + height * 0.08) > 0.9  # headline, far left
+    assert red(left + width * 0.1, top + height * 0.95) < 0.3  # nothing below it
+    assert red(128, 246) < 0.02 < red(128, 20) < 0.3  # black edge below the dark face
+
+
+def test_menu_bar_letter_matches_the_brand_letter():
+    """Rust draws the menu bar icon from its own copy of the outline."""
+    import bolo_brand
+
+    source = (REPO_ROOT / "src" / "main.rs").read_text()
+    block = source.split("const MARK_LETTER:", 1)[1].split("= [", 1)[1].split("];\n", 1)[0]
+    rust = [
+        [tuple(float(value) for value in entry.split(",")) for entry in re.findall(r"\[([\d., -]+)\]", contour)]
+        for contour in block.split("&[")[1:]
+    ]
+    assert rust == [list(contour) for contour in bolo_brand.MARK_LETTER]
 
 
 def test_make_icon_reports_missing_pyobjc_cleanly(tmp_path):

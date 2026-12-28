@@ -26,6 +26,8 @@ ENV_FILE = os.path.expanduser("~/.bolo/env")
 def _find_icon():
     root = os.path.dirname(os.path.abspath(__file__))
     candidates = [
+        # The app bundle ships only the .icns.
+        os.path.join(root, "Bolo.icns"),
         os.path.join(root, "bolo-icon.png"),
         os.path.join(root, "docs", "assets", "bolo-icon.png"),
         os.path.join(root, "icon_options", "bolo_mic.png"),
@@ -56,13 +58,9 @@ def show_dialog():
     alert = NSAlert.alloc().init()
     alert.setMessageText_("Welcome to Bolo")
     alert.setInformativeText_(
-        "Pick the key you'll hold to dictate.\n\n"
-        "Recommendations based on your keyboard:\n\n"
-        "  Right Option - Best for MacBook built-in keyboards\n"
-        "  Right Control - Best for external and Windows keyboards\n"
-        "  F19 - Best for mechanical keyboards\n"
-        "  Caps Lock - Hold to dictate, tap still toggles caps\n\n"
-        "You can change this anytime in ~/.bolo/env"
+        "Which key will you hold to dictate? Right Option suits a MacBook. "
+        "Right Control suits most other keyboards.\n\n"
+        "You can change it later in Settings."
     )
     alert.setAlertStyle_(NSAlertStyleInformational)
 

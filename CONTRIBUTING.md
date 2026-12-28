@@ -14,7 +14,7 @@ You will also need a `TELNYX_API_KEY` to exercise the transcription flow.
 ## Development setup
 
 1. Clone the repository.
-2. Install Rust 1.88 or newer and Python 3.9 or newer.
+2. Install Rust 1.88 or newer, Python 3.9 or newer, and the native build tools (`brew install cmake meson ninja`).
 3. Prepare the macOS helper environment:
 
 ```bash

@@ -120,6 +120,11 @@ def select_text_immediately_before_caret(element, target):
 
 
 def string_for_range(element, location, length):
+    """Text of a range counted in UTF-16 units.
+
+    A range can cut an emoji in half. The stray half is dropped, because it
+    makes a reply the runtime cannot parse.
+    """
     if length <= 0:
         return ""
     try:
@@ -134,7 +139,7 @@ def string_for_range(element, location, length):
         return ""
     if error != 0 or text is None:
         return ""
-    return str(text)
+    return str(text).encode("utf-16-le", "surrogatepass").decode("utf-16-le", "ignore")
 
 
 # Pids whose Electron/Chromium accessibility already got the manual flag,
@@ -344,11 +349,15 @@ def text_before_cursor(element):
 
 def char_before_cursor(element):
     """The one character before the caret, whitespace included, or None when
-    the app reports no caret position or the caret starts the field."""
+    the app reports no caret position, the caret starts the field or text is
+    selected. ``selected_text`` drops whitespace, so a selected line break
+    shows up only here."""
     selection = selected_range(element)
-    if selection is None or selection[0] == 0:
+    if selection is None or selection[0] == 0 or selection[1] > 0:
         return None
-    return string_for_range(element, selection[0] - 1, 1) or None
+    # Two units, so an emoji arrives whole.
+    start = max(0, selection[0] - 2)
+    return string_for_range(element, start, selection[0] - start)[-1:] or None
 
 
 def input_idle_ms():
@@ -362,6 +371,7 @@ def input_idle_ms():
             Quartz.kCGEventKeyDown,
             Quartz.kCGEventLeftMouseDown,
             Quartz.kCGEventRightMouseDown,
+            Quartz.kCGEventOtherMouseDown,
         )
     )
     return int(seconds * 1000)
@@ -424,6 +434,12 @@ def main():
         # stale helper predates the field); probes use it to recognize the
         # manual-copy popup's text view without reading field content.
         "focused_pid": focused_element_pid(element),
+        # Together these tell the runtime whether the caret still sits right
+        # behind the last dictation.
+        "char_before_cursor": None
+        if element is None or secure
+        else char_before_cursor(element),
+        "input_idle_ms": input_idle_ms(),
     }
     print(json.dumps(context, ensure_ascii=True))
 

@@ -4,8 +4,8 @@ The AppKit window itself is exercised live by the runtime; these tests
 pin the protocol helpers and the layout math that must not regress:
 payload parsing tolerates damage, the Copy reply carries the popup's
 current (possibly edited) body, the preview panel can take key status
-for its editable body without becoming activating, and the height math
-keeps the body at its ~6 visible lines.
+for its editable body without becoming activating, and the text opens
+only on a click.
 """
 
 import json
@@ -34,17 +34,8 @@ def test_copy_reply_carries_the_current_text():
     assert "\n" not in reply
 
 
-def test_height_matches_the_layout_constants():
-    assert transcript_popup.HEIGHT == transcript_popup.popup_height()
-    # A shorter body cap shrinks the panel by whole line heights.
-    assert (
-        transcript_popup.popup_height() - transcript_popup.popup_height(lines=3)
-        == transcript_popup.BODY_LINE_H * (transcript_popup.BODY_LINES - 3)
-    )
-
-
-def test_title_is_fixed():
-    assert transcript_popup.TITLE_TEXT == "Transcript ready to paste"
+def test_title_says_where_the_words_are():
+    assert transcript_popup.TITLE_TEXT == "Saved in Dictations"
 
 
 def run_preview():
@@ -104,3 +95,35 @@ def test_preview_panel_takes_key_only_by_explicit_policy():
     assert bool(window.canBecomeKeyWindow())
     assert int(window.styleMask()) & int(NSWindowStyleMaskNonactivatingPanel)
     assert not bool(window.isVisible())
+
+
+def test_pill_opens_for_editing_only_on_a_click():
+    pytest.importorskip("AppKit")
+    preview = run_preview()
+    window, scroll = preview["window"], preview["scroll"]
+    closed = window.frame().size
+    assert scroll.isHidden()
+    preview["expand"]()
+    opened = window.frame().size
+    assert not scroll.isHidden() and opened.height > closed.height
+    assert window.firstResponder() == preview["body"]
+    # Copy stays inside the pill in both shapes.
+    copy = preview["copy"].frame()
+    assert copy.origin.x + copy.size.width <= opened.width
+
+
+def test_long_text_scrolls_instead_of_growing_the_pill():
+    pytest.importorskip("AppKit")
+    short = transcript_popup.run_popup("hello", preview=True)
+    long = transcript_popup.run_popup("a long sentence " * 300, preview=True)
+    for ui in (short, long):
+        ui["expand"]()
+    assert short["window"].frame().size.height < long["window"].frame().size.height < 260
+
+
+def test_empty_transcript_shows_nothing(monkeypatch, capsys):
+    import io
+
+    monkeypatch.setattr(transcript_popup.sys, "stdin", io.StringIO(json.dumps({"text": " "})))
+    transcript_popup.main()
+    assert json.loads(capsys.readouterr().out) == {"type": "empty_dismissed"}
