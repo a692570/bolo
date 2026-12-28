@@ -13174,41 +13174,27 @@ fn verbatim_word_mismatch(gate_enabled: bool, raw: &str, cleaned: &str) -> bool 
     content_words(raw) != content_words(cleaned)
 }
 
+/// Spells Bolo and Telnyx the way they are written. Every install runs this on
+/// every dictation, so names that belong to one speaker go in
+/// `~/.bolo_vocabulary.json` or `~/.bolo/replacements.json` instead.
 fn canonicalize_known_terms(text: &str) -> String {
     static REPLACEMENTS: OnceLock<Vec<(Regex, &str)>> = OnceLock::new();
-    let replacements = REPLACEMENTS.get_or_init(|| [
-        (
-            r"(?i)\bwhisper flow\b|\bwisper flow\b|\bvoisei\b|\bvoisey\b",
-            "Wispr Flow",
-        ),
-        (r"(?i)\btenley'?s\b|\btelnyx'?s\b", "Telnyx's"),
-        (
-            r"(?i)\btelnyx\b|\btelenix\b|\btelenex\b|\btelenyx\b|\btennix\b|\btenlex\b|\btenlix\b|\btelx\b",
-            "Telnyx",
-        ),
-        (r"(?i)\bbolo\b|\bbollo\b|\bboro\b", "Bolo"),
-        (
-            r"(?i)\bclock talk\b|\bcloud talk\b|\bclaud talk\b|\bclawed talk\b",
-            "ClawdTalk",
-        ),
-        (r"(?i)\bclaud\b", "Claude"),
-        (
-            r"(?i)\bcloud\s+(code|doc|docs|topic|agent|web|brave)\b",
-            "Claude $1",
-        ),
-        (r"(?i)\blinear ticket\b", "Linear ticket"),
-        (r"(?i)\bdo 1 thing\b", "do one thing"),
-        (r"(?i)\bokay ish\b", "okay-ish"),
-        (r"(?i)\bremotion\b", "Remotion"),
-        (r"(?i)\bnova[ -]three\b|\bnova 3\b", "nova-3"),
-        (r"(?i)\bquen\b|\bkyuen\b", "Qwen"),
-        (
-            r"(?i)\bbrave search api\b|\bbrief search api\b",
-            "Brave Search API",
-        ),
-        (r"(?i)\btabily\b|\btavoli\b|\btavily\b", "Tavily"),
-        (r"(?i)\bkimmi\b|\bkimi\b", "Kimi"),
-    ].into_iter().filter_map(|(pattern, replacement)| Regex::new(pattern).ok().map(|regex| (regex, replacement))).collect());
+    let replacements = REPLACEMENTS.get_or_init(|| {
+        [
+            (
+                r"(?i)\btel(?:nyx|enix|enex|enyx|x)\b|\bten(?:nix|lex|lix)\b",
+                "Telnyx",
+            ),
+            // Speech recognition often drops the apostrophe.
+            (r"(?i)\btelnyxs\b", "Telnyx's"),
+            (r"(?i)\bbolo\b", "Bolo"),
+        ]
+        .into_iter()
+        .filter_map(|(pattern, replacement)| {
+            Regex::new(pattern).ok().map(|regex| (regex, replacement))
+        })
+        .collect()
+    });
     let mut result = text.to_owned();
     for (regex, replacement) in replacements {
         result = regex.replace_all(&result, *replacement).into_owned();
@@ -14565,7 +14551,8 @@ fn batch_transcript_after_echo(transcript: &str, prompt_terms: Option<&[String]>
 /// The echo check for the on-device qwen model, which recites its vocabulary
 /// prompt when a clip holds no speech (2026-12-23: silence, clicks and noise
 /// all did). The prompt opens with a "Vocabulary:" label that qwen sometimes
-/// repeats, so the label counts as the first term.
+/// repeats, so the label counts as the first term. The built-in list is too
+/// short for the run check on its own, so the bare list counts as well.
 fn qwen_transcript_after_echo(transcript: &str, vocabulary: &[String]) -> BatchEcho {
     if vocabulary.is_empty() {
         return BatchEcho::Transcript(transcript.to_owned());
@@ -14578,6 +14565,12 @@ fn qwen_transcript_after_echo(transcript: &str, vocabulary: &[String]) -> BatchE
                 .cloned(),
         )
         .collect();
+    let bare_list = &terms[1..];
+    if bare_list.len() > 1
+        && normalize_for_matching(transcript) == normalize_for_matching(&bare_list.join(" "))
+    {
+        return BatchEcho::EchoedEntirely;
+    }
     batch_transcript_after_echo(transcript, Some(&terms))
 }
 
@@ -19150,7 +19143,7 @@ mod tests {
         assert!(parse_command("Bolo, polish that thing", false).is_none());
         assert!(parse_command("please polish that", false).is_none());
 
-        let correction = parse_command("Correct. tab only to tabily", false);
+        let correction = parse_command("Correct. tab only to Tavily", false);
         assert_eq!(
             correction.as_ref().map(|command| command.kind),
             Some(DictationCommandKind::AddCorrection)
@@ -19460,35 +19453,17 @@ mod tests {
 
     #[test]
     fn normalizes_common_transcription_artifacts() {
-        let canonical = canonicalize_known_terms("tenlex uses nova three for bolo");
-        assert_eq!(canonical, "Telnyx uses nova-3 for Bolo");
-
-        let possessive = canonicalize_known_terms("tenley's brand standards");
-        assert_eq!(possessive, "Telnyx's brand standards");
-
-        let accent_terms =
-            canonicalize_known_terms("boro heard cloud doc chrome and clock talk as crohn");
-        // Real words survive: "chrome", "crohn", and "spending" were rewritten
-        // unconditionally before 2026-11-01, so a real Chrome never made it.
         assert_eq!(
-            accent_terms,
-            "Bolo heard Claude doc chrome and ClawdTalk as crohn"
+            canonicalize_known_terms("tenlex uses nova three for bolo"),
+            "Telnyx uses nova three for Bolo"
         );
         assert_eq!(
-            canonicalize_known_terms("telenex has spending for us"),
-            "Telnyx has spending for us"
+            canonicalize_known_terms("telnyx's brand standards"),
+            "Telnyx's brand standards"
         );
         assert_eq!(
-            canonicalize_known_terms("my emotions about the tabby cat"),
-            "my emotions about the tabby cat"
-        );
-        assert_eq!(
-            canonicalize_known_terms("do 1 thing with the linear ticket, it was okay ish"),
-            "do one thing with the Linear ticket, it was okay-ish"
-        );
-        assert_eq!(
-            canonicalize_known_terms("ask kimmi about that tavoli cron thing"),
-            "ask Kimi about that Tavily cron thing"
+            canonicalize_known_terms("telnyxs brand standards"),
+            "Telnyx's brand standards"
         );
 
         assert_eq!(
@@ -19498,10 +19473,8 @@ mod tests {
             Some("ship it. Thanks")
         );
         assert_eq!(
-            canonicalize_known_terms(
-                "I said TELNYX, tenlex, and telenix with voisei and clock talk."
-            ),
-            "I said Telnyx, Telnyx, and Telnyx with Wispr Flow and ClawdTalk."
+            canonicalize_known_terms("I said TELNYX, tenlex, and telenix."),
+            "I said Telnyx, Telnyx, and Telnyx."
         );
         assert_eq!(
             canonicalize_known_terms("notelnyx should stay as is"),
@@ -19516,9 +19489,39 @@ mod tests {
             "Telnyx Telnyx Telnyx Telnyx"
         );
         assert_eq!(
-            canonicalize_known_terms("borO and cloud doc doc"),
-            "Bolo and Claude doc doc"
+            canonicalize_known_terms("bolO and bolognese"),
+            "Bolo and bolognese"
         );
+    }
+
+    /// These were rewritten for every user until the built-in list was cut to
+    /// Bolo and Telnyx.
+    #[test]
+    fn a_fresh_install_leaves_ordinary_words_and_names_alone() -> Result<(), AppError> {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let built_in = read_vocabulary_file(&root.join("vocabulary.json"))
+            .map(|loaded| loaded.terms)
+            .unwrap_or_default();
+        assert_eq!(built_in, ["Bolo", "Telnyx"]);
+        let rules = super::CleanupRules {
+            vocabulary: built_in,
+            aliases: Vec::new(),
+            learned: Vec::new(),
+        };
+        for spoken in [
+            "open the cloud docs and the cloud code repo",
+            "deploy the cloud agent",
+            "ask Kimmi and Tenley about the clock talk",
+            "take the train to Boro",
+            "the remotion of the linear ticket",
+        ] {
+            assert_eq!(rules.prepare(spoken)?.0, spoken);
+        }
+        assert_eq!(
+            rules.prepare("bolo runs on telenix")?.0,
+            "Bolo runs on Telnyx"
+        );
+        Ok(())
     }
 
     #[test]
@@ -25115,6 +25118,21 @@ mod tests {
         ] {
             assert_eq!(
                 super::qwen_transcript_after_echo(speech, &terms),
+                BatchEcho::Transcript(String::from(speech))
+            );
+        }
+        // A fresh install sends only its two built-in terms.
+        let built_in = echo_terms(["Bolo", "Telnyx"]);
+        for echo in ["Bolo, Telnyx.", "Vocabulary: Bolo, Telnyx."] {
+            assert_eq!(
+                super::qwen_transcript_after_echo(echo, &built_in),
+                BatchEcho::EchoedEntirely,
+                "{echo}"
+            );
+        }
+        for speech in ["Bolo", "Telnyx.", "Open Bolo and Telnyx"] {
+            assert_eq!(
+                super::qwen_transcript_after_echo(speech, &built_in),
                 BatchEcho::Transcript(String::from(speech))
             );
         }
