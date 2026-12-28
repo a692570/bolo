@@ -52,8 +52,9 @@ def test_parse_message_keeps_only_usable_fields():
     assert parse(b'{"level": 0.25}') == {"level": 0.25}
     assert parse('{"level": 7}') == {"level": 1.0}
     assert parse('{"phase": "dictating", "text": 5}') == {"phase": "dictating", "text": ""}
+    assert parse('{"hide": true}') == {"hide": True}
     for bad in ("", "nope", "[]", '{"level": true}', '{"level": "loud"}', '{"level": NaN}',
-                '{"phase": 3}'):
+                '{"phase": 3}', '{"hide": 1}', '{"hide": false}'):
         assert parse(bad) == {}
 
 
@@ -229,6 +230,123 @@ def test_overlay_process_reads_a_burst_and_exits_with_its_parent():
     result = subprocess.run([sys.executable, overlay.__file__], input="\n".join(lines) + "\n",
                             text=True, capture_output=True, timeout=20)
     assert result.returncode == 0 and "Traceback" not in result.stderr, result.stderr
+
+
+class FakePill:
+    """Records what a host does with the windows it opens."""
+
+    def __init__(self):
+        self.log = []
+
+    def open(self):
+        log, number = self.log, sum(entry[0] == "open" for entry in self.log) + 1
+        log.append(("open", number))
+
+        class Window:
+            def orderFrontRegardless(self):
+                log.append(("front", number))
+
+            def close(self):
+                log.append(("close", number))
+
+        class View:
+            look, level, still = overlay.LISTENING, 0.0, False
+
+            def setNeedsDisplay_(self, _needed):
+                log.append(("draw", number))
+
+        return {"window": Window(), "content": View(),
+                "render": lambda phase, text: log.append((phase, text))}
+
+    def host(self):
+        return overlay.PillHost(lambda count: self.log.append(("answer", count)), self.open)
+
+
+def test_each_dictation_gets_a_new_window_in_the_same_process():
+    pill = FakePill()
+    host = pill.host()
+    show = {"phase": "dictating", "text": ""}
+    hide = {"hide": True}
+    host.handle([show], 0.0)
+    assert pill.log == [("open", 1), ("dictating", ""), ("front", 1), ("answer", 1)]
+    host.handle([{"phase": "thinking", "text": "x"}], 1.0)
+    assert pill.log[4:] == [("thinking", "x"), ("answer", 1)]
+    host.handle([hide], 2.0)
+    host.handle([show], 3.0)
+    assert pill.log[6:] == [("close", 1), ("answer", 1), ("open", 2), ("dictating", ""),
+                            ("front", 2), ("answer", 1)]
+
+
+def test_messages_that_arrive_together_keep_their_order():
+    show = {"phase": "dictating", "text": ""}
+    hide = {"hide": True}
+    # A dictation that ended before the pill could open never flashes.
+    pill = FakePill()
+    pill.host().handle([show, hide], 0.0)
+    assert pill.log == [("answer", 2)]
+    # A new dictation right behind the old one opens its own window.
+    pill = FakePill()
+    host = pill.host()
+    host.handle([show], 0.0)
+    before = len(pill.log)
+    host.handle([hide, show], 1.0)
+    assert pill.log[before:] == [("close", 1), ("open", 2), ("dictating", ""), ("front", 2),
+                                 ("answer", 2)]
+
+
+def test_bars_start_flat_and_a_silent_runtime_hides_the_pill():
+    pill = FakePill()
+    host = pill.host()
+    host.handle([{"phase": "dictating", "text": ""}, {"level": 1.0}], 0.0)
+    host.tick(0.0)
+    assert host.ui["content"].level > 0.5
+    host.handle([{"hide": True}], 1.0)
+    host.handle([{"level": 0.9}], 2.0)
+    host.tick(2.0)
+    assert host.ui is None
+    host.handle([{"hide": True}, {"phase": "dictating", "text": ""}], 3.0)
+    host.tick(3.0)
+    assert host.ui["content"].level == 0.0
+    host.tick(3.0 + overlay.STALL_TIMEOUT - 1)
+    assert host.ui is not None
+    host.tick(3.0 + overlay.STALL_TIMEOUT + 1)
+    assert host.ui is None
+    # The process is still there for the next dictation.
+    host.handle([{"phase": "dictating", "text": ""}], 100.0)
+    assert host.ui is not None
+
+
+def test_overlay_process_answers_and_stays_until_its_parent_leaves():
+    """The real script through two dictations in one process."""
+    import json
+    import subprocess
+    import sys
+
+    import pytest
+    pytest.importorskip("AppKit")
+    process = subprocess.Popen([sys.executable, overlay.__file__], stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, text=True)
+    try:
+        for message in ({"phase": "dictating", "text": ""}, {"hide": True}) * 2:
+            process.stdin.write(json.dumps(message) + "\n")
+            process.stdin.flush()
+            assert process.stdout.readline() == "ok\n"
+        assert process.poll() is None
+        process.stdin.close()
+        assert process.wait(timeout=10) == 0
+    finally:
+        process.kill()
+        process.wait()
+        process.stdout.close()
+
+
+def test_display_font_is_made_once():
+    import pytest
+    pytest.importorskip("AppKit")
+    import bolo_brand
+
+    assert bolo_brand.display_font(20, 560, 100) is bolo_brand.display_font(20, 560, 100)
+    assert bolo_brand.display_font(21, 560, 100) is not bolo_brand.display_font(20, 560, 100)
 
 
 def test_live_appkit_placements_are_valid_offscreen():

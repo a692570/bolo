@@ -2631,9 +2631,22 @@ impl std::fmt::Debug for TrayUi {
     }
 }
 
+/// The pill's process. It is started once and kept between dictations,
+/// because loading it takes far longer than showing the pill.
 struct NativeOverlay {
     child: Child,
-    stdin: ChildStdin,
+    /// Feeds the thread that writes to the pill, so a pill that stops reading
+    /// never blocks the event loop.
+    lines: mpsc::Sender<String>,
+    /// What the pill was last told to show. A replacement picks it up.
+    showing: Option<(OverlayPhase, String)>,
+    asked: u64,
+    /// Lines the pill has answered, counted by the thread reading its stdout.
+    answered: Arc<std::sync::atomic::AtomicU64>,
+    /// `answered` at the last look, and when it last moved or a first line
+    /// went out to a pill that owed nothing.
+    heard: u64,
+    waiting_since: Instant,
 }
 
 impl std::fmt::Debug for NativeOverlay {
@@ -3453,6 +3466,11 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                     }
                     Err(error) => error!("{error}"),
                 }
+                match spawn_native_overlay(&app.config.root_dir) {
+                    Ok(overlay) => native_overlay = Some(overlay),
+                    // The first dictation tries again.
+                    Err(error) => warn!("{error}"),
+                }
                 let marker_status = onboarding_status_at(&onboarding_marker_path());
                 if marker_status == OnboardingStatus::Corrupt {
                     warn!("onboarding marker is unreadable; onboarding will run again");
@@ -3566,7 +3584,7 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                 overlay_hide_at = None;
                 change_overlay_phase(&app, [&mut dashboard_window, &mut onboarding_window], None);
                 *control_flow = ControlFlow::Wait;
-                hide_native_overlay(&mut native_overlay);
+                hide_native_overlay(&mut native_overlay, &app.config.root_dir);
                 app.retire_stale_hotkey_helpers();
                 info!("recording overlay hidden");
             }
@@ -3783,6 +3801,7 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                 let now = Instant::now();
                 if request_poll_at.is_some_and(|at| now >= at) {
                     request_poll_at = None;
+                    replace_stuck_overlay(&mut native_overlay, &app.config.root_dir);
                     if consume_open_dashboard_request() {
                         let action = handle_launch_request_for_state(onboarding_status_at(
                             &onboarding_marker_path(),
@@ -3814,7 +3833,7 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                         [&mut dashboard_window, &mut onboarding_window],
                         None,
                     );
-                    hide_native_overlay(&mut native_overlay);
+                    hide_native_overlay(&mut native_overlay, &app.config.root_dir);
                     app.retire_stale_hotkey_helpers();
                     info!("recording overlay hidden after delay");
                 }
@@ -3827,7 +3846,7 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                         // Clearing the slot stops the levels; the next phase
                         // or preview starts a new pill.
                         warn!("overlay level update failed: {error}");
-                        hide_native_overlay(&mut native_overlay);
+                        close_native_overlay(&mut native_overlay);
                     }
                 }
                 if recording_check_at.is_some_and(|at| now >= at) {
@@ -9925,23 +9944,26 @@ fn show_native_overlay(
     phase: OverlayPhase,
     preview: Option<&str>,
 ) -> Result<(), AppError> {
-    let needs_spawn = match overlay.as_mut() {
-        Some(existing) => !existing.is_running()?,
-        None => true,
+    replace_stuck_overlay(overlay, root_dir);
+    let text = preview.unwrap_or_default();
+    let opening = overlay
+        .as_ref()
+        .is_none_or(|existing| existing.showing.is_none());
+    let updated = match overlay.as_mut() {
+        Some(existing) => existing.is_running()? && existing.update(phase, text).is_ok(),
+        None => false,
     };
-    if needs_spawn {
-        hide_native_overlay(overlay);
-        *overlay = Some(spawn_native_overlay(root_dir)?);
-        info!("recording overlay shown");
-    }
-    if let Some(existing) = overlay.as_mut()
-        && let Err(error) = existing.update(phase, preview)
-    {
-        warn!("overlay update failed, restarting: {error}");
-        hide_native_overlay(overlay);
+    if !updated {
+        if overlay.is_some() {
+            warn!("overlay is gone, starting a new one");
+        }
+        close_native_overlay(overlay);
         let mut replacement = spawn_native_overlay(root_dir)?;
-        replacement.update(phase, preview)?;
+        replacement.update(phase, text)?;
         *overlay = Some(replacement);
+    }
+    if opening {
+        info!("recording overlay shown");
     }
     Ok(())
 }
@@ -9951,39 +9973,106 @@ fn spawn_native_overlay(root_dir: &Path) -> Result<NativeOverlay, AppError> {
     let mut child = Command::new(python_helper_executable())
         .arg(script)
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|error| AppError::MenuBar(format!("overlay launch failed: {error}")))?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| AppError::MenuBar(String::from("overlay stdin unavailable")))?;
-    Ok(NativeOverlay { child, stdin })
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        return Err(AppError::MenuBar(String::from("overlay pipes unavailable")));
+    };
+    let (lines, queue) = mpsc::channel::<String>();
+    let writer = std::thread::Builder::new()
+        .name(String::from("bolo-overlay-lines"))
+        .spawn(move || {
+            // Ends when the pill is closed or its process is gone.
+            for line in queue {
+                if writeln!(stdin, "{line}")
+                    .and_then(|()| stdin.flush())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })?;
+    drop(writer);
+    let answered = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let count = Arc::clone(&answered);
+    let reader = std::thread::Builder::new()
+        .name(String::from("bolo-overlay-answers"))
+        .spawn(move || {
+            use std::io::BufRead as _;
+            // One line per answer. Ends when the pill's process does.
+            for _line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _before = count.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+        })?;
+    drop(reader);
+    Ok(NativeOverlay {
+        child,
+        lines,
+        showing: None,
+        asked: 0,
+        answered,
+        heard: 0,
+        waiting_since: Instant::now(),
+    })
 }
 
-fn hide_native_overlay(overlay: &mut Option<NativeOverlay>) {
-    let Some(existing) = overlay.take() else {
+/// Puts the pill away and keeps its process ready for the next dictation.
+fn hide_native_overlay(overlay: &mut Option<NativeOverlay>, root_dir: &Path) {
+    let Some(existing) = overlay.as_mut() else {
         return;
     };
-    let NativeOverlay {
-        mut child,
-        mut stdin,
-    } = existing;
-    if let Err(error) = stdin.flush() {
-        warn!("overlay flush failed before hide: {error}");
+    if existing.showing.take().is_some()
+        && let Err(error) = existing.send(serde_json::json!({"hide": true}).to_string())
+    {
+        warn!("overlay hide failed, restarting: {error}");
+        restart_overlay(overlay, root_dir);
     }
-    drop(stdin);
-    for _ in 0..20 {
-        match child.try_wait() {
-            Ok(Some(_status)) => return,
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-            Err(error) => {
-                warn!("overlay status check failed: {error}");
-                return;
-            }
+}
+
+/// How long the pill may go without answering before it counts as stuck.
+const OVERLAY_ANSWER_LIMIT: Duration = Duration::from_secs(3);
+/// The same for its first answer, which has to wait for it to load.
+const OVERLAY_LOAD_LIMIT: Duration = Duration::from_secs(10);
+
+/// Replaces a pill that stopped answering: it may still be on screen, or never
+/// show again.
+fn replace_stuck_overlay(overlay: &mut Option<NativeOverlay>, root_dir: &Path) {
+    if overlay.as_mut().is_some_and(NativeOverlay::is_stuck) {
+        warn!("overlay stopped answering, restarting");
+        restart_overlay(overlay, root_dir);
+    }
+}
+
+/// Starts a new pill that shows what the old one was told to.
+fn restart_overlay(overlay: &mut Option<NativeOverlay>, root_dir: &Path) {
+    let showing = overlay
+        .as_mut()
+        .and_then(|existing| existing.showing.take());
+    close_native_overlay(overlay);
+    let replacement = spawn_native_overlay(root_dir).and_then(|mut replacement| {
+        if let Some((phase, text)) = showing {
+            replacement.update(phase, &text)?;
         }
+        Ok(replacement)
+    });
+    match replacement {
+        Ok(replacement) => *overlay = Some(replacement),
+        // The next dictation tries again.
+        Err(error) => warn!("{error}"),
     }
+}
+
+/// Ends the pill's process.
+fn close_native_overlay(overlay: &mut Option<NativeOverlay>) {
+    let Some(NativeOverlay {
+        mut child, lines, ..
+    }) = overlay.take()
+    else {
+        return;
+    };
+    drop(lines);
     if let Err(error) = child.kill() {
         warn!("overlay kill failed: {error}");
     }
@@ -10000,20 +10089,43 @@ impl NativeOverlay {
             .map_err(AppError::Io)
     }
 
-    fn update(&mut self, phase: OverlayPhase, preview: Option<&str>) -> Result<(), AppError> {
-        let payload = serde_json::json!({
-            "phase": phase.overlay_phase(),
-            "text": preview.unwrap_or_default(),
-        });
-        writeln!(self.stdin, "{payload}")?;
-        self.stdin.flush()?;
+    fn update(&mut self, phase: OverlayPhase, text: &str) -> Result<(), AppError> {
+        self.send(serde_json::json!({"phase": phase.overlay_phase(), "text": text}).to_string())?;
+        self.showing = Some((phase, text.to_owned()));
         Ok(())
     }
 
     fn send_level(&mut self, level: f32) -> Result<(), AppError> {
-        writeln!(self.stdin, "{}", mic_level::level_line(level))?;
-        self.stdin.flush()?;
+        self.send(mic_level::level_line(level))
+    }
+
+    fn send(&mut self, line: String) -> Result<(), AppError> {
+        if self.answers() >= self.asked {
+            self.waiting_since = Instant::now();
+        }
+        self.lines
+            .send(line)
+            .map_err(|_closed| AppError::MenuBar(String::from("the pill's process is gone")))?;
+        self.asked += 1;
         Ok(())
+    }
+
+    fn answers(&self) -> u64 {
+        self.answered.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn is_stuck(&mut self) -> bool {
+        let answered = self.answers();
+        if answered != self.heard {
+            self.heard = answered;
+            self.waiting_since = Instant::now();
+        }
+        let limit = if answered == 0 {
+            OVERLAY_LOAD_LIMIT
+        } else {
+            OVERLAY_ANSWER_LIMIT
+        };
+        answered < self.asked && self.waiting_since.elapsed() > limit
     }
 }
 
@@ -23693,6 +23805,167 @@ mod tests {
             "line one line two"
         );
         assert!(transcript_menu_preview(&"a".repeat(80)).ends_with("..."));
+    }
+
+    /// A folder whose overlay.py is a stand-in that keeps what it is told in
+    /// `heard` and answers the first `answers` lines.
+    fn overlay_script(name: &str, answers: u32) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let root = env::temp_dir().join(format!("bolo-overlay-{}-{name}", process::id()));
+        fs::create_dir_all(&root)?;
+        fs::write(
+            root.join("overlay.py"),
+            format!(
+                "import os, sys\n\
+                 heard = open(os.path.join(os.path.dirname(__file__), 'heard'), 'a')\n\
+                 for count, line in enumerate(sys.stdin):\n    \
+                     print(line, end='', file=heard, flush=True)\n    \
+                     count < {answers} and print('ok', flush=True)\n"
+            ),
+        )?;
+        Ok(root)
+    }
+
+    fn eventually(mut check: impl FnMut() -> bool) -> bool {
+        let started = std::time::Instant::now();
+        while started.elapsed() < std::time::Duration::from_secs(20) {
+            if check() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
+    }
+
+    fn pill_id(overlay: Option<&super::NativeOverlay>) -> u32 {
+        overlay.map_or(0, |pill| pill.child.id())
+    }
+
+    #[test]
+    fn dictations_share_one_pill_process() -> Result<(), Box<dyn std::error::Error>> {
+        let root = overlay_script("shared", u32::MAX)?;
+        let mut overlay = Some(super::spawn_native_overlay(&root)?);
+        let first = pill_id(overlay.as_ref());
+        for _ in 0..3 {
+            super::show_native_overlay(&mut overlay, &root, OverlayPhase::Dictating, None)?;
+            super::show_native_overlay(&mut overlay, &root, OverlayPhase::Thinking, None)?;
+            super::hide_native_overlay(&mut overlay, &root);
+        }
+        // A pill that is already away is not told again.
+        super::hide_native_overlay(&mut overlay, &root);
+        assert_eq!(overlay.as_ref().map(|pill| pill.asked), Some(9));
+        assert!(
+            eventually(|| overlay.as_ref().is_some_and(|pill| pill.answers() == 9)),
+            "the pill never answered"
+        );
+        assert_eq!(pill_id(overlay.as_ref()), first);
+        super::close_native_overlay(&mut overlay);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_frozen_pill_is_replaced_with_its_words() -> Result<(), Box<dyn std::error::Error>> {
+        let root = overlay_script("frozen", 1)?;
+        let mut overlay = None;
+        super::show_native_overlay(&mut overlay, &root, OverlayPhase::Dictating, None)?;
+        assert!(eventually(|| overlay
+            .as_ref()
+            .is_some_and(|pill| pill.answers() == 1)));
+        super::show_native_overlay(
+            &mut overlay,
+            &root,
+            OverlayPhase::Dictating,
+            Some("half a sentence"),
+        )?;
+        let heard = root.join("heard");
+        let times_heard = |count| {
+            eventually(|| {
+                fs::read_to_string(&heard)
+                    .is_ok_and(|lines| lines.matches("half a sentence").count() == count)
+            })
+        };
+        assert!(times_heard(1));
+        let frozen = pill_id(overlay.as_ref());
+        super::replace_stuck_overlay(&mut overlay, &root);
+        assert_eq!(pill_id(overlay.as_ref()), frozen, "it gets time to answer");
+
+        let long_ago = std::time::Instant::now()
+            .checked_sub(super::OVERLAY_ANSWER_LIMIT * 2)
+            .ok_or("clock too young")?;
+        if let Some(pill) = overlay.as_mut() {
+            pill.waiting_since = long_ago;
+            // More lines do not buy a frozen pill more time.
+            pill.send_level(0.5)?;
+        }
+        super::replace_stuck_overlay(&mut overlay, &root);
+        assert_ne!(pill_id(overlay.as_ref()), frozen);
+        assert!(times_heard(2), "the new pill was not told what to show");
+        super::close_native_overlay(&mut overlay);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_pill_that_answers_or_is_still_loading_is_kept() -> Result<(), Box<dyn std::error::Error>> {
+        let root = overlay_script("kept", 1)?;
+        let mut overlay = Some(super::spawn_native_overlay(&root)?);
+        let pill = overlay.as_mut().ok_or("no pill")?;
+        let past = |limit: std::time::Duration| std::time::Instant::now().checked_sub(limit);
+        // Loading may take longer than an ordinary answer.
+        pill.asked = 5;
+        pill.waiting_since = past(super::OVERLAY_ANSWER_LIMIT * 2).ok_or("clock too young")?;
+        assert!(!pill.is_stuck());
+        pill.waiting_since = past(super::OVERLAY_LOAD_LIMIT * 2).ok_or("clock too young")?;
+        assert!(pill.is_stuck());
+        // An answer since the last look is a sign of life.
+        pill.answered.store(2, std::sync::atomic::Ordering::Release);
+        assert!(!pill.is_stuck());
+        pill.waiting_since = past(super::OVERLAY_ANSWER_LIMIT * 2).ok_or("clock too young")?;
+        assert!(pill.is_stuck());
+        // Quiet time before the next line does not count.
+        pill.answered.store(5, std::sync::atomic::Ordering::Release);
+        pill.heard = 5;
+        pill.send_level(0.5)?;
+        assert!(!pill.is_stuck());
+        super::close_native_overlay(&mut overlay);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_crashed_pill_is_replaced_by_the_next_update() -> Result<(), Box<dyn std::error::Error>> {
+        let root = overlay_script("crashed", u32::MAX)?;
+        let mut overlay = None;
+        super::show_native_overlay(&mut overlay, &root, OverlayPhase::Dictating, None)?;
+        let crashed = pill_id(overlay.as_ref());
+        if let Some(pill) = overlay.as_mut() {
+            pill.child.kill()?;
+            let _status = pill.child.wait()?;
+        }
+        super::show_native_overlay(&mut overlay, &root, OverlayPhase::Thinking, None)?;
+        assert!(overlay.is_some() && pill_id(overlay.as_ref()) != crashed);
+        super::close_native_overlay(&mut overlay);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_pill_that_stops_reading_never_blocks_the_app() -> Result<(), Box<dyn std::error::Error>> {
+        let root = env::temp_dir().join(format!("bolo-overlay-{}-deaf", process::id()));
+        fs::create_dir_all(&root)?;
+        fs::write(root.join("overlay.py"), "import time\ntime.sleep(20)\n")?;
+        let mut overlay = Some(super::spawn_native_overlay(&root)?);
+        let started = std::time::Instant::now();
+        // Several times what a pipe holds.
+        let words = "word ".repeat(1_000);
+        for _ in 0..100 {
+            super::show_native_overlay(&mut overlay, &root, OverlayPhase::Dictating, Some(&words))?;
+        }
+        super::hide_native_overlay(&mut overlay, &root);
+        super::close_native_overlay(&mut overlay);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
