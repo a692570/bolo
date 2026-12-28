@@ -1852,6 +1852,20 @@ def update_prompts_badge(refs):
         badge.setTextColor_(color)
 
 
+def set_button_color(button, color):
+    """Color a button's title. NSButton has no setTextColor_, only NSTextField."""
+    from AppKit import NSAttributedString, NSMutableParagraphStyle
+
+    paragraph = NSMutableParagraphStyle.alloc().init()
+    paragraph.setAlignment_(button.alignment())
+    button.setAttributedTitle_(
+        NSAttributedString.alloc().initWithString_attributes_(
+            button.title(),
+            {"NSFont": button.font(), "NSColor": color, "NSParagraphStyle": paragraph},
+        )
+    )
+
+
 def update_prompts_selection(refs):
     """Re-style the sidebar rows for the current selection: the selected
     row reads in the text color, the rest stay muted; the selected profile
@@ -1868,7 +1882,7 @@ def update_prompts_selection(refs):
         )
         if color is None:
             continue
-        button.setTextColor_(color)
+        set_button_color(button, color)
     title_label = refs.get("profile_title_label")
     if title_label is not None and selected is not None and 0 <= selected < len(profiles):
         title_label.setStringValue_(profiles[selected]["label"])
@@ -2752,7 +2766,7 @@ def build_prompts_ui(payload, preview=False):
     save_button.layer().setBackgroundColor_(accent.CGColor())
     save_button.setKeyEquivalent_("\r")
     save_button.setFrame_(NSMakeRect(PROMPTS_BODY_X, 472, 96, 30))
-    save_button.setTextColor_(bolo_brand.native_color(bolo_brand.palette(dark=False)["button_text"]))
+    set_button_color(save_button, bolo_brand.native_color(pal_now["button_text"]))
     content.addSubview_(save_button)
 
     reset_button = NSButton.buttonWithTitle_target_action_(
@@ -2762,7 +2776,7 @@ def build_prompts_ui(payload, preview=False):
     reset_button.setFont_(NSFont.systemFontOfSize_weight_(13.0, NSFontWeightMedium))
     reset_button.setAlignment_(NSTextAlignmentLeft)
     reset_button.setFrame_(NSMakeRect(PROMPTS_BODY_X + 110, 474, 220, 26))
-    reset_button.setTextColor_(muted_color)
+    set_button_color(reset_button, muted_color)
     content.addSubview_(reset_button)
 
     done_button = NSButton.buttonWithTitle_target_action_(

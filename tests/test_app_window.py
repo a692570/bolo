@@ -681,6 +681,19 @@ def test_validate_prompt_text_enforces_empty_and_cap():
     assert app_window.validate_prompt_text("जो" * 1025, 2048) is not None
 
 
+def test_prompts_window_opens_and_switches_profiles():
+    """The editor must build for real: it once crashed on every open."""
+    pytest.importorskip("AppKit")
+    ui = app_window.build_ui({"mode": "prompts", "prompts": prompts_spec()}, preview=True)
+    refs = ui["refs"]
+
+    ui["controller"].promptProfileSelected_(refs["profile_buttons"][1])
+
+    assert refs["selected"] == 1
+    assert refs["text_view"].string() == "builtin email prompt"
+    assert refs["profile_buttons"][1].title() == "Email"
+
+
 def test_write_prompts_file_matches_runtime_shape(tmp_path):
     path = str(tmp_path / "cleanup_prompts.json")
 
