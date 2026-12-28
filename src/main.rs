@@ -77,9 +77,18 @@ const TELNYX_STT_STREAMING_ENDPOINT: &str = "wss://api.telnyx.com/v2/speech-to-t
 const TELNYX_LLM_ENDPOINT: &str = "https://api.telnyx.com/v2/ai/chat/completions";
 const XAI_STT_ENDPOINT: &str = "https://api.x.ai/v1/stt";
 const CORRECTION_WINDOW: Duration = Duration::from_secs(3);
-const MIN_RECORDING: Duration = Duration::from_secs(1);
+/// A press shorter than this is a tap, never a dictation.
+const MIN_RECORDING: Duration = Duration::from_millis(300);
+/// A press at least this long was meant as a dictation. A quicker one counts
+/// only when it holds enough speech, and ends quietly when it does not.
+const DELIBERATE_PRESS: Duration = Duration::from_secs(1);
+/// Speech a quick press must hold to be transcribed. Accidental presses
+/// measured 120 and 220 ms (2026-12-23); "yes", "no", "okay", "hi", "done",
+/// "sure" and "stop" from three system voices, scaled to the quietest tenth
+/// of real dictations, measured 260 ms and up (2026-12-27).
+const QUICK_PRESS_MIN_SPEECH: Duration = Duration::from_millis(240);
 const RECORDING_WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
-const DEFAULT_MAX_RECORDING_SECONDS: u64 = 30;
+const DEFAULT_MAX_RECORDING_SECONDS: u64 = 180;
 const SPEECH_RMS_THRESHOLD: f32 = 0.006;
 const SPEECH_FRAME_MS: usize = 20;
 /// Minimum drain after release: the audio callback hands over whole buffers, so
@@ -179,7 +188,7 @@ const RETRY_BUDGET_SHARE: f32 = 0.9;
 /// retry. The 2026-09-14 degradation returned 200-empty on real speech, but a
 /// clip this short cannot prove the speaker said anything recoverable, so
 /// empties on short clips stay terminal no matter how loud they are. Real
-/// dictations measure seconds, and 1.2s clears the 1s `MIN_RECORDING` gate
+/// dictations measure seconds, and 1.2s clears the 1s `DELIBERATE_PRESS` bar
 /// with room for the fastest single word.
 const EMPTY_RETRY_MIN_DURATION_MS: u64 = 1_200;
 /// Most speech-level audio a recording can hold and still count as an
@@ -1506,6 +1515,12 @@ fn is_empty_stt_answer(answer: &Result<String, AppError>) -> bool {
         Err(AppError::Transcription(message)) => message == EMPTY_STT_RESPONSE,
         Err(_) => false,
     }
+}
+
+/// Whether a press shorter than `DELIBERATE_PRESS` still holds a spoken word.
+const fn quick_press_has_word(speech: SpeechStats) -> bool {
+    let speech_ms = speech.speech_frame_count.saturating_mul(SPEECH_FRAME_MS);
+    speech_ms as u128 >= QUICK_PRESS_MIN_SPEECH.as_millis()
 }
 
 /// Whether to stop instead of trying more models: the stream and the batch
@@ -3437,10 +3452,18 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                     })
                 };
                 if stale {
-                    warn!("recording watchdog: auto-releasing stuck recording");
+                    warn!("recording watchdog: auto-releasing at the {max_seconds}s limit");
                     if let Err(error) = app.force_release() {
                         error!("{error}");
                     }
+                    // Off the event loop: posting a notification runs a
+                    // process, and the overlay must keep up meanwhile.
+                    drop(std::thread::spawn(move || {
+                        show_notification(
+                            "Bolo",
+                            &format!("Recording stopped at the {max_seconds}-second limit."),
+                        );
+                    }));
                 }
                 // Request a background microphone scan and update the menu
                 // from the last completed snapshot on this watchdog tick.
@@ -3982,7 +4005,9 @@ impl App {
             }
             return Ok(());
         }
-        if elapsed < MIN_RECORDING {
+        let held = released_at.saturating_duration_since(recording.started_at);
+        let quick_press = held < DELIBERATE_PRESS;
+        if held < MIN_RECORDING {
             metrics.outcome = "too_short";
             info!("recording ignored because it was too short");
             self.send_user_event(UserEvent::HideOverlay);
@@ -4000,6 +4025,12 @@ impl App {
             return Ok(());
         }
         let speech = speech_stats(&samples, recording.sample_rate);
+        if quick_press && !quick_press_has_word(speech) {
+            metrics.outcome = "too_short";
+            info!("recording ignored because a quick press held no word");
+            self.send_user_event(UserEvent::HideOverlay);
+            return Ok(());
+        }
         if !speech.has_speech() {
             metrics.outcome = "no_speech";
             info!(
@@ -4038,18 +4069,23 @@ impl App {
         let wav: Arc<[u8]> = wav_bytes(&samples, recording.sample_rate)?.into();
         // From here until this function returns, the audio is registered as
         // in flight: a quit mid-transcription keeps it, and a failure below
-        // keeps it through the same slot so it is never written twice.
-        let _in_flight = self.register_in_flight_audio(PendingAudio {
-            generation,
-            wav: Arc::clone(&wav),
-            meta: FailedAudioMeta {
-                created_at_ms: released_ms,
-                duration_ms: audio_duration_ms(samples.len(), recording.sample_rate),
-                language: self.stt_language().ok(),
-                target_bundle_id: press_bundle_id(&recording.warmup),
-                reason: None,
-            },
-        })?;
+        // keeps it through the same slot so it is never written twice. A
+        // quick press is faster to say again than to retry.
+        let _in_flight = if quick_press {
+            None
+        } else {
+            Some(self.register_in_flight_audio(PendingAudio {
+                generation,
+                wav: Arc::clone(&wav),
+                meta: FailedAudioMeta {
+                    created_at_ms: released_ms,
+                    duration_ms: audio_duration_ms(samples.len(), recording.sample_rate),
+                    language: self.stt_language().ok(),
+                    target_bundle_id: press_bundle_id(&recording.warmup),
+                    reason: None,
+                },
+            })?)
+        };
         info!(
             "[pipeline] audio_finalized {}",
             serde_json::json!({
@@ -4225,6 +4261,12 @@ impl App {
         } else {
             stt
         };
+        if stt.text.trim().is_empty() && quick_press {
+            metrics.outcome = "too_short";
+            info!("quick press ended without a transcript");
+            self.send_user_event(UserEvent::HideOverlay);
+            return Ok(());
+        }
         if stt.text.trim().is_empty() {
             self.keep_in_flight_audio(generation, EMPTY_TRANSCRIPT_REASON);
             return Err(AppError::Transcription(String::from(EMPTY_STT_RESPONSE)));
@@ -17549,7 +17591,7 @@ fn apply_failed_audio_launch_policy() {
 /// worth keeping: a quick tap is how a dictation gets abandoned, and silence
 /// has nothing to retry.
 fn audio_worth_keeping(elapsed: Duration, speech: SpeechStats) -> bool {
-    elapsed >= MIN_RECORDING && speech.has_speech()
+    elapsed >= DELIBERATE_PRESS && speech.has_speech()
 }
 
 /// Whether a cancelled take is long enough that saying it again would hurt.
@@ -17890,6 +17932,18 @@ mod tests {
         assert_eq!(UsageCounters::stt_word_count("one two   three\nfour"), 4);
         assert_eq!(UsageCounters::stt_word_count("   "), 0);
         assert_eq!(UsageCounters::stt_word_count(""), 0);
+    }
+
+    #[test]
+    fn a_quick_press_needs_a_spoken_word() {
+        let holding = |speech_frame_count| super::SpeechStats {
+            frame_count: 40,
+            speech_frame_count,
+            peak_rms: 0.05,
+        };
+        // The longest accidental press on record, then the shortest word.
+        assert!(!super::quick_press_has_word(holding(11)));
+        assert!(super::quick_press_has_word(holding(13)));
     }
 
     #[test]
