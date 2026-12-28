@@ -26,6 +26,11 @@ def test_every_runtime_phase_has_a_label_and_cue_color():
         assert accent is not None
 
 
+def test_a_kept_cancellation_says_where_the_audio_went():
+    assert overlay.PHASES["cancelled_saved"][0] == "Cancelled, saved in Dictations"
+    assert overlay.PHASES["cancelled"][0] == "Cancelled"
+
+
 def test_error_state_is_distinguishable_from_success_states():
     # The retry cue must be red, and the done cues green: a glance has to
     # separate failure from success without reading the label.

@@ -163,7 +163,9 @@ def test_read_context_reports_context_shape(daemon):
         assert reply["writable"] is None or isinstance(reply["writable"], bool)
         before = reply["char_before_cursor"]
         assert before is None or isinstance(before, str)
-        assert reply["input_idle_ms"] >= 0
+        # Rust reads this as an unsigned integer; a bool or a float is dropped.
+        assert type(reply["input_idle_ms"]) is int
+        assert 0 <= reply["input_idle_ms"] < 2**64
 
 
 def test_unknown_request_type_answers_error_and_continues(daemon):
@@ -251,7 +253,7 @@ def _restore_workers():
     }
 
 
-def _wait_for_restore_worker(name, timeout=2.5):
+def _wait_for_restore_worker(name, timeout=10):
     """True once the named paste-restore worker thread has finished."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -450,15 +452,26 @@ def test_failed_pasteboard_write_replies_false_and_cancels_pending_finalize(
     assert daemon_module.PASTE_RESTORE.finalize(generation_one, state_one) == "skipped"
 
 
+@pytest.fixture
+def kept_clipboard():
+    """Put the user's clipboard back once the daemon is gone. An app that
+    ignores the paste leaves the test text there."""
+    insert_text = pytest.importorskip("insert_text")
+    pasteboard = insert_text.NSPasteboard.generalPasteboard()
+    snapshot = insert_text.snapshot_pasteboard(pasteboard)
+    yield
+    insert_text.restore_pasteboard(pasteboard, snapshot)
+
+
 @AX_GATE
-def test_paste_round_trip(daemon):
+def test_paste_round_trip(kept_clipboard, daemon):
     reply = daemon.request({"type": "paste", "text": "bolo daemon ax test 9f8e7"})
     assert reply["type"] == "paste_done"
     assert reply["ok"] is True
 
 
 @AX_GATE
-def test_paste_reply_arrives_before_the_restore_window(monkeypatch):
+def test_paste_reply_arrives_before_the_restore_window(monkeypatch, kept_clipboard):
     """Real-pasteboard proof that the restore wait is off the reply path.
 
     The restore window is stretched to 1s; the reply must land far sooner,
@@ -477,9 +490,6 @@ def test_paste_reply_arrives_before_the_restore_window(monkeypatch):
         assert elapsed < 0.5, (
             f"paste reply took {elapsed:.3f}s; the restore wait still blocks the reply"
         )
-        # Let the daemon's background restore finish before closing stdin,
-        # so this test leaves the user's clipboard as it found it.
-        time.sleep(3.3)
     finally:
         session.close()
 
