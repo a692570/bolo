@@ -77,6 +77,8 @@ EOF
 chmod +x target/release/bolo
 """,
     )
+    for tool in ("cmake", "meson", "ninja"):
+        _write_executable(fake_bin / tool, "#!/bin/bash\nexit 0\n")
     _write_executable(fake_bin / "osascript", "#!/bin/bash\nexit 0\n")
     _write_executable(
         fake_bin / "open",
@@ -249,6 +251,22 @@ def test_updater_does_not_activate_when_incoming_helpers_fail(tmp_path):
     assert "BOLO_UPDATE_RESULT=skipped" in result.stdout
     assert "could not prepare its Python helpers" in result.stdout
     assert _git(installed, "rev-parse", "HEAD").stdout.strip() == initial_head
+
+
+def test_installer_names_missing_build_tools_before_doing_any_work(tmp_path):
+    app_dir, home, _runtime, env = _installer_fixture(tmp_path)
+    fake_bin = tmp_path / "bin"
+    for tool in ("cmake", "meson"):
+        (fake_bin / tool).unlink()
+    # Only the system directories, so tools installed on this Mac stay hidden.
+    env["PATH"] = f"{fake_bin}:/usr/bin:/bin"
+
+    result = _run("install.sh", cwd=app_dir, env=env)
+
+    assert result.returncode == 1
+    assert "  brew install cmake meson\n" in result.stdout
+    assert "Building Rust binary" not in result.stdout
+    assert not (home / ".bolo").exists()
 
 
 def test_installer_rejects_blank_api_key(tmp_path):

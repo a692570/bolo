@@ -18,7 +18,8 @@ The name comes from Hindi: "bolo" means "speak."
 macOS 12+ · MIT · [Website](https://a692570.github.io/bolo/) · [Releases](https://github.com/a692570/bolo/releases) · [How Bolo works](CONTEXT.md) · [Contributing](CONTRIBUTING.md)
 
 ```bash
-# Build from source with Rust 1.88+ and Python 3.9+
+# Build from source with Rust 1.88+, Python 3.9+, cmake, meson and ninja
+brew install cmake meson ninja
 git clone https://github.com/a692570/bolo.git && cd bolo && ./install.sh
 ```
 
@@ -31,6 +32,7 @@ Files named `Bolo-<version>-preview.dmg` are preview builds without Apple notari
 ## Build the DMG yourself
 
 ```bash
+brew install cmake meson ninja
 scripts/build-dmg.sh
 ```
 
@@ -40,14 +42,15 @@ The script builds the universal Rust binary, bundles the Python helpers and veri
 
 > **AI agent prompt:** Copy and paste this into Claude Code, ChatGPT, Cursor, or any coding agent:
 >
-> *"Install Bolo from github.com/a692570/bolo on my Mac. It needs Rust, Python 3, and a Telnyx API key. Run install.sh, then help me grant Microphone and Accessibility permissions."*
+> *"Install Bolo from github.com/a692570/bolo on my Mac. It needs Rust, Python 3, cmake, meson, ninja, and a Telnyx API key. Run install.sh, then help me grant Microphone and Accessibility permissions."*
 
 The install script does the following, in order:
-1. Creates a private Python helper environment at `~/.bolo/venv`
-2. Builds the Rust binary
-3. Uses `TELNYX_API_KEY` from your environment or `~/.bolo/env`. If neither has a key, the installer prompts you and saves it to `~/.bolo/env`.
-4. Registers Bolo as a login item so it starts automatically
-5. Starts Bolo
+1. Checks for Rust, Python 3, cmake, meson and ninja, and prints the `brew install` command for any missing build tool
+2. Creates a private Python helper environment at `~/.bolo/venv`
+3. Builds the Rust binary
+4. Uses `TELNYX_API_KEY` from your environment or `~/.bolo/env`. If neither has a key, the installer prompts you and saves it to `~/.bolo/env`.
+5. Registers Bolo as a login item so it starts automatically
+6. Starts Bolo
 
 **Step 2: Pick your hotkey**
 
