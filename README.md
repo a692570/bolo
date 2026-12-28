@@ -243,7 +243,7 @@ Bolo stores up to 100 pairs in `~/.bolo/learned_vocabulary.json`. It ignores del
 By default, after a dictation is pasted, Bolo asks the LLM whether any span is a misheard name, for example "Ormis has been acting up" for "Hermes has been acting up". The model only proposes swaps; Bolo applies one only when the replacement is in your vocabulary or visible on screen, the span appears in the transcript as whole words (three at most), and the two sound alike. When the pasted text is still untouched before the caret, Bolo swaps it in place; otherwise, and in apps that refuse the selection (most terminals), only the transcript history is updated. Paste latency is unaffected because the repair runs after paste. The swap never counts as your edit, so it is never learned.
 
 ```bash
-export BOLO_ENTITY_REPAIR="off"                 # disable name repair
+export BOLO_ENTITY_REPAIR="off"                 # disable name repair, keep LLM cleanup
 export BOLO_REPAIR_MODEL="Qwen3.8-27B-nothink"  # model for the repair call (defaults to BOLO_LLM_MODEL)
 ```
 
@@ -364,7 +364,7 @@ To force LLM cleanup for every dictation, set:
 export BOLO_LLM_CLEANUP="on"
 ```
 
-To disable LLM cleanup entirely, set `BOLO_LLM_CLEANUP="off"`.
+To disable LLM cleanup entirely, set `BOLO_LLM_CLEANUP="off"` or choose **Settings > Cleanup > Off**, save and restart Bolo. Name repair is off in this mode too, so Bolo sends no dictated or nearby text to an LLM on its own. Rewrites you ask for, such as **Rewrite Selected Text...** and "Bolo, polish that", still use one.
 
 Cloud cleanup and rewrites use `Qwen/Qwen3.8-27B` through the public Telnyx API by default. Setting `LITELLM_BASE` routes text operations to your own OpenAI-compatible endpoint instead, with `LITELLM_KEY` for authentication and `Kimi-K2.5` as its default model. Set `BOLO_LLM_MODEL` to override the model. Cloud text requests may include nearby text from your focused app. Name repair also sends vocabulary terms.
 
