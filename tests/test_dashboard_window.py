@@ -7,9 +7,12 @@ so no real clipboard, marker, or env file is touched.
 """
 
 import json
+import time
 
-import dashboard_window
+import pytest
+
 import app_window
+import dashboard_window
 
 
 def fixture_dashboard(history=None, **overrides):
@@ -92,32 +95,6 @@ def test_diagnostics_exclude_non_inserts_and_drop_unexpected_fields():
     assert dashboard_window.median_insert_ms(timed) == 811
 
 
-def test_diagnostics_native_selection_tracks_late_background_work():
-    from AppKit import NSButton, NSTextField
-
-    ui = build()
-    refs = ui["refs"]
-
-    def labels():
-        return [str(v.stringValue()) for v in refs["body_view"].subviews()
-                if isinstance(v, NSTextField)]
-
-    refs["nav_diagnostics"].performClick_(None)
-    assert "No dictations this session" in labels()
-    samples = [timing(i) for i in range(10, 0, -1)]
-    dashboard_window.apply_dashboard_update(refs, fixture_dashboard(diagnostics=samples))
-    buttons = [v for v in refs["body_view"].subviews() if isinstance(v, NSButton)]
-    assert len(buttons) == 10 and "Running" in labels()
-    buttons[-1].performClick_(None)
-    assert refs["timing_id"] == 1
-    samples[-1].update(background="updated", background_ms=2200)
-    dashboard_window.apply_dashboard_update(refs, fixture_dashboard(diagnostics=samples))
-    assert "History updated  2.20 s" in labels()
-    samples.insert(0, timing(11, background="off"))
-    dashboard_window.apply_dashboard_update(refs, fixture_dashboard(diagnostics=samples))
-    assert refs["timing_id"] is None and "Not run" in labels()
-
-
 class FakePasteboard:
     """A pasteboard stub capturing one plain-text write."""
 
@@ -131,18 +108,6 @@ class FakePasteboard:
     def setString_forType_(self, text, type_):
         self.written = (text, type_)
         return True
-
-
-def test_validate_dashboard_fills_safe_defaults():
-    validated = dashboard_window.validate_dashboard({})
-    assert validated["hotkey"] == "left_option"
-    assert validated["microphone"] == "default"
-    assert validated["cleanup_mode"] == "auto"
-    assert validated["accessibility_state"] == "unavailable"
-    assert validated["history_limit"] == 10
-    assert validated["history"] == []
-    assert validated["saved_dictations"] == 0
-    assert dashboard_window.validate_dashboard("nope") is None
 
 
 def test_validate_dashboard_keeps_only_contract_fields():
@@ -159,36 +124,6 @@ def test_validate_dashboard_keeps_only_contract_fields():
     ]
 
 
-def test_build_action_emits_the_contract_shape_and_validates():
-    request = dashboard_window.build_action(
-        "save_settings", hotkey="right_shift", microphone="default",
-        cleanup_mode="on",
-    )
-    assert request == {
-        "type": "dashboard_action",
-        "action": "save_settings",
-        "hotkey": "right_shift",
-        "microphone": "default",
-        "cleanup_mode": "on",
-    }
-    assert dashboard_window.build_action("nope") is None
-    assert dashboard_window.build_action("save_settings") is None
-    assert dashboard_window.build_action(
-        "save_settings", hotkey="fn", microphone="", cleanup_mode="auto"
-    ) is None
-    assert dashboard_window.build_action(
-        "save_settings", hotkey="fn", microphone="Mic", cleanup_mode="sometimes"
-    ) is None
-    assert dashboard_window.build_action("refresh") == {
-        "type": "dashboard_action", "action": "refresh",
-    }
-    # The prompts editor opens through the same contract as the other
-    # window-opening actions: the action name alone, no settings values.
-    assert dashboard_window.build_action("open_prompts") == {
-        "type": "dashboard_action", "action": "open_prompts",
-    }
-
-
 def test_emit_request_writes_one_json_line(capsys):
     dashboard_window.emit_request(dashboard_window.build_action("refresh"))
     line = capsys.readouterr().out.strip()
@@ -203,106 +138,9 @@ def test_copy_uses_plain_text_pasteboard():
     assert not dashboard_window.copy_to_pasteboard("", pasteboard=board)
 
 
-def test_timestamp_labels_today_and_older():
-    assert dashboard_window.timestamp_label(0) == "Earlier"
-    assert dashboard_window.timestamp_label(None) == "Earlier"
-    assert dashboard_window.timestamp_label("x") == "Earlier"
-    now = 1700000000000
-    assert dashboard_window.timestamp_label(now, now_ms=now + 1000).startswith("Today")
-    label = dashboard_window.timestamp_label(now - 40 * 86400000, now_ms=now)
-    assert "Today" not in label
-
-
-def test_preview_text_truncates():
-    assert dashboard_window.preview_text("short") == "short"
-    long = "word " * 60
-    assert dashboard_window.preview_text(long).endswith("…")
-    assert len(dashboard_window.preview_text(long)) <= 201
-
-
-def test_usage_summary_prefers_runtime_counters_with_since_date():
-    dashboard = fixture_dashboard()
-    text = dashboard_window.usage_summary(dashboard)
-    assert "Since November 30, 2024" in text
-    assert "244 dictations" in text
-    assert "15230 words" in text
-    # No invented lifetime claims beyond the runtime counters.
-    assert "learned words" not in text.split("Since")[1]
-
-
-def test_usage_summary_falls_back_to_retained_history():
-    dashboard = dashboard_window.validate_dashboard(
-        {"version": "1.9.0", "saved_dictations": 2, "saved_words": 40,
-         "learned_words_count": 1, "history_limit": 10}
-    )
-    text = dashboard_window.usage_summary(dashboard)
-    assert "Last 10 saved dictations: 2 saved, 40 words." in text
-
-
-def test_usage_summary_survives_bad_usage_shapes():
-    dashboard = dashboard_window.validate_dashboard(
-        {"version": "1.9.0", "usage": {"dictations": "many", "words": None},
-         "history_limit": 10}
-    )
-    assert dashboard["usage"]["dictations"] == "many"
-    text = dashboard_window.usage_summary(dashboard)
-    assert "0 dictations, 0 words" in text
-    # Bad top-level usage types fall back to the history summary.
-    fallback = dashboard_window.validate_dashboard(
-        {"version": "1.9.0", "usage": "nope", "history_limit": 10}
-    )
-    assert fallback["usage"] is None
-    assert "Last 10 saved dictations" in dashboard_window.usage_summary(fallback)
-
-
 def test_known_hotkeys_include_right_control_and_function_keys():
     for key in ("right_control", "f1", "f10", "f19"):
         assert key in dashboard_window.KNOWN_HOTKEYS
-
-
-def test_microphone_choices_use_stable_values_with_unique_labels():
-    # Stable uid: values with human labels; duplicate names stay
-    # distinguishable and the System Default row is always first.
-    dashboard = dashboard_window.validate_dashboard(
-        fixture_dashboard(
-            microphone="uid:st-2",
-            microphone_choices=[
-                {"value": "uid:st-1", "label": "Studio Mic (1)"},
-                {"value": "uid:st-2", "label": "Studio Mic (2)"},
-            ],
-        )
-    )
-    rows = dashboard_window.settings_options(dashboard)["microphone"]
-    assert rows[0] == ("default", "System Default")
-    assert ("uid:st-1", "Studio Mic (1)") in rows
-    assert ("uid:st-2", "Studio Mic (2)") in rows
-    values = [value for value, _ in rows]
-    assert len(values) == len(set(values)), "dropdown values must be unique"
-
-
-def test_microphone_choices_keep_disconnected_saved_selection():
-    # A saved-but-disconnected UID must stay selectable so saving an
-    # unrelated setting never clears it from the user's view.
-    dashboard = dashboard_window.validate_dashboard(
-        fixture_dashboard(
-            microphone="uid:gone",
-            microphone_choices=[{"value": "uid:live", "label": "Live Mic"}],
-        )
-    )
-    rows = dashboard_window.settings_options(dashboard)["microphone"]
-    assert ("uid:gone", "uid:gone") in rows
-
-
-def test_microphone_choices_fall_back_to_plain_names_without_choices():
-    # Older payloads without microphone_choices still get a working
-    # dropdown from the plain name list.
-    payload = fixture_dashboard(microphones=["MacBook Pro Microphone"])
-    payload.pop("microphone_choices", None)
-    dashboard = dashboard_window.validate_dashboard(payload)
-    assert dashboard["microphone_choices"] == []
-    rows = dashboard_window.settings_options(dashboard)["microphone"]
-    assert rows[0] == ("default", "System Default")
-    assert ("MacBook Pro Microphone", "MacBook Pro Microphone") in rows
 
 
 def test_build_action_accepts_stable_microphone_values():
@@ -326,466 +164,6 @@ def test_build_action_accepts_stable_microphone_values():
     )
 
 
-def test_selection_retains_microphone_value_across_updates():
-    # An update that arrives while a mic choice is pending must keep the
-    # stable value, never silently revert to the running value.
-    refs = {
-        "dashboard": dashboard_window.validate_dashboard(
-            fixture_dashboard(microphone="uid:st-1")
-        ),
-        "selections": {"microphone": "uid:st-2"},
-        "restart_needed": False,
-        "pending_selections": None,
-        "tab": "settings",
-        "dark": False,
-        "content": None,
-        "palette": lambda: dashboard_window.bolo_brand.palette(dark=False),
-    }
-    fresh = fixture_dashboard(
-        microphone="uid:st-1",
-        microphone_choices=[{"value": "uid:st-2", "label": "Studio Mic"}],
-    )
-    before = dict(refs["selections"])
-    # apply_dashboard_update with no content view still runs the full
-    # selection bookkeeping: the retention rule is testable without a
-    # real window body.
-    updated = fixture_dashboard(
-        microphone="uid:st-1",
-        microphone_choices=[{"value": "uid:st-2", "label": "Studio Mic"}],
-    )
-    refs["dashboard"] = dashboard_window.validate_dashboard(updated)
-    dashboard_window.apply_dashboard_update(refs, updated)
-    assert refs["selections"]["microphone"] == before["microphone"]
-
-
-def test_dashboard_state_keeps_default_when_no_choice_saved():
-    dashboard = dashboard_window.validate_dashboard(fixture_dashboard())
-    assert dashboard["microphone"] == "default"
-    rows = dashboard_window.settings_options(dashboard)["microphone"]
-    assert rows[0] == ("default", "System Default")
-    options = dashboard_window.settings_options(fixture_dashboard())
-    values = [value for value, _ in options["hotkey"]]
-    assert "right_control" in values and "f19" in values
-
-
-def test_activity_summary_names_retained_scope():
-    dashboard = dashboard_window.validate_dashboard(
-        {"version": "1.9.0", "history_limit": 10,
-         "saved_dictations": 3, "saved_words": 57, "learned_words_count": 2}
-    )
-    text = dashboard_window.activity_summary(dashboard)
-    assert "Last 10 saved dictations" in text
-    assert "3 saved" in text and "57 words" in text and "2 learned words" in text
-
-
-def test_permission_lines_match_states():
-    assert "granted" in dashboard_window.permission_line("ok")
-    assert "needs a grant" in dashboard_window.permission_line("warn")
-    assert "could not be checked" in dashboard_window.permission_line("unavailable")
-
-
-def test_build_dashboard_ui_window_shape_and_no_activation():
-    ui = build()
-    window = ui["window"]
-    assert window.title() == "Bolo"
-    # Content bounds, not the outer frame (which carries the title bar).
-    content = window.contentView().bounds()
-    assert content.size.width == 940.0
-    assert content.size.height == 650.0
-    minimum = window.contentMinSize()
-    assert minimum.width == 940.0 and minimum.height == 650.0
-    assert ui["accessibility"] is None
-    assert ui["refs"]["preview"] is True
-    assert ui["refs"]["tab"] == "home"
-    assert ui["refs"]["dashboard"]["history_limit"] == 10
-
-
-def test_controller_copy_action_copies_selected_text():
-    ui = build()
-    refs = ui["refs"]
-    refs["pasteboard"] = FakePasteboard()
-    refs["controller"].copyText_(None)
-    assert refs["pasteboard"].written[0].startswith("Meeting notes")
-
-
-def test_controller_save_settings_emits_contract_json():
-    ui = build()
-    refs = ui["refs"]
-    emitted = []
-    refs["emitter"] = emitted.append
-    refs["controller"].saveSettings_(None)
-    assert emitted == [{
-        "type": "dashboard_action",
-        "action": "save_settings",
-        "hotkey": "right_option",
-        "microphone": "default",
-        "cleanup_mode": "auto",
-    }]
-
-
-def test_local_grammar_settings_round_trip():
-    ui = build()
-    refs = ui["refs"]
-    dashboard_window.select_tab(refs, "settings")
-    refs["popup_cleanup"].selectItemWithTitle_("Grammar (local)")
-    emitted = []
-    refs["emitter"] = emitted.append
-    refs["controller"].saveSettings_(None)
-    assert emitted[-1]["cleanup_mode"] == "grammar"
-    assert dashboard_window.validate_dashboard(fixture_dashboard(cleanup_mode="grammar"))["cleanup_mode"] == "grammar"
-
-
-def test_controller_simple_actions_emit_their_requests():
-    ui = build()
-    refs = ui["refs"]
-    emitted = []
-    refs["emitter"] = emitted.append
-    refs["controller"].refreshNow_(None)
-    refs["controller"].openSetup_(None)
-    refs["controller"].openLearned_(None)
-    refs["controller"].openPrompts_(None)
-    refs["controller"].restartBolo_(None)
-    assert [request["action"] for request in emitted] == [
-        "refresh", "open_setup", "open_learned", "open_prompts", "restart",
-    ]
-
-
-def test_dashboard_update_keeps_tab_and_selection():
-    ui = build()
-    refs = ui["refs"]
-    dashboard_window.select_tab(refs, "settings")
-    refs["popup_hotkey"].selectItemWithTitle_("Left Option")
-    refs["selections"]["hotkey"] = "left_option"
-    fresh = fixture_dashboard(history=[], saved_dictations=0, saved_words=0)
-    assert dashboard_window.apply_dashboard_update(refs, fresh)
-    assert refs["tab"] == "settings"
-    assert refs["selections"]["hotkey"] == "left_option"
-    assert refs["dashboard"]["saved_words"] == 0
-
-
-def test_save_reply_with_restart_keeps_pending_draft():
-    ui = build()
-    refs = ui["refs"]
-    dashboard_window.select_tab(refs, "settings")
-    refs["popup_hotkey"].selectItemWithTitle_("Right Shift")
-    refs["popup_cleanup"].selectItemWithTitle_("On")
-    emitted = []
-    refs["emitter"] = emitted.append
-    refs["controller"].saveSettings_(None)
-    # The reply's dashboard still reports the running (stale) values.
-    reply = {
-        "type": "dashboard_action_reply",
-        "ok": True,
-        "restart_needed": True,
-        "message": "Saved. Restart Bolo to apply.",
-        "dashboard": fixture_dashboard(history=[], hotkey="right_option",
-                                       cleanup_mode="auto"),
-    }
-    assert dashboard_window.apply_dashboard_action_reply(refs, reply)
-    assert refs["selections"] == {
-        "hotkey": "right_shift", "microphone": "default", "cleanup_mode": "on",
-    }
-    assert not refs["restart_button"].isHidden()
-    # A refresh carrying the stale values must not revert the draft.
-    dashboard_window.apply_dashboard_update(
-        refs, fixture_dashboard(history=[], hotkey="right_option", cleanup_mode="auto")
-    )
-    assert refs["selections"]["hotkey"] == "right_shift"
-    # Repeated save still sends the draft values.
-    emitted.clear()
-    refs["controller"].saveSettings_(None)
-    assert emitted[-1]["hotkey"] == "right_shift"
-    assert emitted[-1]["cleanup_mode"] == "on"
-
-
-def test_reply_without_restart_needed_keeps_existing_flag():
-    ui = build()
-    refs = ui["refs"]
-    dashboard_window.select_tab(refs, "settings")
-    refs["restart_needed"] = True
-    reply = {
-        "type": "dashboard_action_reply",
-        "ok": True,
-        "dashboard": fixture_dashboard(history=[]),
-    }
-    dashboard_window.apply_dashboard_action_reply(refs, reply)
-    assert refs["restart_needed"] is True
-    reply["restart_needed"] = False
-    dashboard_window.apply_dashboard_action_reply(refs, reply)
-    assert refs["restart_needed"] is False
-
-
-def test_failed_save_keeps_restart_flag_clears_draft():
-    ui = build()
-    refs = ui["refs"]
-    refs["restart_needed"] = True
-    reply = {"type": "dashboard_action_reply", "ok": False, "message": "Could not save."}
-    assert dashboard_window.apply_dashboard_action_reply(refs, reply)
-    assert refs["restart_needed"] is True
-    assert refs["pending_selections"] is None
-    assert refs["settings_status_ok"] is False
-
-
-def test_activate_is_noop_in_preview():
-    ui = build()
-    assert dashboard_window.apply_dashboard_activate(ui["refs"]) is False
-
-
-def test_app_window_build_ui_routes_dashboard_payload():
-    ui = app_window.build_ui(fixture_payload(), preview=True)
-    assert ui["dashboard"] is True
-    assert ui["window"].title() == "Bolo"
-    assert ui["accessibility"] is None
-    assert ui["refs"]["tab"] == "home"
-
-
-def test_app_window_run_loop_dispatches_update_and_activate(monkeypatch):
-    from test_app_window import _LineStdin, _loop_fixtures
-
-    app_window.reset_state()
-    ui = app_window.build_ui(fixture_payload(), preview=True)
-    refs = ui["refs"]
-    activations = []
-    monkeypatch.setattr(dashboard_window, "apply_dashboard_activate",
-                        lambda refs, live: activations.append(live) or True)
-    lines = _LineStdin([
-        json.dumps({"type": "dashboard_update", "dashboard":
-                    fixture_dashboard(history=[], saved_dictations=0)}),
-        json.dumps({"type": "dashboard_activate"}),
-        "",
-    ])
-    monkeypatch.setattr(app_window.sys, "stdin", lines)
-    monkeypatch.setattr(app_window.select, "select", lambda *a, **k: ([lines], [], []))
-    loop = _loop_fixtures(monkeypatch, ui)
-    assert app_window.run_event_loop(ui) is False
-    assert refs["dashboard"]["saved_dictations"] == 0
-    assert refs["tab"] == "home"
-    assert activations == [True]
-    assert loop.app.ran == 1
-    assert loop.app.stops
-    assert loop.app.posts
-    assert loop.timer.invalidated == 1
-    assert "pump" not in ui
-    app_window.reset_state()
-
-
-def test_dashboard_close_stops_native_run(monkeypatch):
-    from types import SimpleNamespace
-    from test_app_window import _loop_fixtures, _quiet_stdin
-
-    app_window.reset_state()
-    ui = app_window.build_ui(fixture_payload(), preview=True)
-    _quiet_stdin(monkeypatch)
-    loop = _loop_fixtures(monkeypatch, ui)
-    loop.app.queue = [SimpleNamespace(
-        handler=lambda app: ui["refs"]["controller"].windowWillClose_(None)
-    )]
-    assert app_window.run_event_loop(ui) is True
-    assert loop.app.ran == 1
-    assert loop.app.stops
-    assert loop.app.posts
-    assert loop.timer.invalidated == 1
-    assert loop.app.queue == []
-    assert "pump" not in ui
-    app_window.reset_state()
-
-
-def test_app_window_run_loop_ignores_update_on_wizard_ui():
-    # A wizard UI (no dashboard flag) must never see dashboard dispatch.
-    ui = {"window": None, "run_loop": (None, None, None)}
-    assert app_window.apply_dashboard_message(ui, {"type": "dashboard_update"}, "") is False
-
-
-def test_sidebar_status_reflects_real_state():
-    ok_ui = build(dashboard=fixture_dashboard(accessibility_state="ok"))
-    refs = ok_ui["refs"]
-    assert refs["sidebar_status_label"].stringValue() == "Ready"
-    warn_ui = build(
-        dashboard=fixture_dashboard(accessibility_state="warn")
-    )
-    refs = warn_ui["refs"]
-    assert refs["sidebar_status_label"].stringValue() == "Setup needed"
-    # A dashboard_update refreshes the honest status line in place.
-    dashboard_window.apply_dashboard_update(
-        refs, fixture_dashboard(accessibility_state="unavailable")
-    )
-    assert refs["sidebar_status_label"].stringValue() == "Check setup"
-
-
-def test_usage_counts_are_actual_numbers_with_honest_scope():
-    dashboard = dashboard_window.validate_dashboard(fixture_dashboard())
-    dictations, words, scope = dashboard_window.usage_counts(dashboard)
-    assert (dictations, words) == (244, 15230)
-    assert scope.startswith("Since ")
-    fallback = dashboard_window.validate_dashboard(
-        fixture_dashboard(usage=None)
-    )
-    dictations, words, scope = dashboard_window.usage_counts(fallback)
-    assert scope.startswith("Last 10 saved")
-
-
-def test_empty_and_long_views_do_not_overflow_and_no_marker(tmp_path):
-    marker = tmp_path / "onboarding.json"
-    empty = build(dashboard=fixture_dashboard(history=[]))
-    assert empty["refs"]["dashboard"]["history"] == []
-    dashboard_window.select_tab(empty["refs"], "dictations")
-    long_text = ("Repeated phrase for overflow. " * 120).strip()
-    long_entry = {
-        "text": long_text, "raw": long_text,
-        "created_at_ms": 1700000000000, "edited_after_insert": False,
-    }
-    ui = build(dashboard=fixture_dashboard(history=[long_entry] * 12))
-    dashboard_window.select_tab(ui["refs"], "dictations")
-    content = ui["window"].contentView()
-    body = ui["refs"]["body_view"]
-    # The main area spans the full window height, right of the sidebar.
-    assert body.frame().size.height <= 650 + 4
-    assert body.frame().origin.x >= dashboard_window.SIDEBAR_W
-    # Offscreen render only; nothing wrote the marker.
-    assert not marker.exists()
-    # The long transcript lives in a scrollable view, not in a label that
-    # would push past the window height.
-    assert not marker.exists()
-
-
-def test_resizable_window_grows_and_keeps_sidebar_and_main_layout():
-    ui = build()
-    refs = ui["refs"]
-    window = ui["window"]
-    content = window.contentView()
-    for width, height in ((1200.0, 800.0), (940.0, 650.0)):
-        content.setFrameSize_((width, height))
-        dashboard_window.select_tab(refs, "settings")
-        body = refs["body_view"]
-        body_frame = body.frame()
-        # The main area always sits right of the fixed sidebar and fills
-        # the rest of the window in both axes.
-        assert body_frame.origin.x == float(dashboard_window.SIDEBAR_W)
-        assert body_frame.size.width == width - dashboard_window.SIDEBAR_W
-        assert body_frame.origin.y == 0.0
-        assert body_frame.size.height == height
-        sidebar = refs["sidebar"]
-        sidebar_frame = sidebar.frame()
-        # The sidebar keeps its width and runs the full window height.
-        assert sidebar_frame.size.width == float(dashboard_window.SIDEBAR_W)
-        assert sidebar_frame.size.height == height
-        # Status, version, and nav stay inside the sidebar bounds.
-        for key in ("sidebar_status_label", "sidebar_version_label"):
-            view = refs[key]
-            frame = view.frame()
-            assert frame.size.width <= sidebar_frame.size.width
-            assert frame.origin.y >= 0
-            assert frame.origin.y + frame.size.height <= height
-            assert frame.size.height <= 18
-        for tab in dashboard_window.TABS:
-            button = refs["nav_" + tab]
-            assert button.isHidden() is False
-            assert button.frame().size.width > 0
-            assert button.superview() is sidebar
-        # The window can still shrink back to the minimum content size.
-        minimum = window.contentMinSize()
-        assert minimum.width == 940.0 and minimum.height == 650.0
-
-
-def test_settings_selectors_are_visible_inside_their_group():
-    for dark in (False, True):
-        ui = build(dark=dark)
-        refs = ui["refs"]
-        dashboard_window.select_tab(refs, "settings")
-        popups = [refs[key] for key in ("popup_hotkey", "popup_microphone", "popup_cleanup")]
-        group = popups[0].superview()
-        assert all(popup.superview() is group for popup in popups)
-        bounds = group.bounds()
-        for popup in popups:
-            frame = popup.frame()
-            assert frame.origin.y >= 0
-            assert frame.origin.y + frame.size.height <= bounds.size.height
-            assert frame.origin.x + frame.size.width <= bounds.size.width
-            assert popup.isHidden() is False
-        # The body is flipped, so the visually top selector (dictation
-        # key) carries the smallest y: rows stack downward with y growing.
-        assert popups[0].frame().origin.y < popups[1].frame().origin.y < popups[2].frame().origin.y
-
-
-def test_all_history_entries_reachable_through_list_scroll():
-    """Ten entries all exist in the list's document view, so each stays
-    reachable by scrolling; none is dropped at the visible bottom."""
-    entries = [
-        {
-            "text": "Dictation number {0} for scroll coverage.".format(i),
-            "raw": "dictation number {0}".format(i),
-            "created_at_ms": 1700000000000 + i * 60000,
-            "edited_after_insert": False,
-        }
-        for i in range(10)
-    ]
-    ui = build(dashboard=fixture_dashboard(history=entries))
-    refs = ui["refs"]
-    dashboard_window.select_tab(refs, "dictations")
-    body = refs["body_view"]
-    from AppKit import NSScrollView
-
-    scroll = None
-    for sub in body.subviews():
-        # The de-boxed detail transcript is also a scroll view on the
-        # body; the list is built first, so the first match is the list.
-        if isinstance(sub, NSScrollView):
-            scroll = sub
-            break
-    assert scroll is not None, "the dictations list must live in a scroll view"
-    doc = scroll.documentView()
-    assert doc is not None
-    row_h = doc.bounds().size.height / len(entries)
-    # Every entry has a row inside the flipped document view extent, so
-    # each is reachable by scrolling, regardless of visible height.
-    assert doc.bounds().size.height >= len(entries) * dashboard_window.HOME_ROW_H - 1
-    # The scroll view clips to the visible area; the document extends past it.
-    assert scroll.frame().size.height < doc.bounds().size.height
-    # The detail pane shows the selected entry's real text.
-    text = doc.subviews()[0].subviews()[-2].stringValue()
-    assert text == entries[0]["text"]
-
-
-def test_history_selection_and_raw_toggle_preserve_visible_row():
-    from AppKit import NSButton
-    entries = [dict(text="Entry {0}".format(i), raw="raw {0}".format(i),
-                    created_at_ms=1700000000000 + i * 60000,
-                    edited_after_insert=False) for i in range(10)]
-    refs = build(dashboard=fixture_dashboard(history=entries))["refs"]
-    dashboard_window.select_tab(refs, "dictations")
-    button = NSButton.alloc().init()
-    button.setTag_(9)
-    refs["controller"].selectDictation_(button)
-    scroll = refs["history_scroll"]
-    visible = scroll.contentView().bounds()
-    assert visible.origin.y > 0
-    assert visible.origin.y + visible.size.height >= 10 * dashboard_window.HOME_ROW_H - 1
-    offset = visible.origin.y
-    refs["controller"].toggleRaw_(None)
-    assert abs(refs["history_scroll"].contentView().bounds().origin.y - offset) < 1
-    assert refs["detail_scroll"].documentView().string() == "raw 9"
-
-
-def test_long_transcript_last_character_is_reachable():
-    from Foundation import NSMakeRange
-    entry = dict(text="A long transcript with a final sentence. " * 300 + "END.",
-                 raw="raw text", created_at_ms=1700000000000,
-                 edited_after_insert=False)
-    refs = build(dashboard=fixture_dashboard(history=[entry]))["refs"]
-    dashboard_window.select_tab(refs, "dictations")
-    scroll = refs["detail_scroll"]
-    view = scroll.documentView()
-    last = NSMakeRange(len(view.string()) - 1, 1)
-    view.scrollRangeToVisible_(last)
-    layout = view.layoutManager()
-    glyph = layout.glyphRangeForCharacterRange_actualCharacterRange_(last, None)[0]
-    rect = layout.boundingRectForGlyphRange_inTextContainer_(glyph, view.textContainer())
-    visible = scroll.contentView().bounds()
-    assert visible.origin.y > 0
-    assert rect.origin.y + view.textContainerInset().height >= visible.origin.y
-    assert rect.origin.y + rect.size.height + view.textContainerInset().height <= visible.origin.y + visible.size.height + 1
-
-
 def failed_row(recording_id="1800000000000", **overrides):
     row = {
         "id": recording_id,
@@ -796,14 +174,6 @@ def failed_row(recording_id="1800000000000", **overrides):
     }
     row.update(overrides)
     return row
-
-
-def _button(tag):
-    from AppKit import NSButton
-
-    button = NSButton.alloc().init()
-    button.setTag_(tag)
-    return button
 
 
 def test_validate_dashboard_keeps_only_valid_failed_recordings():
@@ -823,92 +193,512 @@ def test_validate_dashboard_keeps_only_valid_failed_recordings():
     assert dashboard_window.validate_dashboard(fixture_dashboard())["failed_audio"] == []
 
 
+# ---- pure helpers ----
+
+
+def test_validate_dashboard_fills_safe_defaults():
+    data = dashboard_window.validate_dashboard({})
+    assert data["hotkey"] == "right_option"
+    assert data["cleanup_mode"] == "auto" and data["language"] == "en-US"
+    assert data["phase"] == "idle" and data["accessibility_state"] == "unavailable"
+    assert data["history"] == [] and data["taught"] == [] and data["update"] is None
+    assert data["learning"]["pairs"] == [] and data["prompts"]["profiles"] == []
+    assert dashboard_window.validate_dashboard([]) is None
+    # One bad field never breaks the others.
+    data = dashboard_window.validate_dashboard({
+        "microphones": 4, "history": "x", "cleanup_mode": "loud", "usage": [],
+        "learning": {"pairs": [{"misheard": "a"}, 5]}, "taught": [{"kind": "??", "write": "x"}],
+        "offline_models": [{"id": "klingon", "state": "ready"}], "update": {"url": "x"},
+        "version": "2"})
+    assert data["version"] == "2" and data["microphones"] == [] and data["usage"] is None
+    assert data["learning"]["pairs"] == [] and data["taught"] == []
+    assert data["offline_models"] == [] and data["update"] is None
+
+
+def test_build_action_checks_every_value():
+    build = dashboard_window.build_action
+    assert build("save_settings", language="en-IN") == {
+        "type": "dashboard_action", "action": "save_settings", "language": "en-IN"}
+    assert build("save_settings") is None
+    assert build("save_settings", hotkey="spacebar") is None
+    assert build("save_settings", history_limit=10) is None
+    assert build("add_word", heard=" jay  son ", write=" JSON ") == {
+        "type": "dashboard_action", "action": "add_word", "heard": "jay son", "write": "JSON"}
+    assert build("add_word", heard="jason", write="  ") is None
+    assert build("add_word", heard="", write="x" * 201) is None
+    assert build("remove_word", kind="term", heard="", write="JSON")["kind"] == "term"
+    assert build("remove_word", kind="other", heard="", write="JSON") is None
+    assert build("bind_app", bundle_id="com.apple.mail", name="Mail", profile="email")
+    assert build("bind_app", bundle_id="com.apple.mail", name="Mail", profile="poem") is None
+    assert build("unbind_app", bundle_id="../etc") is None
+    assert build("download_model", model="english") and build("download_model", model="x") is None
+    assert build("open_log") and build("open_log", path="/etc/passwd") is None
+    assert build("erase_disk") is None
+
+
 def test_failed_audio_actions_carry_only_a_valid_id():
-    assert dashboard_window.build_action("retry_failed_audio", recording_id="1800000000000") == {
-        "type": "dashboard_action", "action": "retry_failed_audio", "id": "1800000000000",
-    }
-    assert dashboard_window.build_action(
-        "delete_failed_audio", recording_id="1800000000000-3"
-    )["id"] == "1800000000000-3"
-    for bad in (None, "", "../env", "12a", "1-99999"):
-        assert dashboard_window.build_action("retry_failed_audio", recording_id=bad) is None
+    build = dashboard_window.build_action
+    assert build("retry_failed_audio", id="1800000000000-2") == {
+        "type": "dashboard_action", "action": "retry_failed_audio", "id": "1800000000000-2"}
+    for bad in ("../../env", "", None, 5, "18; rm"):
+        assert build("delete_failed_audio", id=bad) is None
 
 
-def test_duration_label_reads_like_a_player():
-    assert dashboard_window.duration_label(12400) == "0:12"
-    assert dashboard_window.duration_label(61000) == "1:01"
-    assert dashboard_window.duration_label(None) == "0:00"
+def test_day_labels():
+    now = int(time.mktime((2026, 12, 9, 15, 0, 0, 0, 0, -1)) * 1000)
+    day = 86400000
+    assert dashboard_window.day_label(now - 1000, now) == "Today"
+    assert dashboard_window.day_label(now - day, now) == "Yesterday"
+    assert dashboard_window.day_label(now - 3 * day, now) == "Sunday"
+    assert dashboard_window.day_label(now - 30 * day, now) == "November 9"
+    assert dashboard_window.day_label(now - 365 * day, now) == "December 9, 2025"
+    assert dashboard_window.day_label(0, now) == "Earlier"
 
 
-def test_failed_recordings_lead_the_dictations_list_with_retry_and_delete():
-    refs = build(dashboard=fixture_dashboard(failed_audio=[failed_row()]))["refs"]
-    dashboard_window.select_tab(refs, "dictations")
-    # A dictation stays selected until the failed row is clicked.
-    assert refs["selected_failed_id"] is None
-    emitted = []
-    refs["emitter"] = emitted.append
-    refs["controller"].selectFailed_(_button(0))
-    assert refs["selected_failed_id"] == "1800000000000"
-    assert refs["failed_reason_label"].stringValue() == "The speech service timed out."
-    assert refs["failed_retry_button"].isEnabled()
-    refs["controller"].retryFailed_(refs["failed_retry_button"])
-    refs["controller"].deleteFailed_(refs["failed_delete_button"])
-    assert emitted == [
-        {"type": "dashboard_action", "action": "retry_failed_audio", "id": "1800000000000"},
-        {"type": "dashboard_action", "action": "delete_failed_audio", "id": "1800000000000"},
-    ]
-    # The document view holds a row for the failed recording and the dictation.
-    doc = refs["history_scroll"].documentView()
-    assert doc.bounds().size.height >= 2 * dashboard_window.HOME_ROW_H - 1
+def test_usage_line_reports_only_real_counts():
+    line = dashboard_window.usage_line(fixture_dashboard())
+    assert line.startswith("244 dictations, 15,230 words since November ")
+    assert dashboard_window.usage_line({"usage": None}) == ""
+    assert dashboard_window.usage_line({"usage": {"dictations": 1, "words": True}}) \
+        == "1 dictation, 0 words"
 
 
-def test_only_failed_recordings_skip_the_empty_state():
-    refs = build(dashboard=fixture_dashboard(
-        history=[], saved_dictations=0, failed_audio=[failed_row(reason=None)],
-    ))["refs"]
-    dashboard_window.select_tab(refs, "dictations")
-    assert refs["selected_failed_id"] == "1800000000000"
-    # Without a known reason the detail still says what happened.
-    assert "could not transcribe" in refs["failed_reason_label"].stringValue()
+def test_microphone_choices():
+    choices = [{"value": "default", "label": "x"}, {"value": "uid:1", "label": "Mic"},
+               {"value": "uid:2", "label": "Mic (2)"}, {"value": "uid:1", "label": "again"}]
+    data = dashboard_window.validate_dashboard(fixture_dashboard(microphone_choices=choices))
+    assert dashboard_window.microphone_choices(data) == [
+        ("default", "System default"), ("uid:1", "Mic"), ("uid:2", "Mic (2)")]
+    # A saved microphone that is unplugged stays selectable.
+    data["microphone"] = "name:Studio"
+    assert ("name:Studio", "name:Studio") in dashboard_window.microphone_choices(data)
+    # Older runtimes send plain names only.
+    data = dashboard_window.validate_dashboard(fixture_dashboard())
+    assert dashboard_window.microphone_choices(data)[1][1] == "MacBook Pro Microphone"
 
 
-def test_a_running_retry_disables_both_actions():
-    refs = build(dashboard=fixture_dashboard(
-        history=[], failed_audio=[failed_row(retrying=True)],
-    ))["refs"]
-    dashboard_window.select_tab(refs, "dictations")
-    assert not refs["failed_retry_button"].isEnabled()
-    assert not refs["failed_delete_button"].isEnabled()
+def test_search_matches_every_word_in_text_or_raw():
+    items = dashboard_window.dictation_items(dashboard_window.validate_dashboard(
+        fixture_dashboard(failed_audio=[failed_row()])))
+    assert len(items) == 2 and items[0]["kind"] == "failed"
+    assert dashboard_window.search_items(items, "") == items
+    assert len(dashboard_window.search_items(items, "review DESIGN")) == 1
+    assert dashboard_window.search_items(items, "design lunch") == []
 
 
-def test_failed_audio_replies_stay_on_the_dictations_page():
-    refs = build(dashboard=fixture_dashboard(failed_audio=[failed_row()]))["refs"]
-    dashboard_window.select_tab(refs, "dictations")
-    refs["controller"].selectFailed_(_button(0))
-    before = refs.get("settings_status_text")
-    retrying = fixture_dashboard(failed_audio=[failed_row(retrying=True)])
-    assert dashboard_window.apply_dashboard_action_reply(refs, {
-        "type": "dashboard_action_reply", "scope": "failed_audio", "ok": True,
-        "message": "Retrying.", "dashboard": retrying,
-    })
-    assert refs["failed_retry_button"].title() == "Retrying…"
-    assert not refs["failed_retry_button"].isEnabled()
-    # A failed retry keeps the recording and says so beside the actions.
-    assert dashboard_window.apply_dashboard_action_reply(refs, {
-        "type": "dashboard_action_reply", "scope": "failed_audio", "ok": False,
-        "message": "Retry failed. The recording is still kept.",
-        "dashboard": fixture_dashboard(failed_audio=[failed_row()]),
-    })
-    assert refs["failed_status_label"].stringValue() == "Retry failed. The recording is still kept."
-    assert refs["failed_retry_button"].isEnabled()
-    assert refs.get("settings_status_text") == before
-    assert not refs.get("pending_selections")
-    # The retry succeeded: the recording is gone and the new dictation
-    # is selected instead.
-    done = fixture_dashboard(failed_audio=[])
-    assert dashboard_window.apply_dashboard_action_reply(refs, {
-        "type": "dashboard_action_reply", "scope": "failed_audio", "ok": True,
-        "message": "Transcribed.", "dashboard": done,
-    })
-    assert refs["selected_failed_id"] is None
-    assert refs["selected_index"] == 0
+# ---- the window ----
+
+
+def words_payload(tmp_path, pairs):
+    path = tmp_path / "learned.json"
+    path.write_text(json.dumps({"corrections": {
+        heard: {"corrected": write, "count": count, "last_used": 1}
+        for heard, write, count in pairs}}))
+    return path, {"file": str(path), "confirmations": 2, "pairs": [
+        {"misheard": heard, "corrected": write, "count": count, "active": count >= 2}
+        for heard, write, count in pairs]}
+
+
+def prompts_payload(tmp_path, **override):
+    return {"file": str(tmp_path / "prompts.json"), "cap": 2048, "profiles": [
+        dict({"key": key, "label": key.title(), "builtin": "Built in " + key, "apps": []},
+             **(override if key == "email" else {}))
+        for key in ("default", "email", "chat", "notes")]}
+
+
+def open_view(page="dictations", dashboard=None, **changes):
+    pytest.importorskip("AppKit")
+    ui = build(dashboard or fixture_dashboard(**changes))
+    view = ui["dashboard"]
+    view.sent = []
+    view.emitter = view.sent.append
+    view.installed = lambda bundle: True
+    view.show(page)
+    return view
+
+
+def texts(view):
+    from AppKit import NSTextField
+
+    out = [str(view.stringValue())] if isinstance(view, NSTextField) else []
+    for child in view.subviews():
+        out += texts(child)
+    return out
+
+
+def click(view, name):
+    view.parts[name].performClick_(None)
+
+
+def test_window_is_built_without_showing_or_taking_focus():
+    pytest.importorskip("AppKit")
+    ui = build()
+    assert ui["preview"] is True
+    assert not ui["window"].isVisible()
+    assert ui["dashboard"].activate() is False
+    assert not ui["window"].isVisible()
+
+
+@pytest.mark.parametrize("dark", (False, True))
+@pytest.mark.parametrize("page", dashboard_window.PAGES)
+def test_every_page_stays_inside_the_window_at_every_size(page, dark, tmp_path):
+    pytest.importorskip("AppKit")
+    _, learning = words_payload(tmp_path, [("bow low", "Bolo", 1), ("tell nix", "Telnyx", 3)])
+    ui = build(fixture_dashboard(
+        learning=learning, prompts=prompts_payload(tmp_path), failed_audio=[failed_row()],
+        diagnostics=[timing(i) for i in range(10)]), dark=dark)
+    view = ui["dashboard"]
+    view.show(page)
+    for size in ((1040, 680), dashboard_window.MIN_SIZE, (1500, 1000)):
+        view.window.setContentSize_(size)
+        body = view.parts["body"]
+        assert body.frame().size.width == size[0] - dashboard_window.SIDEBAR_W
+        for child in body.subviews():
+            frame = child.frame()
+            assert frame.origin.x >= 0 and frame.origin.y >= 0
+            assert frame.origin.x + frame.size.width <= body.bounds().size.width + 1, child
+            assert frame.origin.y + frame.size.height <= body.bounds().size.height + 1, child
+
+
+def test_first_run_names_the_key_and_goes_away_with_the_first_dictation():
+    view = open_view(history=[], hotkey="fn")
+    assert "Hold fn and say something" in texts(view.content)
+    view.apply_update(fixture_dashboard(hotkey="fn"))
+    assert "hero" not in view.parts
+    assert "Meeting notes for the design review." in str(view.parts["text"].string())
+
+
+def rows(count):
+    return [{"text": "Dictation number {0}".format(i), "raw": "um dictation {0}".format(i),
+             "created_at_ms": 1700000000000 - i * 60000} for i in range(count)]
+
+
+def test_select_copy_and_raw_version():
+    view = open_view(history=rows(3))
+    board = view.pasteboard = FakePasteboard()
+    keys = list(view.parts["row_views"])
+    view.parts["row_views"][keys[1]].performClick_(None)
+    click(view, "copy")
+    assert board.written[0] == "Dictation number 1"
+    assert str(view.parts["copy"].title()) == "Copied"
+    view.parts["versions"][True].performClick_(None)
+    assert str(view.parts["text"].string()) == "um dictation 1"
+    # The other version has not been copied yet.
+    assert str(view.parts["copy"].title()) == "Copy"
+    click(view, "copy")
+    assert board.written[0] == "um dictation 1"
+
+
+def test_arrow_keys_walk_the_list_and_stop_at_the_ends():
+    view = open_view(history=rows(3))
+    keys = list(view.parts["row_views"])
+    view.move(-1)
+    assert view.selected == keys[0]
+    view.move(1)
+    view.move(1)
+    view.move(1)
+    assert view.selected == keys[2]
+
+
+def test_new_dictation_is_followed_only_when_the_newest_was_open():
+    view = open_view(history=rows(2))
+    newer = [{"text": "Just now", "raw": "just now", "created_at_ms": 1700000090000}]
+    view.apply_update(fixture_dashboard(history=newer + rows(2)))
+    assert view.selected == "t1700000090000"
+    view.select(list(view.parts["row_views"])[2])
+    kept = view.selected
+    newest = [{"text": "Later", "raw": "later", "created_at_ms": 1700000099000}]
+    view.apply_update(fixture_dashboard(history=newest + newer + rows(2)))
+    assert view.selected == kept
+    # Deleted from under the reader: fall back to the newest.
+    view.apply_update(fixture_dashboard(history=newest))
+    assert view.selected == "t1700000099000"
+
+
+def test_all_rows_and_the_end_of_a_long_dictation_can_be_reached():
+    long = "We should agree on this first. " * 400 + "THE END"
+    view = open_view(history=[{"text": long, "raw": long, "created_at_ms": 1700000001000}]
+                     + rows(40))
+    last = list(view.parts["row_views"].values())[-1].frame()
+    document = view.parts["rows"].frame().size.height
+    assert last.origin.y + last.size.height <= document
+    text = view.parts["text"]
+    text.layoutManager().ensureLayoutForTextContainer_(text.textContainer())
+    used = text.layoutManager().usedRectForTextContainer_(text.textContainer())
+    assert text.frame().size.height >= used.size.height
+    assert text.enclosingScrollView().hasVerticalScroller()
+
+
+def test_scroll_bars_never_cover_the_rows():
+    from AppKit import NSScrollerStyleLegacy, NSScrollerStyleOverlay
+
+    view = open_view(history=rows(40))
+    for name in ("rows", "text"):
+        scroll = view.parts[name].enclosingScrollView()
+        scroll.setScrollerStyle_(NSScrollerStyleLegacy)
+        assert scroll.scrollerStyle() == NSScrollerStyleOverlay
+
+
+def test_search_filters_the_list_and_survives_an_update():
+    view = open_view(history=rows(12))
+    view.search("number 11")
+    assert len(view.parts["row_views"]) == 1
+    view.apply_update(fixture_dashboard(history=rows(12)))
+    assert len(view.parts["row_views"]) == 1
+    view.search("nothing like it")
+    assert "Nothing matches that search." in texts(view.parts["rows"])
+
+
+def test_failed_recording_offers_retry_and_delete():
+    view = open_view(history=[], failed_audio=[failed_row()])
+    assert "Not transcribed, 12 seconds" in str(
+        list(view.parts["row_views"].values())[0].accessibilityLabel())
+    click(view, "retry")
+    click(view, "delete")
+    assert [(item["action"], item["id"]) for item in view.sent] == [
+        ("retry_failed_audio", "1800000000000"), ("delete_failed_audio", "1800000000000")]
+    view.apply_reply({"type": "dashboard_action_reply", "ok": False, "scope": "failed_audio",
+                      "message": "Still no connection."})
+    assert view.page == "dictations" and "Still no connection." in texts(view.content)
+    view.apply_update(fixture_dashboard(history=[], failed_audio=[failed_row(retrying=True)]))
+    assert not view.parts["retry"].isEnabled() and not view.parts["delete"].isEnabled()
+    assert str(view.parts["retry"].title()) == "Trying again"
+
+
+def test_phase_lights_the_key_only_while_the_microphone_is_on():
+    view = open_view()
+    ui = {"dashboard": view}
+    for phase, live in (("dictating", True), ("thinking", False), ("connecting", True),
+                        ("idle", False), (None, False)):
+        assert app_window.apply_dashboard_message(ui, {"type": "dashboard_phase", "phase": phase})
+        assert bool(view.parts["keycap"].live) is live
+        assert str(view.parts["hold"].stringValue()) == ("Listening" if live else "Hold to talk")
+
+
+def test_fix_word_brings_the_selected_words_along():
+    view = open_view(history=[{"text": "\U0001F600 ask Shunade today", "raw": "x",
+                               "created_at_ms": 5}])
+    view.parts["text"].setSelectedRange_((7, 7))
+    click(view, "fix")
+    assert view.page == "words"
+    assert str(view.parts["heard"].stringValue()) == "Shunade"
+    # With nothing selected the fields start empty.
+    view = open_view()
+    click(view, "fix")
+    assert str(view.parts["heard"].stringValue()) == ""
+
+
+def test_add_and_remove_words():
+    view = open_view("words", taught=[{"kind": "alias", "heard": "jason", "write": "JSON"}])
+    click(view, "add")
+    assert view.sent == [] and "Type what Bolo should write." in texts(view.content)
+    view.parts["heard"].setStringValue_("tell nix")
+    view.parts["write"].setStringValue_("Telnyx")
+    click(view, "add")
+    assert view.sent.pop() == {"type": "dashboard_action", "action": "add_word",
+                               "heard": "tell nix", "write": "Telnyx"}
+    assert str(view.parts["write"].stringValue()) == ""
+    view.parts["removes"][0].performClick_(None)
+    assert view.sent.pop() == {"type": "dashboard_action", "action": "remove_word",
+                               "kind": "alias", "heard": "jason", "write": "JSON"}
+
+
+def test_update_does_not_touch_a_half_typed_word():
+    view = open_view("words")
+    view.parts["write"].setStringValue_("Teln")
+    view.apply_update(fixture_dashboard())
+    assert str(view.parts["write"].stringValue()) == "Teln"
+
+
+def test_suggestion_is_saved_or_dropped_in_the_learned_file(tmp_path):
+    path, learning = words_payload(tmp_path, [("bow low", "Bolo", 1), ("pax", "Pages", 1)])
+    view = open_view("words", learning=learning)
+    click(view, "yes")
+    saved = json.loads(path.read_text())["corrections"]
+    assert saved["bow low"]["count"] == 2
+    click(view, "no")
+    assert list(json.loads(path.read_text())["corrections"]) == ["bow low"]
+    assert "yes" not in texts(view.content) and view.sent == []
+    view.parts["removes"][0].performClick_(None)
+    assert json.loads(path.read_text())["corrections"] == {}
+
+
+def test_suggestion_changed_elsewhere_is_reported_and_kept(tmp_path):
+    path, learning = words_payload(tmp_path, [("bow low", "Bolo", 1)])
+    view = open_view("words", learning=learning)
+    path.write_text(json.dumps({"corrections": {
+        "bow low": {"corrected": "Polo", "count": 1, "last_used": 1}}}))
+    click(view, "yes")
+    assert json.loads(path.read_text())["corrections"]["bow low"]["corrected"] == "Polo"
+    assert "That correction just changed. Look at it again." in texts(view.content)
+
+
+def test_style_text_is_saved_reset_and_validated(tmp_path):
+    view = open_view("styles", prompts=prompts_payload(tmp_path))
+    view.parts["styles"]["email"].performClick_(None)
+    assert str(view.parts["prompt"].string()) == "Built in email"
+    view.style_typed("Two short paragraphs.")
+    view.show("settings")
+    saved = json.loads((tmp_path / "prompts.json").read_text())
+    assert saved["overrides"] == {"email": {"prompt": "Two short paragraphs."}}
+    view.show("styles")
+    assert str(view.parts["prompt"].string()) == "Two short paragraphs."
+    click(view, "reset")
+    assert json.loads((tmp_path / "prompts.json").read_text())["overrides"] == {}
+    assert str(view.parts["prompt"].string()) == "Built in email"
+    view.style_typed("   ")
+    view.save_style()
+    assert "The instructions can\u2019t be empty." in texts(view.content)
+    assert view.drafts["email"] == "   "
+
+
+def test_update_does_not_touch_half_typed_instructions(tmp_path):
+    prompts = prompts_payload(tmp_path)
+    view = open_view("styles", prompts=prompts)
+    view.parts["prompt"].setString_("Half a sent")
+    view.style_typed("Half a sent")
+    view.apply_update(fixture_dashboard(prompts=prompts))
+    assert str(view.parts["prompt"].string()) == "Half a sent"
+    view.close()
+    saved = json.loads((tmp_path / "prompts.json").read_text())
+    assert saved["overrides"]["default"]["prompt"] == "Half a sent"
+
+
+def test_style_apps_can_be_added_and_removed(tmp_path):
+    prompts = prompts_payload(tmp_path, apps=[
+        {"id": "com.apple.mail", "name": "Mail", "builtin": True},
+        {"id": "com.example.fast", "name": "Fast"}])
+    view = open_view("styles", prompts=prompts)
+    view.show_style("email")
+    # Apps Bolo knows by itself have no remove button.
+    assert list(view.parts["unbind"]) == ["com.example.fast"]
+    view.parts["unbind"]["com.example.fast"].performClick_(None)
+    assert view.sent.pop() == {"type": "dashboard_action", "action": "unbind_app",
+                               "bundle_id": "com.example.fast"}
+    view.bind_app("/System/Library/CoreServices/Finder.app")
+    sent = view.sent.pop()
+    assert (sent["action"], sent["bundle_id"], sent["profile"]) == (
+        "bind_app", "com.apple.finder", "email")
+    view.bind_app(str(tmp_path))
+    assert view.sent == [] and "Bolo can\u2019t use that app." in texts(view.content)
+
+
+def test_settings_save_one_field_at_a_time():
+    view = open_view("settings")
+    view.change("cleanup_mode", "grammar")
+    view.change("language", "auto")
+    assert view.sent == [
+        {"type": "dashboard_action", "action": "save_settings", "cleanup_mode": "grammar"},
+        {"type": "dashboard_action", "action": "save_settings", "language": "auto"}]
+    assert view.data["cleanup_mode"] == "grammar"
+
+
+def test_dictation_key_capture():
+    view = open_view("settings")
+    view.capture_key(97)
+    assert view.sent == [], "nothing is taken before Change is pressed"
+    click(view, "change")
+    assert str(view.parts["cap"].title()) == "press a key"
+    view.capture_key(0)
+    assert view.capturing and view.sent == []
+    view.capture_key(97)
+    assert view.sent == [{"type": "dashboard_action", "action": "save_settings", "hotkey": "f6"}]
+    assert not view.capturing and str(view.parts["cap"].title()) == "F6"
+    click(view, "change")
+    view.capture_key(53)
+    assert not view.capturing and len(view.sent) == 1
+
+
+def test_replacing_the_key_checks_it_then_restarts(monkeypatch):
+    view = open_view("settings")
+    assert "Connected" in texts(view.content)
+    click(view, "key_replace")
+    view.save_key()
+    assert "Paste your Telnyx API key first." in texts(view.content)
+    seen = []
+    verdicts = [("invalid", "Telnyx didn\u2019t accept that key."), ("valid", "Key saved.")]
+
+    class Now:
+        def __init__(self, target, daemon):
+            self.start = target
+
+    monkeypatch.setattr("threading.Thread", Now)
+    monkeypatch.setattr(view, "on_main", lambda call: call())
+    monkeypatch.setattr(app_window, "validate_and_save_key",
+                        lambda key: seen.append(key) or verdicts.pop(0))
+    view.parts["key_field"].setStringValue_(" KEY1 ")
+    view.save_key()
+    assert view.sent == [] and str(view.parts["key_field"].stringValue()) == "KEY1"
+    view.save_key()
+    assert seen == ["KEY1", "KEY1"]
+    assert view.sent == [{"type": "dashboard_action", "action": "restart"}]
+    assert view.key_draft == "" and "key_field" not in view.parts
+
+
+def test_an_update_never_wipes_a_key_being_pasted():
+    view = open_view("settings", key_present=False)
+    assert "key_field" in view.parts
+    view = open_view("settings")
+    click(view, "key_replace")
+    view.parts["key_field"].setStringValue_("half")
+    view.apply_update(fixture_dashboard())
+    assert str(view.parts["key_field"].stringValue()) == "half"
+
+
+def test_settings_offer_the_missing_permission():
+    view = open_view("settings", accessibility_state="warn")
+    click(view, "allow")
+    assert view.sent == [{"type": "dashboard_action", "action": "fix_accessibility"}]
+    assert "allow" not in open_view("settings").parts
+
+
+def test_offline_model_states():
+    models = [{"id": "english", "state": "missing"}, {"id": "multilingual", "state": "missing"}]
+    view = open_view("settings", offline_models=models)
+    assert str(view.parts["download"].title()) == "Download"
+    models[0]["state"] = "downloading"
+    view = open_view("settings", offline_models=models)
+    assert "download" not in view.parts and "Downloading English" in texts(view.content)
+    models[0]["state"] = "ready"
+    view = open_view("settings", offline_models=models)
+    assert "English" in texts(view.content)
+    assert str(view.parts["download"].title()) == "Add another"
+
+
+def test_speed_page_lists_timings_and_sends_its_requests():
+    view = open_view("speed", diagnostics=[timing(2), timing(1, outcome="stt_failed")])
+    shown = texts(view.content)
+    assert "Not transcribed" in shown and "Usual time from letting go to typed: 750 ms" in shown
+    for name in ("log", "health", "setup"):
+        click(view, name)
+    assert [item["action"] for item in view.sent] == ["open_log", "health_check", "open_setup"]
+    assert "Nothing dictated since Bolo started." in texts(open_view("speed").content)
+
+
+def test_replies_land_on_their_own_page():
+    view = open_view("settings")
+    reply = {"type": "dashboard_action_reply", "ok": True, "message": "Bolo 1.9.0 is the latest."}
+    assert view.apply_reply(reply)
+    assert "Bolo 1.9.0 is the latest." in texts(view.content)
+    assert not view.apply_reply({"type": "other"})
+    view.apply_reply({"type": "dashboard_action_reply", "ok": False, "scope": "words",
+                      "message": "Could not save."})
+    assert "Could not save." not in texts(view.content)
+
+
+def test_activate_can_open_a_page():
+    view = open_view()
+    assert app_window.apply_dashboard_message(
+        {"dashboard": view}, {"type": "dashboard_activate", "page": "words"}) is False
+    assert view.page == "words"
+    view.activate("nonsense")
+    assert view.page == "words"
+
+
+def test_closing_the_window_ends_the_session():
+    view = open_view()
+    app_window.reset_state()
+    view.delegate.windowWillClose_(None)
+    assert app_window.STATE["user_done"] is True
+    assert app_window.STATE["finish_button"] is False
+    app_window.reset_state()

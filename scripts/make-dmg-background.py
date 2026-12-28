@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Generate the Bolo DMG background image as a 660x400 PNG.
 
-A warm paper installer surface with the brand mark (lowercase "bolo"
-wordmark using the same bolo_brand.draw_mark path the app icon uses),
-finder-readable dark ink labels, and a restrained clay drag arrow from
-the Bolo.app slot on the left to the Applications slot on the right.
+The app's light page color with the brand mark (the ब key from
+bolo_brand.draw_mark beside "Bolo" in Anek Latin), dark ink text, and a
+grey drag arrow from the Bolo.app slot on the left to the Applications
+slot on the right. Orange stays out of it: it means the mic is on.
 Light surface so Finder's black icon labels under Bolo.app and
 Applications stay readable without relying on any undocumented Finder
 text color property. Run under the same build-time venv that renders
@@ -30,10 +30,10 @@ ICON_SIZE = 80
 BOLO_POS = (150, 232)
 APPLICATIONS_POS = (462, 232)
 
-# The mark sits beside a lowercase "bolo" wordmark, both drawn from the
-# shared bolo_brand primitives. The serif wordmark matches setup headings.
+# The mark sits beside the "Bolo" wordmark, both drawn from bolo_brand and
+# set the same way as in the app's sidebar.
 MARK_GRID_SIZE = 38.0
-WORDMARK = "bolo"
+WORDMARK = "Bolo"
 WORDMARK_FONT_SIZE = 46
 WORDMARK_CENTER_Y = 64
 WORDMARK_GAP = 14.0
@@ -45,7 +45,6 @@ SUBTITLE_CENTER_Y = 116
 SUBTITLE2 = "then open it from Applications"
 SUBTITLE2_FONT_SIZE = 12
 SUBTITLE2_CENTER_Y = 142
-SUBTITLE2_COLOR_ALPHA = 0.85
 
 # The arrow rides the icon band's centerline (y 232), its tail starting
 # just right of the Bolo icon and its tip stopping just left of the
@@ -55,7 +54,6 @@ ARROW_TAIL_X = 244.0
 ARROW_TIP_X = 388.0
 ARROW_HEAD_W = 24.0
 ARROW_HEAD_H = 24.0
-ARROW_ALPHA = 0.65
 
 
 def icon_center(slot):
@@ -106,9 +104,8 @@ def render(width=WIDTH, height=HEIGHT):
         NSParagraphStyleAttributeName,
     )
     from bolo_brand import (
-        CLAY,
-        INK,
-        PAPER,
+        LIGHT,
+        display_font,
         draw_mark,
         native_color,
     )
@@ -145,16 +142,15 @@ def render(width=WIDTH, height=HEIGHT):
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.setCurrentContext_(context)
 
-    # Warm paper surface (Finder labels stay black-on-light, readable).
-    native_color(PAPER).setFill()
+    # A light page, so Finder's black labels stay readable.
+    native_color(LIGHT["page"]).setFill()
     NSBezierPath.fillRect_(NSMakeRect(0, 0, width, height))
 
-    # Brand mark + lowercase wordmark centered as one unit. Bitmap
+    # Brand mark and wordmark centered as one unit. Bitmap
     # contexts are not flipped, so top-down center lines convert at draw.
-    word_font = (NSFont.fontWithName_size_("Georgia", WORDMARK_FONT_SIZE)
-                 or NSFont.systemFontOfSize_(WORDMARK_FONT_SIZE))
+    word_font = display_font(WORDMARK_FONT_SIZE, 700, 100)
     word_attributed = attributed(
-        WORDMARK, word_font, native_color(INK), 0
+        WORDMARK, word_font, native_color(LIGHT["ink"]), 0
     )
     word_w, word_h = word_attributed.size()
     mark_width = MARK_GRID_SIZE  # on the grid; draw_mark multiplies by /100
@@ -164,8 +160,7 @@ def render(width=WIDTH, height=HEIGHT):
         unit_left,
         height - WORDMARK_CENTER_Y - MARK_GRID_SIZE / 2.0,
         MARK_GRID_SIZE,
-        ink=INK,
-        terminal=CLAY,
+        LIGHT,
         flipped=False,
     )
     word_attributed.drawAtPoint_(
@@ -175,10 +170,9 @@ def render(width=WIDTH, height=HEIGHT):
         )
     )
 
-    # Drag arrow: shaft plus a rightward head, in clay at restrained
-    # strength so it does not overpower the mark or the Finder labels.
+    # Drag arrow: shaft plus a rightward head, quieter than the mark.
     shaft, head = arrow_pieces()
-    native_color(CLAY, ARROW_ALPHA).setFill()
+    native_color(LIGHT["edge"]).setFill()
     shaft_path = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
         NSMakeRect(
             shaft[0],
@@ -200,7 +194,7 @@ def render(width=WIDTH, height=HEIGHT):
     subtitle_attributed = attributed(
         SUBTITLE,
         NSFont.systemFontOfSize_(SUBTITLE_FONT_SIZE),
-        native_color(INK),
+        native_color(LIGHT["ink"]),
         1,
     )
     subtitle_w, subtitle_h = subtitle_attributed.size()
@@ -212,7 +206,7 @@ def render(width=WIDTH, height=HEIGHT):
     subtitle2_attributed = attributed(
         SUBTITLE2,
         NSFont.systemFontOfSize_(SUBTITLE2_FONT_SIZE),
-        native_color(INK, SUBTITLE2_COLOR_ALPHA),
+        native_color(LIGHT["soft"]),
         1,
     )
     subtitle2_w, subtitle2_h = subtitle2_attributed.size()
