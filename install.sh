@@ -20,7 +20,9 @@ fi
 # whisper.cpp builds with cmake, the audio processing library with meson and
 # ninja. Check here so a missing tool does not fail the build minutes later.
 missing_tools=()
-for tool in cmake meson ninja; do
+# The Rust build runs $CMAKE instead of cmake when it is set.
+command -v "${CMAKE:-cmake}" &>/dev/null || missing_tools+=(cmake)
+for tool in meson ninja; do
   command -v "$tool" &>/dev/null || missing_tools+=("$tool")
 done
 if [ "${#missing_tools[@]}" -gt 0 ]; then

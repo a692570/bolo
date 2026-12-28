@@ -269,6 +269,20 @@ def test_installer_names_missing_build_tools_before_doing_any_work(tmp_path):
     assert not (home / ".bolo").exists()
 
 
+def test_installer_accepts_cmake_from_its_environment_variable(tmp_path):
+    app_dir, _home, _runtime, env = _installer_fixture(tmp_path)
+    fake_bin = tmp_path / "bin"
+    (fake_bin / "cmake").rename(tmp_path / "my-cmake")
+    (fake_bin / "ninja").unlink()
+    env["PATH"] = f"{fake_bin}:/usr/bin:/bin"
+    env["CMAKE"] = str(tmp_path / "my-cmake")
+
+    result = _run("install.sh", cwd=app_dir, env=env)
+
+    assert result.returncode == 1
+    assert "  brew install ninja\n" in result.stdout
+
+
 def test_installer_rejects_blank_api_key(tmp_path):
     app_dir, _home, runtime, env = _installer_fixture(tmp_path)
     env.pop("TELNYX_API_KEY", None)
