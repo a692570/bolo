@@ -406,7 +406,7 @@ You can also teach Bolo common mishears with alias objects:
 ]
 ```
 
-Bolo merges that with its built-in vocabulary and uses it to preserve known terms more reliably. Aliases are applied locally before LLM cleanup, so common accent or model mistakes are fixed without adding latency.
+Bolo's built-in vocabulary holds only its own name and Telnyx. Bolo merges your terms with it and uses them to preserve known terms more reliably. Aliases are applied locally before LLM cleanup, so common accent or model mistakes are fixed without adding latency.
 
 Beyond exact aliases, Bolo snaps close mishearings of a vocabulary term ("telnix" to "Telnyx", "Higgs field" to "Higgsfield"). A word that is an ordinary English word or name, an all-caps acronym, or a plural or possessive of the term never snaps, and a phrase only joins into a term when its letters match exactly, so "post", "API", and "based on" stay as spoken. Real words that are mishearings in your world ("chrome" for "cron") belong in aliases.
 
