@@ -265,13 +265,8 @@ def _wait_for_restore_worker(name, timeout=2.5):
 
 
 def test_paste_reply_is_sent_before_the_restore_window_closes(monkeypatch):
-    """The point of the change: the reply must not wait out the restore.
-
-    The restore window is stretched to 1s; the reply must arrive well before
-    it while the finalize is provably still pending, and the background
-    restore must then put the pre-paste clipboard back without ever writing
-    to stdout, which is protocol-only.
-    """
+    """The reply must not wait out the read or the restore, and the background
+    restore must never write to stdout, which is protocol-only."""
     from test_insert_text import install_mock_paste
 
     daemon_module, _insert = _fresh_daemon(monkeypatch)
@@ -285,67 +280,51 @@ def test_paste_reply_is_sent_before_the_restore_window_closes(monkeypatch):
     reply = daemon_module.handle_paste({"type": "paste", "text": "dictated words"})
     elapsed = time.monotonic() - started
 
-    assert reply == {"type": "paste_done", "ok": True}
+    assert reply == {"type": "paste_done", "ok": True, "paste_id": 1}
     assert elapsed < 0.5, (
         f"reply took {elapsed:.3f}s; the restore wait still blocks the reply"
     )
+    fake.target_reads()
     assert fake.current_text() == "dictated words", "finalize should still be pending"
+    assert daemon_module.handle_paste_result({"paste_id": 1})["outcome"] == "pending"
 
     assert _wait_for_restore_worker("bolo-paste-restore-1")
     assert fake.current_text() == "user data"
+    assert daemon_module.handle_paste_result({"paste_id": 1})["outcome"] == "restored"
     assert stdout_probe.getvalue() == ""
 
 
-def test_two_quick_pastes_the_first_finalize_never_restores_over_the_second(
-    monkeypatch,
-):
-    """Cancellation guard: the newer paste wins, the stale finalize may not
-    restore across the snapshot it no longer owns."""
+def test_an_unread_paste_stays_on_the_clipboard_and_is_reported(monkeypatch):
     from test_insert_text import install_mock_paste
 
     daemon_module, insert_module = _fresh_daemon(monkeypatch)
     fake, _posted = install_mock_paste(
-        monkeypatch, initial_text="user data", restore_timeout=1.0
+        monkeypatch, initial_text="user data", restore_timeout=0.05
     )
-    real_start_paste = insert_module.start_paste
-    states = []
+    monkeypatch.setattr(insert_module, "READ_TIMEOUT", 0.1)
 
-    def spying_start_paste(text):
-        state = real_start_paste(text)
-        states.append(state)
-        return state
-
-    monkeypatch.setattr(insert_module, "start_paste", spying_start_paste)
-
-    assert (
-        daemon_module.handle_paste({"type": "paste", "text": "first"})
-        == {"type": "paste_done", "ok": True}
-    )
-    assert (
-        daemon_module.handle_paste({"type": "paste", "text": "second"})
-        == {"type": "paste_done", "ok": True}
-    )
-
-    # Once the first paste's finalize has exited (external change or skipped),
-    # the second paste's text must still be installed: the first finalize
-    # never restored its snapshot over it.
-    assert _wait_for_restore_worker("bolo-paste-restore-1", timeout=1.5)
-    assert fake.current_text() == "second"
-
-    # The owning finalize restores the second paste's own pre-paste snapshot.
-    assert _wait_for_restore_worker("bolo-paste-restore-2", timeout=2.5)
-    assert len(states) == 2
-    snapshot_text = next(
-        data.decode("utf-8")
-        for data_by_type in states[1]["snapshot"]
-        for item_type, data in data_by_type.items()
-        if item_type == insert_module.NSStringPboardType
-    )
-    assert fake.current_text() == snapshot_text
+    assert daemon_module.handle_paste({"text": "dictated words"})["ok"] is True
+    assert _wait_for_restore_worker("bolo-paste-restore-1")
+    assert daemon_module.handle_paste_result({"paste_id": 1})["outcome"] == "unread"
+    assert fake.current_text() == "dictated words"
 
 
-def test_stale_finalize_is_skipped_and_the_owning_finalize_restores(monkeypatch):
-    """The guard at coordinator level, without thread-scheduling noise."""
+def test_a_copy_made_while_waiting_wins_over_the_unread_paste(monkeypatch):
+    from test_insert_text import install_mock_paste
+
+    daemon_module, _insert = _fresh_daemon(monkeypatch)
+    fake, _posted = install_mock_paste(monkeypatch, initial_text="user data")
+
+    assert daemon_module.handle_paste({"text": "dictated words"})["ok"] is True
+    fake.set_string_externally("copied by the user")
+    assert _wait_for_restore_worker("bolo-paste-restore-1")
+    assert daemon_module.handle_paste_result({"paste_id": 1})["outcome"] == "skipped"
+    assert fake.current_text() == "copied by the user"
+
+
+def test_two_quick_pastes_restore_the_clipboard_from_before_the_first(monkeypatch):
+    """The newer paste wins, the stale finalize may not restore over it, and
+    the first dictation never ends up as the user's clipboard."""
     from test_insert_text import install_mock_paste
 
     daemon_module, _insert = _fresh_daemon(monkeypatch)
@@ -354,15 +333,73 @@ def test_stale_finalize_is_skipped_and_the_owning_finalize_restores(monkeypatch)
     )
 
     generation_one, state_one = daemon_module.PASTE_RESTORE.begin("first")
+    fake.target_reads()
     generation_two, state_two = daemon_module.PASTE_RESTORE.begin("second")
-    assert fake.current_text() == "second"
+    fake.target_reads()
 
-    # Superseded: no wait, no restore over the newer paste's text.
     assert daemon_module.PASTE_RESTORE.finalize(generation_one, state_one) == "skipped"
     assert fake.current_text() == "second"
 
     assert daemon_module.PASTE_RESTORE.finalize(generation_two, state_two) == "restored"
-    assert fake.current_text() == "first"
+    assert fake.current_text() == "user data"
+
+
+def test_another_process_can_read_the_paste_while_a_request_is_blocked(tmp_path):
+    """End to end over a private pasteboard: the text is handed over from the
+    main thread even though the request thread is stuck in a slow handler."""
+    board = f"bolo-test-{os.getpid()}-{time.time_ns()}"
+    script = tmp_path / "serve.py"
+    script.write_text(
+        f"""
+import subprocess, sys, time
+sys.path.insert(0, {str(REPO_ROOT)!r})
+import accessibility_daemon as daemon, insert_text
+from AppKit import NSPasteboard
+
+class Board:
+    @staticmethod
+    def generalPasteboard():
+        return NSPasteboard.pasteboardWithName_({board!r})
+
+READER = '''
+from AppKit import NSPasteboard
+board = NSPasteboard.pasteboardWithName_({board!r})
+print(board.stringForType_("public.utf8-plain-text"), file=__import__("sys").stderr)
+'''
+insert_text.NSPasteboard = Board
+insert_text.post_cmd_v = lambda: None
+Board.generalPasteboard().clearContents()
+Board.generalPasteboard().setString_forType_("user data", "public.utf8-plain-text")
+
+def slow(_request):
+    subprocess.run([sys.executable, "-c", READER], timeout=5, check=True)
+    time.sleep(1.0)
+    subprocess.run([sys.executable, "-c", READER], timeout=5, check=True)
+    return daemon.handle_paste_result({{"paste_id": 1}})
+
+daemon.HANDLERS["read_context"] = slow
+status = daemon.main()
+Board.generalPasteboard().releaseGlobally()
+raise SystemExit(status)
+"""
+    )
+    requests = [{"type": "paste", "text": "dictated words"}, {"type": "read_context"}]
+    result = subprocess.run(
+        [INTERPRETER, str(script)],
+        input="".join(json.dumps(request) + "\n" for request in requests),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    replies = [json.loads(line) for line in result.stdout.splitlines()]
+    assert replies == [
+        {"type": "paste_done", "ok": True, "paste_id": 1},
+        {"type": "paste_result", "outcome": "restored"},
+    ]
+    lines = result.stderr.splitlines()
+    assert lines.index("dictated words") < lines.index("user data")
 
 
 def test_failed_pasteboard_write_replies_false_and_cancels_pending_finalize(
@@ -411,13 +448,13 @@ def test_paste_reply_arrives_before_the_restore_window(monkeypatch):
             {"type": "paste", "text": "bolo daemon ax timing 8h7g6"}
         )
         elapsed = time.monotonic() - started
-        assert reply == {"type": "paste_done", "ok": True}
+        assert reply == {"type": "paste_done", "ok": True, "paste_id": 1}
         assert elapsed < 0.5, (
             f"paste reply took {elapsed:.3f}s; the restore wait still blocks the reply"
         )
         # Let the daemon's background restore finish before closing stdin,
         # so this test leaves the user's clipboard as it found it.
-        time.sleep(1.3)
+        time.sleep(3.3)
     finally:
         session.close()
 

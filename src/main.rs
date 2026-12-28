@@ -198,6 +198,11 @@ const POST_INSERT_EDIT_MAX: Duration = Duration::from_secs(15);
 /// as long as the quality telemetry does.
 const EDIT_LEARNING_WINDOW: Duration = Duration::from_secs(30);
 const POST_INSERT_OVERLAY_HOLD: Duration = Duration::from_millis(300);
+/// How often to ask whether the target app read a paste.
+const PASTE_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+/// Give up on a paste the daemon has not settled. It waits 2 s for the read
+/// and then holds the text for the restore window.
+const PASTE_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the overlay shows its cancelled phase after Escape.
 const CANCEL_OVERLAY_HOLD: Duration = Duration::from_millis(700);
 /// Quiet time after the last backspace before the edit-learning capture reads
@@ -4224,7 +4229,10 @@ impl App {
                         // Name repair swaps text with select-then-Cmd+V,
                         // the very mechanism a typed insert routed around,
                         // so typed text is left as typed.
-                        let run_repair = inserted_by == InsertedBy::Paste;
+                        let run_repair = matches!(inserted_by, InsertedBy::Paste(_));
+                        if let InsertedBy::Paste(Some(paste_id)) = inserted_by {
+                            self.watch_paste_landed(&prepared.text, paste_id);
+                        }
                         if !run_repair {
                             info!("[repair] skipped reason=typed_insert");
                         }
@@ -4410,6 +4418,41 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// Offer the text again when the target app never read a paste. Cmd+V
+    /// reports nothing back, so without this a paste into an app that
+    /// ignored it looks exactly like one that worked.
+    fn watch_paste_landed(self: &Arc<Self>, text: &str, paste_id: u64) {
+        let app = Arc::clone(self);
+        let text = text.to_owned();
+        if let Err(error) = std::thread::Builder::new()
+            .name(String::from("bolo-paste-check"))
+            .spawn(move || {
+                if paste_was_unread(paste_id) {
+                    warn!(
+                        "[insert] paste_unread {}",
+                        serde_json::json!({"chars": text.chars().count()})
+                    );
+                    app.offer_unread_paste(&text);
+                }
+            })
+        {
+            warn!("[insert] paste check failed to start: {error}");
+        }
+    }
+
+    /// The daemon already left the text on the clipboard; show it in the
+    /// manual-copy popup and learn from edits made there, not in the app
+    /// the text never reached.
+    fn offer_unread_paste(self: &Arc<Self>, text: &str) {
+        let popup_pid = self.show_copy_transcript_popup(text);
+        if let Ok(mut state) = self.lock_state()
+            && let Some(learning) = state.edit_learning.as_mut()
+            && learning.pasted_text == text
+        {
+            learning.popup_pid = popup_pid;
+        }
     }
 
     /// Spawn the copy-transcript popup helper for one transcript. The
@@ -6782,12 +6825,14 @@ impl App {
             .or_else(|| state.last_result.clone()))
     }
 
-    fn paste_last_transcript(&self) -> Result<(), AppError> {
+    fn paste_last_transcript(self: &Arc<Self>) -> Result<(), AppError> {
         let Some(text) = self.latest_transcript()? else {
             info!("paste-last-transcript skipped because history is empty");
             return Ok(());
         };
-        paste_text(&self.config.root_dir, &text)?;
+        if let Some(paste_id) = paste_text_tracked(&self.config.root_dir, &text)? {
+            self.watch_paste_landed(&text, paste_id);
+        }
         info!("pasted last transcript");
         Ok(())
     }
@@ -16135,6 +16180,7 @@ enum AccessDaemonRequest {
     Ping,
     TrustCheck { prompt: bool },
     Paste { text: String },
+    PasteResult { paste_id: u64 },
     Type { text: String },
     SelectBeforeCaret { text: String },
     ReadContext,
@@ -16146,6 +16192,7 @@ impl AccessDaemonRequest {
             Self::Ping => "ping",
             Self::TrustCheck { .. } => "trust_check",
             Self::Paste { .. } => "paste",
+            Self::PasteResult { .. } => "paste_result",
             Self::Type { .. } => "type",
             Self::SelectBeforeCaret { .. } => "select_before_caret",
             Self::ReadContext => "read_context",
@@ -16161,6 +16208,9 @@ impl AccessDaemonRequest {
                 serde_json::json!({"type": "trust_check", "prompt": prompt}).to_string()
             }
             Self::Paste { text } => serde_json::json!({"type": "paste", "text": text}).to_string(),
+            Self::PasteResult { paste_id } => {
+                serde_json::json!({"type": "paste_result", "paste_id": paste_id}).to_string()
+            }
             Self::Type { text } => serde_json::json!({"type": "type", "text": text}).to_string(),
             Self::SelectBeforeCaret { text } => {
                 serde_json::json!({"type": "select_before_caret", "text": text}).to_string()
@@ -16172,7 +16222,9 @@ impl AccessDaemonRequest {
     fn timeout(&self) -> Duration {
         match self {
             Self::Ping => ACCESS_DAEMON_STARTUP_TIMEOUT,
-            Self::TrustCheck { .. } | Self::ReadContext => ACCESS_DAEMON_QUERY_TIMEOUT,
+            Self::TrustCheck { .. } | Self::ReadContext | Self::PasteResult { .. } => {
+                ACCESS_DAEMON_QUERY_TIMEOUT
+            }
             Self::Paste { .. } | Self::SelectBeforeCaret { .. } => ACCESS_DAEMON_ACTION_TIMEOUT,
             // The typing reply comes after the last keystroke, so the budget
             // grows with the text: one event pair per 20 UTF-16 units, with a
@@ -16341,7 +16393,10 @@ fn request_accessibility_daemon(request: &AccessDaemonRequest) -> Option<serde_j
     }
     match daemon.exchange(request) {
         Ok(reply) => {
-            info!("[helper] daemon_served kind={}", request.kind());
+            // Follow-ups on one paste would only repeat its own line.
+            if !matches!(request, AccessDaemonRequest::PasteResult { .. }) {
+                info!("[helper] daemon_served kind={}", request.kind());
+            }
             Some(reply)
         }
         Err(failure) => {
@@ -16478,6 +16533,29 @@ fn parse_daemon_paste_reply(reply: &serde_json::Value) -> Option<bool> {
     reply.get("ok").and_then(serde_json::Value::as_bool)
 }
 
+/// `{"type":"paste_result","outcome":<string>}` from the daemon.
+fn parse_daemon_paste_outcome(reply: &serde_json::Value) -> Option<&str> {
+    if reply.get("type").and_then(serde_json::Value::as_str) != Some("paste_result") {
+        return None;
+    }
+    reply.get("outcome").and_then(serde_json::Value::as_str)
+}
+
+/// Follow one paste until the daemon settles it. True only when the target
+/// app never read the text; every unknown keeps the paste counted as done.
+fn paste_was_unread(paste_id: u64) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < PASTE_CHECK_TIMEOUT {
+        std::thread::sleep(PASTE_CHECK_INTERVAL);
+        let reply = request_accessibility_daemon(&AccessDaemonRequest::PasteResult { paste_id });
+        match reply.as_ref().and_then(parse_daemon_paste_outcome) {
+            Some("pending") => {}
+            outcome => return outcome == Some("unread"),
+        }
+    }
+    false
+}
+
 /// `{"type":"type_done","ok":<bool>}` from the daemon.
 fn parse_daemon_type_reply(reply: &serde_json::Value) -> Option<bool> {
     if reply.get("type").and_then(serde_json::Value::as_str) != Some("type_done") {
@@ -16610,7 +16688,8 @@ fn insert_method() -> InsertMethod {
 /// Which mechanism put a transcript into the focused app.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum InsertedBy {
-    Paste,
+    /// Carries the daemon's id for the paste, when the daemon made it.
+    Paste(Option<u64>),
     Typing,
 }
 
@@ -16625,8 +16704,8 @@ const fn typing_rung_allowed(paste_error: &AppError) -> bool {
 /// The live insert ladder: Cmd+V paste by default, or direct typing when
 /// `BOLO_PASTE_METHOD=type`. A paste whose mechanics fail gets one typing
 /// attempt before the caller's manual-copy popup. A Cmd+V the target
-/// silently ignores still reports success here: nothing observable fails,
-/// which is why the explicit `type` mode exists.
+/// silently ignores still reports success here; `watch_paste_landed` finds
+/// out afterwards, and the explicit `type` mode avoids it.
 fn insert_into_focused_app(root_dir: &Path, text: &str) -> Result<InsertedBy, AppError> {
     match insert_method() {
         InsertMethod::Type => {
@@ -16634,8 +16713,8 @@ fn insert_into_focused_app(root_dir: &Path, text: &str) -> Result<InsertedBy, Ap
             type_text(text)?;
             Ok(InsertedBy::Typing)
         }
-        InsertMethod::Paste => match paste_text(root_dir, text) {
-            Ok(()) => Ok(InsertedBy::Paste),
+        InsertMethod::Paste => match paste_text_tracked(root_dir, text) {
+            Ok(paste_id) => Ok(InsertedBy::Paste(paste_id)),
             Err(error) if typing_rung_allowed(&error) => {
                 warn!("[insert] paste failed: {error}; trying direct typing");
                 match type_text(text) {
@@ -16720,6 +16799,12 @@ fn ensure_insert_trust(root_dir: &Path) -> Result<(), AppError> {
 }
 
 fn paste_text(root_dir: &Path, text: &str) -> Result<(), AppError> {
+    paste_text_tracked(root_dir, text).map(|_paste_id| ())
+}
+
+/// Paste `text`, returning the daemon's id for following the paste up. The
+/// fallbacks cannot tell whether a paste was read, so they return `None`.
+fn paste_text_tracked(root_dir: &Path, text: &str) -> Result<Option<u64>, AppError> {
     ensure_insert_trust(root_dir)?;
     if let Some(reply) = request_accessibility_daemon(&AccessDaemonRequest::Paste {
         text: text.to_owned(),
@@ -16727,20 +16812,20 @@ fn paste_text(root_dir: &Path, text: &str) -> Result<(), AppError> {
     {
         if ok {
             info!("pasted {} chars via insert helper", text.chars().count());
-            return Ok(());
+            return Ok(reply.get("paste_id").and_then(serde_json::Value::as_u64));
         }
         // The daemon's paste logic refused (the pasteboard write failed),
         // which is the spawned helper's failure mode too: go straight to the
         // plain clipboard fallback rather than retrying the same paste.
         warn!("insert helper reported paste failure; falling back to plain clipboard paste");
-        return paste_text_with_plain_clipboard(text);
+        return paste_text_with_plain_clipboard(text).map(|()| None);
     }
     if run_insert_text_helper(root_dir, text).is_ok() {
         info!("pasted {} chars via insert helper", text.chars().count());
-        return Ok(());
+        return Ok(None);
     }
     warn!("insert helper failed; falling back to plain clipboard paste");
-    paste_text_with_plain_clipboard(text)
+    paste_text_with_plain_clipboard(text).map(|()| None)
 }
 
 // Accessibility can identify a process even when an app hides its text.
@@ -17577,9 +17662,9 @@ mod tests {
         normalize_microphone_value, offline_preview_enabled, onboarding_activate_line,
         onboarding_status_at, onboarding_trust_reply, overlay_accepts_preview,
         override_or_builtin_prompt_from, parse_accessibility_trust, parse_command,
-        parse_daemon_context_reply, parse_daemon_paste_reply, parse_daemon_select_reply,
-        parse_daemon_trust_reply, parse_daemon_type_reply, parse_insert_method,
-        parse_latest_release, parse_popup_copy_text, parse_release_version,
+        parse_daemon_context_reply, parse_daemon_paste_outcome, parse_daemon_paste_reply,
+        parse_daemon_select_reply, parse_daemon_trust_reply, parse_daemon_type_reply,
+        parse_insert_method, parse_latest_release, parse_popup_copy_text, parse_release_version,
         parse_replacements_json, parse_stt_fallbacks, parse_u64_env_value, parse_update_outcome,
         paste_intact_in_context, preview_text_is_new, preview_trailing_window,
         preview_trailing_window_samples, prompts_window_payload_at, read_vocabulary_file,
@@ -18221,6 +18306,20 @@ mod tests {
         )
         .unwrap_or_default();
         assert_eq!(paste["text"], "line one\nline two \"quoted\"");
+        let result: serde_json::Value =
+            serde_json::from_str(&AccessDaemonRequest::PasteResult { paste_id: 7 }.line())
+                .unwrap_or_default();
+        assert_eq!(result["type"], "paste_result");
+        assert_eq!(result["paste_id"], 7);
+    }
+
+    #[test]
+    fn a_paste_outcome_is_read_only_from_its_own_reply() {
+        let unread = serde_json::json!({"type": "paste_result", "outcome": "unread"});
+        assert_eq!(parse_daemon_paste_outcome(&unread), Some("unread"));
+        // An older daemon answers an unknown request with an error.
+        let error = serde_json::json!({"type": "error", "message": "unknown request type"});
+        assert_eq!(parse_daemon_paste_outcome(&error), None);
     }
 
     #[test]

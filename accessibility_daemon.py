@@ -14,7 +14,12 @@ exactly one response line per request:
 * ``{"type":"ping"}`` -> ``{"type":"pong","trusted":<bool>}``
 * ``{"type":"trust_check"}`` -> ``{"type":"trust","trusted":<bool>}``
   (``"prompt": true`` also opens the System Settings pane when untrusted)
-* ``{"type":"paste","text":...}`` -> ``{"type":"paste_done","ok":<bool>}``
+* ``{"type":"paste","text":...}``
+  -> ``{"type":"paste_done","ok":<bool>,"paste_id":<int>}``
+* ``{"type":"paste_result","paste_id":<int>}``
+  -> ``{"type":"paste_result","outcome":...}``: ``pending`` while the paste
+  is still open, ``unread`` when the target never read the text (it is then
+  left on the clipboard), anything else when there is nothing to report.
 * ``{"type":"type","text":...}`` -> ``{"type":"type_done","ok":<bool>}``,
   sent once every keystroke is posted. ``ok`` False means nothing was typed
   (the events failed to build), and the runtime falls back to the
@@ -40,14 +45,21 @@ an application, so it cannot steal the paste target's focus. It exits when
 its parent Rust runtime goes away (``BOLO_PARENT_PID``, mirroring hotkey.py)
 or when stdin closes.
 
-The ``paste`` reply is sent as soon as Cmd+V is posted; the pasteboard
-restore wait (the 350ms window from ``insert_text.py``'s
-``BOLO_INSERT_RESTORE_TIMEOUT``) then runs on a background thread so the
-dictation critical path does not pay for it. The restore outcome is logged
-to stderr as ``[daemon] paste restore restored|external_change|skipped``;
+The ``paste`` reply is sent as soon as Cmd+V is posted. A background thread
+then waits for the target app to read the text, plus the 350ms window from
+``insert_text.py``'s ``BOLO_INSERT_RESTORE_TIMEOUT``, before it restores the
+pasteboard, so the dictation critical path does not pay for either. The
+outcome is logged to stderr as
+``[daemon] paste restore restored|unread|external_change|skipped``;
 ``skipped`` means a newer paste superseded the finalize and the pasteboard
 was left untouched. If a newer paste arrives while a finalize is pending,
-the pending finalize is cancelled and only the newest paste may restore.
+the pending finalize is cancelled and only the newest paste may restore, to
+the clipboard the user had before the first of them.
+
+Threads: the main thread only runs its run loop, because AppKit hands the
+pasted text over there when the target asks for it, and a blocked loop would
+hang that app. Requests are read and answered on a worker thread; pasting and
+typing hop to the main thread, where the keyboard-layout API must be called.
 """
 
 import json
@@ -59,6 +71,14 @@ import warnings
 from AppKit import (
     NSApplication,
     NSApplicationActivationPolicyAccessory,
+    NSObject,
+    NSTimer,
+)
+from CoreFoundation import (
+    CFRunLoopGetMain,
+    CFRunLoopRunInMode,
+    CFRunLoopStop,
+    kCFRunLoopDefaultMode,
 )
 
 # This helper runs from the Xcode CLT interpreter whose executable lives
@@ -116,6 +136,10 @@ class PasteRestoreCoordinator:
     def __init__(self):
         self._lock = threading.Lock()
         self._generation = 0
+        # The paste whose text may still be on the pasteboard, and how the
+        # newest one ended.
+        self._open_state = None
+        self._outcome = "pending"
 
     def begin(self, text):
         """Run ``insert_text.start_paste`` as one lock-held section.
@@ -128,16 +152,32 @@ class PasteRestoreCoordinator:
         with self._lock:
             self._generation += 1
             generation = self._generation
-            state = insert_text.start_paste(text)
+            self._outcome = "pending"
+            # An earlier paste not restored yet left its own text there, so
+            # the user's clipboard is the one that paste saved.
+            earlier = self._open_state
+            carried = (
+                earlier["snapshot"]
+                if earlier is not None
+                and insert_text.pasteboard_matches_state(earlier)
+                else None
+            )
+            state = insert_text.start_paste(text, confirm=True, snapshot=carried)
+            self._open_state = state
         return generation, state
+
+    def outcome(self, generation):
+        """How paste ``generation`` ended, or "pending"."""
+        with self._lock:
+            return self._outcome if generation == self._generation else "skipped"
 
     def finalize(self, generation, state):
         """Wait out the restore window, then restore only while this paste
         still owns the pasteboard.
 
-        Returns "skipped" when a newer paste superseded this one, else the
-        outcome from ``insert_text.finalize_paste`` ("restored" or
-        "external_change").
+        Returns "skipped" when a newer paste superseded this one, "unread"
+        when the target never read the text, else the outcome from
+        ``insert_text.finalize_paste`` ("restored" or "external_change").
         """
         with self._lock:
             superseded = generation != self._generation
@@ -152,14 +192,22 @@ class PasteRestoreCoordinator:
                     insert_text.pasteboard_matches_state(paste_state)
                 ):
                     return "skipped"
+                if not paste_state["provider"].was_read.is_set():
+                    insert_text.leave_on_pasteboard(paste_state)
+                    return "unread"
                 insert_text.restore_pasteboard(
                     paste_state["pasteboard"], paste_state["snapshot"]
                 )
                 return "restored"
 
-        return insert_text.finalize_paste(
+        outcome = insert_text.finalize_paste(
             state, restore_decider=restore_if_still_owned
         )
+        with self._lock:
+            if generation == self._generation:
+                self._outcome = outcome
+                self._open_state = None
+        return outcome
 
 
 PASTE_RESTORE = PasteRestoreCoordinator()
@@ -183,7 +231,14 @@ def handle_paste(request):
         daemon=True,
         name=f"bolo-paste-restore-{generation}",
     ).start()
-    return {"type": "paste_done", "ok": True}
+    return {"type": "paste_done", "ok": True, "paste_id": generation}
+
+
+def handle_paste_result(request):
+    return {
+        "type": "paste_result",
+        "outcome": PASTE_RESTORE.outcome(request.get("paste_id")),
+    }
 
 
 def _finalize_paste_off_loop(generation, state):
@@ -262,10 +317,37 @@ HANDLERS = {
     "ping": handle_ping,
     "trust_check": handle_trust_check,
     "paste": handle_paste,
+    "paste_result": handle_paste_result,
     "type": handle_type,
     "select_before_caret": handle_select_before_caret,
     "read_context": handle_read_context,
 }
+
+
+# Both resolve keys through the keyboard-layout API, which is main-thread only.
+MAIN_THREAD_KINDS = {"paste", "type"}
+
+
+class MainThreadCall(NSObject):
+    """One handler call to make on the main thread."""
+
+    def run_(self, _argument):
+        try:
+            self.response = self.handler(self.request)
+        except Exception as error:
+            self.response = error_response(error)
+
+
+def call_on_main_thread(handler, request):
+    call = MainThreadCall.alloc().init()
+    call.handler = handler
+    call.request = request
+    call.performSelectorOnMainThread_withObject_waitUntilDone_("run:", None, True)
+    return call.response
+
+
+def error_response(error):
+    return {"type": "error", "message": f"{type(error).__name__}: {error}"}
 
 
 def respond(response):
@@ -273,7 +355,8 @@ def respond(response):
     sys.stdout.flush()
 
 
-def main() -> int:
+def serve_requests():
+    """Answer requests until stdin closes, the runtime dies or asks to stop."""
     while True:
         line = sys.stdin.readline()
         if not line:
@@ -291,15 +374,37 @@ def main() -> int:
             continue
         kind = request.get("type")
         if kind == "stop":
-            return 0
+            break
         handler = HANDLERS.get(kind)
         if handler is None:
             respond({"type": "error", "message": f"unknown request type: {kind!r}"})
             continue
         try:
-            respond(handler(request))
+            if kind in MAIN_THREAD_KINDS:
+                respond(call_on_main_thread(handler, request))
+            else:
+                respond(handler(request))
         except Exception as error:
-            respond({"type": "error", "message": f"{type(error).__name__}: {error}"})
+            respond(error_response(error))
+
+
+def main() -> int:
+    finished = threading.Event()
+
+    def serve():
+        try:
+            serve_requests()
+        finally:
+            finished.set()
+            CFRunLoopStop(CFRunLoopGetMain())
+
+    # The loop returns at once when it has nothing to wait on; an idle timer
+    # keeps it asleep instead.
+    NSTimer.scheduledTimerWithTimeInterval_repeats_block_(3600, True, lambda _: None)
+    threading.Thread(target=serve, daemon=True, name="bolo-requests").start()
+    while not finished.is_set():
+        # Bounded, in case the stop lands before the loop starts.
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 5.0, False)
     return 0
 
 

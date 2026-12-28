@@ -11,7 +11,7 @@ The DMG build lists the helpers it ships in [scripts/build-dmg.sh](scripts/build
 2. The Rust runtime captures audio and sends it to the configured speech provider. By default, Bolo streams to AssemblyAI through Telnyx. The audio hub buffers the first samples until the stream attaches.
 3. Each final segment can trigger local cleanup in the background. Bolo reuses the draft only if the text, vocabulary and correction rules still match at release.
 4. After key release, Bolo checks for trailing speech, flushes the last audio buffer and waits for the provider. A result from an earlier pause can be stale. [Verification](src/verification.rs) checks whether a second transcript can supply an ending. If every speech path comes back empty, [failed_audio.rs](src/failed_audio.rs) keeps the audio so Dictations can offer Retry.
-5. Bolo applies local corrections and optional [grammar rules](src/grammar.rs). The [Accessibility helper](accessibility_daemon.py) handles insertion and clipboard restoration. Optional background formatting updates history after paste.
+5. Bolo applies local corrections and optional [grammar rules](src/grammar.rs). The [Accessibility helper](accessibility_daemon.py) handles insertion. It restores the clipboard once the app has read the dictated text, and tells the runtime when no app did. Optional background formatting updates history after paste.
 
 ## Testing
 

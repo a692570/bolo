@@ -19,10 +19,11 @@ import ctypes
 import ctypes.util
 import os
 import sys
+import threading
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from AppKit import NSStringPboardType
+from AppKit import NSPasteboardTypeString, NSStringPboardType
 from Quartz import (
     CGEventGetFlags,
     CGEventGetIntegerValueField,
@@ -192,6 +193,15 @@ class FakePasteboardItem:
     def dataForType_(self, item_type):
         return self._data_by_type.get(item_type)
 
+    def setString_forType_(self, text, item_type):
+        self._data_by_type[item_type] = text.encode("utf-8")
+        return True
+
+    def setDataProvider_forTypes_(self, provider, types):
+        self.provider = provider
+        self._data_by_type.update({item_type: None for item_type in types})
+        return True
+
     def setData_forType_(self, data, item_type):
         self._data_by_type[item_type] = data
 
@@ -219,6 +229,10 @@ class FakePasteboard:
     def changeCount(self):
         return self._change_count
 
+    def prepareForNewContentsWithOptions_(self, options):
+        self.options = options
+        self.clearContents()
+
     def clearContents(self):
         self._items = []
         self._change_count += 1
@@ -231,18 +245,29 @@ class FakePasteboard:
         return True
 
     def stringForType_(self, item_type):
+        # AppKit serves plain text under both its old and its new name.
+        names = {NSStringPboardType, NSPasteboardTypeString}
+        names = names if item_type in names else {item_type}
         for item in self._items:
-            data = item.dataForType_(item_type)
+            data = next(filter(None, map(item.dataForType_, names)), None)
             if data is not None:
                 return data.decode("utf-8")
         return None
 
     def writeObjects_(self, items):
+        if self.refuse_writes:
+            return False
         self._items = list(items)
         self._change_count += 1
         return True
 
     # -- test-side controls --
+
+    def target_reads(self):
+        """The target app asking for the text it was promised."""
+        item = self._items[0]
+        for item_type in [t for t in item.types() if item.dataForType_(t) is None]:
+            item.provider.pasteboard_item_provideDataForType_(self, item, item_type)
 
     def set_string_externally(self, text):
         """Simulate another process writing the pasteboard mid-restore-window."""
@@ -312,6 +337,37 @@ def test_finalize_paste_reports_external_change_and_leaves_the_board_alone(
     assert insert_text.finalize_paste(state) == "external_change"
     assert fake.current_text() == "the app rewrote it"
     assert len(posted) == 1
+
+
+def test_a_paste_is_marked_as_passing_through_and_kept_on_this_mac(monkeypatch):
+    fake, _posted = install_mock_paste(monkeypatch, initial_text="user data")
+    insert_text.start_paste("dictation")
+    (item,) = fake.pasteboardItems()
+    assert set(insert_text.PASS_THROUGH_TYPES) < set(item.types())
+    assert fake.options == insert_text.NSPasteboardContentsCurrentHostOnly
+
+
+def test_a_confirmed_paste_waits_for_a_slow_target_before_restoring(monkeypatch):
+    """The target reads long after the restore window alone would have ended,
+    and still gets the dictation."""
+    fake, _posted = install_mock_paste(
+        monkeypatch, initial_text="user data", restore_timeout=0.05
+    )
+    state = insert_text.start_paste("dictation", confirm=True)
+    reader = threading.Timer(0.4, fake.target_reads)
+    reader.start()
+    assert insert_text.wait_for_read(state) is True
+    assert fake.current_text() == "dictation"
+    reader.join()
+
+
+def test_a_confirmed_paste_nothing_reads_is_reported(monkeypatch):
+    fake, _posted = install_mock_paste(monkeypatch, initial_text="user data")
+    monkeypatch.setattr(insert_text, "READ_TIMEOUT", 0.1)
+    state = insert_text.start_paste("dictation", confirm=True)
+    assert insert_text.wait_for_read(state) is False
+    insert_text.leave_on_pasteboard(state)
+    assert fake.current_text() == "dictation"
 
 
 def test_pasteboard_matches_state_flips_false_once_a_newer_paste_writes(monkeypatch):
