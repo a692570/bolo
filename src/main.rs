@@ -86,7 +86,9 @@ const TELNYX_STT_ENDPOINT: &str = "https://api.telnyx.com/v2/ai/audio/transcript
 const TELNYX_STT_STREAMING_ENDPOINT: &str = "wss://api.telnyx.com/v2/speech-to-text/transcription";
 const TELNYX_LLM_ENDPOINT: &str = "https://api.telnyx.com/v2/ai/chat/completions";
 const XAI_STT_ENDPOINT: &str = "https://api.x.ai/v1/stt";
-const CORRECTION_WINDOW: Duration = Duration::from_secs(3);
+/// How soon after a dictation lands the next one must start for "actually ..."
+/// to replace it. Later than this it is an ordinary sentence.
+const CORRECTION_WINDOW: Duration = Duration::from_secs(5);
 /// A press shorter than this is a tap, never a dictation.
 const MIN_RECORDING: Duration = Duration::from_millis(300);
 /// A press at least this long was meant as a dictation. A quicker one counts
@@ -446,10 +448,17 @@ enum DictationCommandKind {
     InsertReturn,
     PressReturn,
     Replace,
+    ReplaceReturn,
     Polish,
     Prompt,
     Rewrite,
     AddCorrection,
+}
+
+impl DictationCommandKind {
+    const fn replaces_last_dictation(self) -> bool {
+        matches!(self, Self::Replace | Self::ReplaceReturn)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -4749,8 +4758,12 @@ impl App {
                 show_notification("Bolo", "Dictation saved in Dictations. Nothing pasted.");
                 return Ok(());
             }
-            parse_command(&prepared.text, correction_active(&state))
+            parse_command(
+                &prepared.text,
+                correction_active(&state, recording.started_at),
+            )
         };
+        let command = self.confirm_replacement(command, &prepared.text);
         self.sync_escape_hotkey();
         self.send_user_event(UserEvent::Overlay(OverlayPhase::Inserting));
         metrics.outcome = "insert_failed";
@@ -4772,6 +4785,13 @@ impl App {
             // caret, so the next dictation starts without a known neighbor.
             self.lock_state()?.last_insert = None;
             self.apply_command(&command, generation)?;
+            // A replacement ends where the last dictation did, so the next one
+            // still needs its space.
+            if command.kind == DictationCommandKind::Replace {
+                self.lock_state()?.last_insert = current
+                    .as_ref()
+                    .map(|target| LastInsert::new(&command.text, target));
+            }
             metrics.publish("command", "off");
         } else {
             info!(
@@ -6259,7 +6279,8 @@ impl App {
             && grammar::is_english(&self.stt_language()?)
             && !matches!(warmup.accessibility_context(), WarmupValue::Ready(Some(ctx))
                 if is_terminal_app(&ctx.bundle_id))
-            && parse_command(&final_text, true).is_none()
+            // "Actually ..." is prose here too, whether or not it replaces.
+            && parse_command(&final_text, false).is_none()
         {
             let edits = grammar::correct(&mut final_text);
             if edits != 0 {
@@ -6696,6 +6717,50 @@ impl App {
         }
     }
 
+    /// "Actually ..." can also open an ordinary sentence. Without the last
+    /// dictation to replace, treat it like any other, so no words are lost and
+    /// a closing "press enter" still works.
+    fn confirm_replacement(
+        &self,
+        command: Option<DictationCommand>,
+        text: &str,
+    ) -> Option<DictationCommand> {
+        match command {
+            Some(command)
+                if command.kind.replaces_last_dictation() && !self.select_last_dictation() =>
+            {
+                parse_command(text, false)
+            }
+            command => command,
+        }
+    }
+
+    /// Select the last dictation so a paste replaces it. False when there is
+    /// none, or when it moved or changed.
+    fn select_last_dictation(&self) -> bool {
+        let previous = match self.lock_state() {
+            Ok(state) => state.last_result.clone(),
+            Err(error) => {
+                warn!("last dictation unavailable: {error}");
+                None
+            }
+        };
+        let selected = previous.is_some_and(|previous| {
+            select_text_before_caret(&self.config.root_dir, &previous).unwrap_or_else(|error| {
+                warn!("selecting the last dictation failed: {error}");
+                false
+            }) || read_accessibility_context(&self.config.root_dir)
+                // A helper that stopped answering may have selected it first.
+                .is_some_and(|now| {
+                    !previous.trim().is_empty() && now.selected_text.trim() == previous.trim()
+                })
+        });
+        if !selected {
+            info!("replace command typed as a normal dictation");
+        }
+        selected
+    }
+
     fn apply_command(&self, command: &DictationCommand, generation: u64) -> Result<(), AppError> {
         match command.kind {
             DictationCommandKind::Scratch => {
@@ -6720,8 +6785,11 @@ impl App {
                     );
                 }
             }
-            DictationCommandKind::Insert => {
-                paste_text(&self.config.root_dir, &command.text)?;
+            // For Replace and ReplaceReturn, the caller has already selected the
+            // last dictation.
+            DictationCommandKind::Insert | DictationCommandKind::Replace => {
+                let _inserted =
+                    insert_into_focused_app(&self.config.root_dir, &command.text, false)?;
                 self.remember_result(&command.text, &command.text, None)?;
                 play_sound("Pop");
             }
@@ -6731,30 +6799,26 @@ impl App {
                 press_return()?;
                 play_sound("Pop");
             }
-            DictationCommandKind::PressReturn => {
-                press_return()?;
-                info!("applied return command");
-            }
-            DictationCommandKind::Replace => {
-                let previous = {
-                    let state = self.lock_state()?;
-                    state.last_result.clone()
-                };
-                let Some(previous) = previous else {
-                    show_notification("Bolo", "Nothing replaced. No recent dictation was found.");
-                    return Ok(());
-                };
-                if !select_text_before_caret(&self.config.root_dir, &previous)? {
-                    info!("replace command skipped because target text moved or changed");
+            DictationCommandKind::ReplaceReturn => {
+                let inserted =
+                    insert_into_focused_app(&self.config.root_dir, &command.text, false)?;
+                self.remember_result(&command.text, &command.text, None)?;
+                // If the app never took the text, Enter would send the words
+                // this was meant to replace.
+                if matches!(inserted, InsertedBy::Paste(Some(id)) if paste_was_unread(id)) {
+                    warn!("[insert] return skipped: the app never read the paste");
                     show_notification(
                         "Bolo",
-                        "Nothing replaced. The last dictation moved or changed.",
+                        "Nothing sent. This app did not take the text. It is in Dictations.",
                     );
                     return Ok(());
                 }
-                paste_text(&self.config.root_dir, &command.text)?;
-                self.remember_result(&command.text, &command.text, None)?;
+                press_return()?;
                 play_sound("Pop");
+            }
+            DictationCommandKind::PressReturn => {
+                press_return()?;
+                info!("applied return command");
             }
             DictationCommandKind::Polish | DictationCommandKind::Prompt => {
                 self.apply_voice_transform(command.kind, generation)?;
@@ -6810,6 +6874,7 @@ impl App {
             | DictationCommandKind::InsertReturn
             | DictationCommandKind::PressReturn
             | DictationCommandKind::Replace
+            | DictationCommandKind::ReplaceReturn
             | DictationCommandKind::Rewrite
             | DictationCommandKind::AddCorrection => return Ok(()),
         };
@@ -12827,6 +12892,9 @@ fn parse_non_sentence_command(stripped: &str, correction_active: bool) -> Option
     let command_text = stripped.trim_end_matches(is_command_trailing_punctuation);
     let lowered = command_text.to_ascii_lowercase();
     let voice_transform = parse_voice_transform_command(command_text);
+    let replacement = correction_active
+        .then(|| parse_replacement(stripped))
+        .flatten();
     let command = match lowered.as_str() {
         "scratch that" => DictationCommand {
             kind: DictationCommandKind::Scratch,
@@ -12857,13 +12925,7 @@ fn parse_non_sentence_command(stripped: &str, correction_active: bool) -> Option
             let bullet_text = command_text["bullet ".len()..].trim();
             insert_command(&format!("\n- {bullet_text}"), &format!("- {bullet_text}"))
         }
-        _ if lowered.starts_with("actually ") && correction_active => DictationCommand {
-            kind: DictationCommandKind::Replace,
-            text: command_text["actually ".len()..].trim().to_owned(),
-            display: command_text["actually ".len()..].trim().to_owned(),
-            replacement: None,
-            rewrite_instruction: None,
-        },
+        _ if replacement.is_some() => replacement?,
         _ if voice_transform.is_some() => {
             let (kind, rewrite_instruction) = voice_transform?;
             DictationCommand {
@@ -12927,6 +12989,67 @@ fn parse_voice_transform_command(text: &str) -> Option<(DictationCommandKind, Op
         "polish" | "polish that" | "polish this" => Some((DictationCommandKind::Polish, None)),
         "prompt" | "prompt that" | "prompt this" => Some((DictationCommandKind::Prompt, None)),
         _ => None,
+    }
+}
+
+/// "Actually, ..." as a replacement for the last dictation. A closing "press
+/// enter" still sends it.
+fn parse_replacement(text: &str) -> Option<DictationCommand> {
+    let submitted = parse_command(text, false)
+        .filter(|command| command.kind == DictationCommandKind::InsertReturn);
+    let (kind, words) = submitted
+        .as_ref()
+        .map_or((DictationCommandKind::Replace, text), |command| {
+            (DictationCommandKind::ReplaceReturn, command.text.as_str())
+        });
+    let replacement = strip_actually(words)?;
+    Some(DictationCommand {
+        kind,
+        display: replacement.clone(),
+        text: replacement,
+        replacement: None,
+        rewrite_instruction: None,
+    })
+}
+
+/// The words after a leading "actually", written like a dictation of their own:
+/// "Actually, meet me at six." gives "Meet me at six."
+fn strip_actually(text: &str) -> Option<String> {
+    const WORD: &str = "actually";
+    let (word, rest) = text.split_at_checked(WORD.len())?;
+    let is_break =
+        |character: char| character.is_whitespace() || ",.:;\u{2026}\u{2014}".contains(character);
+    // A spaced hyphen is a dash. One against a number is a minus sign, and so
+    // is an en dash.
+    let after_dash = |words: &str| {
+        words
+            .strip_prefix("- ")
+            .or_else(|| {
+                words
+                    .strip_prefix('\u{2013}')
+                    .filter(|next| !next.starts_with(|c: char| c.is_ascii_digit() || c == '.'))
+            })
+            .map(str::to_owned)
+    };
+    if !word.eq_ignore_ascii_case(WORD)
+        || !(rest.starts_with(is_break) || after_dash(rest).is_some())
+    {
+        return None;
+    }
+    let rest = rest.trim_start_matches(is_break);
+    let dashed = after_dash(rest);
+    let rest = dashed.as_deref().map_or(rest, str::trim_start);
+    if !rest.contains(char::is_alphanumeric) {
+        return None;
+    }
+    // Names such as iPhone keep their own case.
+    let first_word = rest.split_whitespace().next()?;
+    let mut characters = rest.chars();
+    match characters.next() {
+        Some(first) if !first_word.contains(char::is_uppercase) => {
+            Some(first.to_uppercase().chain(characters).collect())
+        }
+        _ => Some(rest.to_owned()),
     }
 }
 
@@ -13154,10 +13277,13 @@ fn insert_command(text: &str, display: &str) -> DictationCommand {
     }
 }
 
-fn correction_active(state: &AppState) -> bool {
+/// Whether the recording that began at `started_at` came soon enough after the
+/// last dictation to replace it. Measured from the start, so talking for longer
+/// or a slow transcription does not use the time up.
+fn correction_active(state: &AppState, started_at: Instant) -> bool {
     state
         .correction_until
-        .is_some_and(|until| Instant::now() < until)
+        .is_some_and(|until| started_at < until)
 }
 
 fn normalize_transcript(text: &str) -> String {
@@ -13257,9 +13383,10 @@ fn capitalize_sentences(text: &str) -> String {
             let word = word.to_ascii_lowercase();
             let is_abbrev = word.len() == 1 || ABBREV_BEFORE_PUNCT.contains(&word.as_str());
             capitalize_next_letter = !is_abbrev;
-        } else if c.is_alphabetic() {
-            // Any letter consumes the pending capitalization, including
-            // Devanagari (which has no case). Whitespace keeps it alive.
+        } else if c.is_alphanumeric() {
+            // Any letter or digit consumes the pending capitalization,
+            // including Devanagari (which has no case), so "7 pm works" stays
+            // as it is. Whitespace keeps it alive.
             capitalize_next_letter = false;
         }
     }
@@ -19100,6 +19227,92 @@ mod tests {
     }
 
     #[test]
+    fn actually_replaces_with_the_words_after_it() {
+        for (spoken, written) in [
+            ("Actually, meet me at six.", "Meet me at six."),
+            ("Actually meet me at six.", "Meet me at six."),
+            ("Actually... are you free at six?", "Are you free at six?"),
+            ("actually, tomorrow", "Tomorrow"),
+            ("Actually, 7 pm.", "7 pm."),
+            ("Actually - meet me at six", "Meet me at six"),
+            ("Actually \u{2013} meet me at six", "Meet me at six"),
+            ("Actually\u{2013}meet me at six", "Meet me at six"),
+            ("Actually, -5 degrees", "-5 degrees"),
+            ("Actually, \u{2013}5 degrees", "\u{2013}5 degrees"),
+            ("Actually, iPhone sales. iOS too.", "iPhone sales. iOS too."),
+        ] {
+            let command = parse_command(spoken, true);
+            assert_eq!(
+                command.map(|command| (command.kind, command.text)),
+                Some((DictationCommandKind::Replace, written.to_owned())),
+                "{spoken}"
+            );
+            assert!(parse_command(spoken, false).is_none(), "{spoken}");
+        }
+        for spoken in [
+            "Actually, run the tests. Press enter.",
+            "Actually, run the tests and press enter",
+        ] {
+            let command = parse_command(spoken, true);
+            assert_eq!(
+                command.map(|command| {
+                    (command.kind, command.text.trim_end_matches('.').to_owned())
+                }),
+                Some((
+                    DictationCommandKind::ReplaceReturn,
+                    String::from("Run the tests")
+                )),
+                "{spoken}"
+            );
+        }
+        for sentence in [
+            "Actually.",
+            "Actually",
+            "Actuallyish, no",
+            "I actually agree.",
+        ] {
+            assert!(parse_command(sentence, true).is_none(), "{sentence}");
+        }
+    }
+
+    #[test]
+    fn an_actually_with_nothing_to_replace_is_a_normal_dictation() {
+        let app = plain_test_app();
+        let resolve = |text: &str| {
+            app.confirm_replacement(parse_command(text, true), text)
+                .map(|command| (command.kind, command.text))
+        };
+        assert_eq!(resolve("Actually, meet me at six."), None);
+        assert_eq!(
+            resolve("Actually, run the tests. Press enter."),
+            Some((
+                DictationCommandKind::InsertReturn,
+                String::from("Actually, run the tests.")
+            ))
+        );
+        assert_eq!(
+            resolve("Scratch that.").map(|command| command.0),
+            Some(DictationCommandKind::Scratch)
+        );
+    }
+
+    #[test]
+    fn a_correction_counts_from_when_it_starts() {
+        let landed = std::time::Instant::now();
+        let state = AppState {
+            correction_until: Some(landed + super::CORRECTION_WINDOW),
+            ..AppState::default()
+        };
+        let second = std::time::Duration::from_secs(1);
+        assert!(super::correction_active(&state, landed + second));
+        assert!(!super::correction_active(
+            &state,
+            landed + super::CORRECTION_WINDOW + second
+        ));
+        assert!(!super::correction_active(&AppState::default(), landed));
+    }
+
+    #[test]
     fn spacing_works_without_the_daemon() -> Result<(), Box<dyn std::error::Error>> {
         let output = br#"{"app_name": "Notes", "bundle_id": "com.apple.Notes",
             "text_before_cursor": "Send it today.", "selected_text": "",
@@ -19166,7 +19379,7 @@ mod tests {
         );
         assert_eq!(
             replace.as_ref().map(|command| command.text.as_str()),
-            Some("corrected text")
+            Some("Corrected text")
         );
 
         assert_eq!(
@@ -23148,6 +23361,11 @@ mod tests {
                 .text,
             "Correct she don't to she does. They has it."
         );
+        assert_eq!(
+            app.prepare_text("actually, she don't want this.", &warmup, None)?
+                .text,
+            "Actually, she doesn't want this."
+        );
         app.config.replacements.push(TextReplacement {
             spoken: String::from("she don't"),
             replacement: String::from("Jess doesn't"),
@@ -23662,6 +23880,11 @@ mod tests {
         assert_eq!(
             format_transcript_style("i think i.e is fine. i am done"),
             "I think i.e is fine. I am done"
+        );
+        // A number can open a sentence; the word after it is mid-sentence.
+        assert_eq!(
+            format_transcript_style("7 pm works. 20 people are coming"),
+            "7 pm works. 20 people are coming"
         );
         // Whitespace collapses; nothing else moves.
         assert_eq!(format_transcript_style("  spaced   out  "), "Spaced out");

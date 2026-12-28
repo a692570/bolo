@@ -340,7 +340,9 @@ export BOLO_PRESERVE_CLIPBOARD="off"
 
 By default, Bolo restores whatever was on your clipboard before dictation, including non-text pasteboard contents when macOS allows it. It waits until the app has read the dictated text, so a slow app does not get your old clipboard instead. While the text passes through, it stays on this Mac and carries the markers that ask clipboard managers not to save it. The dictated text is still kept in Bolo's correction state for commands like `scratch that` and `actually ...`.
 
-Follow-up edits are guarded by the current cursor position. `scratch that` and `actually ...` only change text when the previous dictation is still immediately before the caret and still matches exactly. If the cursor moved or the text changed, Bolo leaves the document alone.
+Follow-up edits are guarded by the current cursor position. `scratch that` and `actually ...` only change text when the previous dictation is still immediately before the caret and still matches exactly. If the cursor moved or the text changed, `scratch that` leaves the document alone and `actually ...` is typed as a normal dictation.
+
+To replace what you just dictated, press the key again within 5 seconds and start with "Actually": after "Meet me at five.", saying "Actually, meet me at six." leaves "Meet me at six." Take as long as you like to say it. The first version stays in your history.
 
 You can also transform the previous dictation by voice:
 
