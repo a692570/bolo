@@ -6485,7 +6485,11 @@ impl App {
             select_text_before_caret(&self.config.root_dir, &previous).unwrap_or_else(|error| {
                 warn!("selecting the last dictation failed: {error}");
                 false
-            })
+            }) || read_accessibility_context(&self.config.root_dir)
+                // A helper that stopped answering may have selected it first.
+                .is_some_and(|now| {
+                    !previous.trim().is_empty() && now.selected_text.trim() == previous.trim()
+                })
         });
         if !selected {
             info!("replace command typed as a normal dictation");
@@ -6520,13 +6524,31 @@ impl App {
             // For Replace and ReplaceReturn, the caller has already selected the
             // last dictation.
             DictationCommandKind::Insert | DictationCommandKind::Replace => {
-                paste_text(&self.config.root_dir, &command.text)?;
+                let _inserted =
+                    insert_into_focused_app(&self.config.root_dir, &command.text, false)?;
                 self.remember_result(&command.text, &command.text, None)?;
                 play_sound("Pop");
             }
-            DictationCommandKind::InsertReturn | DictationCommandKind::ReplaceReturn => {
+            DictationCommandKind::InsertReturn => {
                 paste_text(&self.config.root_dir, &command.text)?;
                 self.remember_result(&command.text, &command.text, None)?;
+                press_return()?;
+                play_sound("Pop");
+            }
+            DictationCommandKind::ReplaceReturn => {
+                let inserted =
+                    insert_into_focused_app(&self.config.root_dir, &command.text, false)?;
+                self.remember_result(&command.text, &command.text, None)?;
+                // If the app never took the text, Enter would send the words
+                // this was meant to replace.
+                if matches!(inserted, InsertedBy::Paste(Some(id)) if paste_was_unread(id)) {
+                    warn!("[insert] return skipped: the app never read the paste");
+                    show_notification(
+                        "Bolo",
+                        "Nothing sent. This app did not take the text. It is in Dictations.",
+                    );
+                    return Ok(());
+                }
                 press_return()?;
                 play_sound("Pop");
             }
@@ -12907,15 +12929,28 @@ fn parse_replacement(text: &str) -> Option<DictationCommand> {
 fn strip_actually(text: &str) -> Option<String> {
     const WORD: &str = "actually";
     let (word, rest) = text.split_at_checked(WORD.len())?;
-    let is_break = |character: char| {
-        character.is_whitespace() || ",.:;\u{2026}\u{2013}\u{2014}".contains(character)
+    let is_break =
+        |character: char| character.is_whitespace() || ",.:;\u{2026}\u{2014}".contains(character);
+    // A spaced hyphen is a dash. One against a number is a minus sign, and so
+    // is an en dash.
+    let after_dash = |words: &str| {
+        words
+            .strip_prefix("- ")
+            .or_else(|| {
+                words
+                    .strip_prefix('\u{2013}')
+                    .filter(|next| !next.starts_with(|c: char| c.is_ascii_digit() || c == '.'))
+            })
+            .map(str::to_owned)
     };
-    if !word.eq_ignore_ascii_case(WORD) || !rest.starts_with(is_break) {
+    if !word.eq_ignore_ascii_case(WORD)
+        || !(rest.starts_with(is_break) || after_dash(rest).is_some())
+    {
         return None;
     }
     let rest = rest.trim_start_matches(is_break);
-    // A spaced hyphen is a dash. One against a digit is a minus sign.
-    let rest = rest.strip_prefix("- ").map_or(rest, str::trim_start);
+    let dashed = after_dash(rest);
+    let rest = dashed.as_deref().map_or(rest, str::trim_start);
     if !rest.contains(char::is_alphanumeric) {
         return None;
     }
@@ -19266,7 +19301,9 @@ mod tests {
             ("Actually, 7 pm.", "7 pm."),
             ("Actually - meet me at six", "Meet me at six"),
             ("Actually \u{2013} meet me at six", "Meet me at six"),
+            ("Actually\u{2013}meet me at six", "Meet me at six"),
             ("Actually, -5 degrees", "-5 degrees"),
+            ("Actually, \u{2013}5 degrees", "\u{2013}5 degrees"),
             ("Actually, iPhone sales. iOS too.", "iPhone sales. iOS too."),
         ] {
             let command = parse_command(spoken, true);
