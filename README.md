@@ -29,7 +29,7 @@ Download the DMG from the [latest GitHub release](https://github.com/a692570/bol
 Files named `Bolo-<version>-preview.dmg` are not notarized by Apple, so macOS blocks the first launch. To open Bolo:
 
 1. Open Bolo from Applications once and close the warning.
-2. Go to **System Settings > Privacy & Security**, scroll down to Security and click **Open Anyway** next to Bolo.
+2. Go to **System Settings > Privacy & Security**, scroll down to Security and click **Open Anyway** next to Bolo. On macOS 12, the button is in **System Preferences > Security & Privacy > General**.
 3. Click **Open** in the prompt that follows.
 
 Then enter your Telnyx API key in the setup window and grant Microphone and Accessibility access. The [build and signing guide](docs/RELEASING.md) explains how preview builds are signed.
@@ -493,7 +493,7 @@ Bolo keeps the audio of a failed dictation by default, so you can retry it from 
 
 Kept audio lives in `~/.bolo/failed-audio` as WAV files. The folder is readable only by your macOS account and is excluded from Time Machine backups. At launch and after each new failure, Bolo deletes recordings older than 7 days, then the oldest ones beyond 20 recordings or 1 GB in total. The newest recording is never the one deleted. A recording is also deleted once its retry succeeds. Each recording has a small JSON file with its time, length, language hint, the bundle ID of the app you were dictating into and the reason it was kept. There is no transcript in it.
 
-To stop keeping failed and cancelled audio, set `BOLO_SAVE_FAILED_AUDIO=off` in your environment or in `~/.bolo/env`. The next launch deletes everything already kept. Clearing transcript history does not delete kept recordings; use **Delete** in Dictations.
+To stop keeping failed and cancelled audio, set `BOLO_SAVE_FAILED_AUDIO=off` in your environment or in `~/.bolo/env`. If the file already has a `BOLO_SAVE_FAILED_AUDIO` line, change that line, because Bolo reads the first one. The next launch deletes everything already kept. Clearing transcript history does not delete kept recordings; use **Delete** in Dictations.
 
 - Can I change the hotkey from Right Option?
 

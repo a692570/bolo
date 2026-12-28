@@ -10,7 +10,8 @@ the tail attached.
 launch.
 **Fix:** Open Bolo once and close the warning. Then go to System Settings >
 Privacy & Security, scroll down to Security, click Open Anyway next to Bolo and
-click Open in the prompt that follows. macOS remembers the choice for that copy
+click Open in the prompt that follows. On macOS 12, the button is in System
+Preferences > Security & Privacy > General. macOS remembers the choice for that copy
 of Bolo. Only do this for a DMG from the
 [releases page](https://github.com/a692570/bolo/releases).
 
@@ -69,9 +70,11 @@ transcription automatically.
 arrived, or you cancelled a dictation of 10 seconds or longer with Escape. Bolo
 kept the audio on your Mac so the words are not lost.
 **Fix:** Open Dictations and click Retry to transcribe it again, or Delete to
-remove the audio. If you never want this audio kept, add
-`BOLO_SAVE_FAILED_AUDIO=off` to `~/.bolo/env` and restart Bolo, which also
-deletes the recordings it already kept.
+remove the audio. If you never want this audio kept, set
+`BOLO_SAVE_FAILED_AUDIO=off` in `~/.bolo/env` and restart Bolo, which also
+deletes the recordings it already kept. If the file already has a
+`BOLO_SAVE_FAILED_AUDIO` line, change it instead of adding a second one. A value
+exported in the environment Bolo starts from wins over the file.
 
 ## No live text in the overlay while recording
 
