@@ -44,60 +44,6 @@ def test_parse_update_accepts_only_objects():
     assert app_window.parse_update('"text"') is None
 
 
-def test_wrap_lines_keeps_short_text_on_one_line():
-    assert app_window.wrap_lines("Hold Right Option and say a sentence.") == [
-        "Hold Right Option and say a sentence."
-    ]
-    assert app_window.wrap_lines("") == [""]
-
-
-def test_wrap_lines_breaks_long_details():
-    long_detail = "Add this Python interpreter in System Settings, then run restart: " + "x" * 80
-    lines = app_window.wrap_lines(long_detail)
-
-    assert len(lines) > 1
-    assert all(len(line) <= app_window.DETAIL_WRAP_AT for line in lines)
-    assert "".join(lines).replace(" ", "") == long_detail.replace(" ", "")
-
-
-def test_plan_layout_stacks_rows_and_button_in_order():
-    payload = {
-        "title": "Set up Bolo",
-        "welcome": "Bolo listens while you hold a key.",
-        "rows": [
-            {"label": "Accessibility", "detail": "Granted for the paste helper.", "state": "ok"},
-            {"label": "Try it", "detail": "Hold Right Option and say a sentence.", "state": "pending"},
-        ],
-        "button": "Done",
-    }
-    plan = app_window.plan_layout(payload)
-
-    assert plan["welcome_y"] == app_window.TOP_PAD
-    assert plan["rows"][0]["label_y"] < plan["rows"][0]["detail_y"]
-    assert plan["rows"][0]["detail_y"] < plan["rows"][1]["label_y"]
-    assert plan["button_y"] > plan["rows"][-1]["detail_y"]
-    assert plan["height"] == plan["button_y"] + app_window.BUTTON_AREA_H
-
-
-def test_plan_layout_without_welcome_or_rows_still_has_button():
-    plan = app_window.plan_layout({"rows": []})
-
-    assert plan["welcome_y"] is None
-    assert plan["rows"] == []
-    assert plan["height"] > plan["button_y"]
-
-
-def test_key_entry_index_requires_in_range_row():
-    assert app_window.key_entry_index({"rows": [{"label": "x"}], "key_entry": {"index": 0}}) == 0
-    assert app_window.key_entry_index({"rows": []}) is None
-    assert app_window.key_entry_index({"rows": [{"label": "x"}]}) is None
-    assert (
-        app_window.key_entry_index({"rows": [{"label": "x"}], "key_entry": {"index": 3}})
-        is None
-    )
-    assert app_window.key_entry_index({"rows": [{"label": "x"}], "key_entry": {"index": "a"}}) is None
-
-
 def test_classify_key_response_maps_http_statuses():
     assert app_window.classify_key_response(200) == "valid"
     assert app_window.classify_key_response(401) == "invalid"
@@ -157,7 +103,7 @@ def test_validate_and_save_key_handles_network_failure(tmp_path):
     )
 
     assert verdict == "unreachable"
-    assert "api.telnyx.com" in detail
+    assert "reach Telnyx" in detail
     assert not (tmp_path / "env").exists()
 
 
@@ -271,138 +217,6 @@ def test_wizard_provider_choice_is_telnyx_only_with_defaults():
     assert "WIZARD_PROVIDER_STT_MODELS" not in app_window.__dict__
 
 
-def test_plan_layout_reserves_space_for_key_entry_field():
-    payload = {
-        "title": "Set up Bolo",
-        "welcome": "hello",
-        "rows": [
-            {"label": "Accessibility", "detail": "Granted.", "state": "ok"},
-            {"label": "Speech to text", "detail": "Missing key.", "state": "warn"},
-            {"label": "Try it", "detail": "Hold Right Option.", "state": "pending"},
-        ],
-        "button": "Done",
-        "key_entry": {"index": 1, "placeholder": "Paste your key"},
-    }
-    plan = app_window.plan_layout(payload)
-
-    assert plan["key_index"] == 1
-    key_row = plan["rows"][1]
-    assert key_row["field_y"] is not None
-    assert key_row["field_y"] > key_row["label_y"]
-    assert key_row["detail_y"] == key_row["field_y"] + app_window.KEY_FIELD_H + 4
-    assert plan["rows"][0]["field_y"] is None
-    assert plan["rows"][2]["field_y"] is None
-    # Rows after the key row still stack below its detail line.
-    assert plan["rows"][2]["label_y"] >= key_row["detail_y"]
-
-
-def test_plan_layout_without_key_entry_matches_legacy_geometry():
-    payload = {
-        "rows": [
-            {"label": "a", "detail": "one", "state": "ok"},
-            {"label": "b", "detail": "two", "state": "ok"},
-        ]
-    }
-    plan = app_window.plan_layout(payload)
-
-    assert plan["key_index"] is None
-    assert all(row["field_y"] is None for row in plan["rows"])
-    # Same stacking as before the key-entry feature.
-    assert plan["rows"][1]["label_y"] == (
-        plan["rows"][0]["detail_y"] + app_window.DETAIL_LINE_H + app_window.ROW_GAP
-    )
-
-
-def test_plan_layout_reserves_the_brand_row():
-    payload = {
-        "title": "Set up Bolo",
-        "welcome": "hello",
-        "rows": [
-            {"label": "Accessibility", "detail": "Granted.", "state": "ok"},
-            {"label": "Try it", "detail": "Hold Right Option.", "state": "pending"},
-        ],
-        "button": "Done",
-    }
-    without_brand = app_window.plan_layout(dict(payload))
-    with_brand = app_window.plan_layout({**payload, "brand": "BOLO"})
-
-    assert without_brand["brand_y"] is None
-    assert with_brand["brand_y"] == app_window.TOP_PAD
-    shift = app_window.BRAND_ROW_H + app_window.BRAND_GAP
-    assert with_brand["welcome_y"] == without_brand["welcome_y"] + shift
-    assert (
-        with_brand["rows"][0]["label_y"]
-        == without_brand["rows"][0]["label_y"] + shift
-    )
-    assert with_brand["height"] == without_brand["height"] + shift
-
-
-def test_plan_layout_brand_without_welcome_still_stacks_rows():
-    plan = app_window.plan_layout(
-        {
-            "brand": "BOLO",
-            "rows": [{"label": "Version", "detail": "1.6.0", "state": "ok"}],
-            "button": "Close",
-        }
-    )
-
-    assert plan["welcome_y"] is None
-    assert plan["brand_y"] == app_window.TOP_PAD
-    assert plan["rows"][0]["label_y"] == (
-        app_window.TOP_PAD + app_window.BRAND_ROW_H + app_window.BRAND_GAP
-    )
-
-
-def test_plan_layout_skips_blank_detail_lines():
-    # Learning-window rows carry no detail text; they reserve zero detail
-    # lines so each tappable row stays a single tight line.
-    plan = app_window.plan_layout(
-        {
-            "rows": [
-                {"label": "tim -> tom", "detail": "", "state": "ok"},
-                {"label": "meting -> meeting", "detail": "", "state": "ok"},
-            ]
-        }
-    )
-
-    assert plan["rows"][0]["detail_lines"] == []
-    assert plan["rows"][0]["detail_y"] == plan["rows"][0]["label_y"] + app_window.LABEL_LINE_H + 2
-    assert plan["rows"][1]["label_y"] == (
-        plan["rows"][0]["detail_y"] + app_window.ROW_GAP
-    )
-
-
-def test_learning_display_payload_pairs_error_and_copy():
-    spec = {
-        "hint_welcome": "Review suggestions.",
-        "empty_welcome": "Nothing learned yet.",
-    }
-
-    display = app_window.learning_display_payload(
-        [{"misheard": "tim", "corrected": "tom"}, {"misheard": "meting", "corrected": "meeting"}],
-        None,
-        spec,
-    )
-
-    assert display["welcome"] == "Review suggestions."
-    assert display["rows"] == [
-        {"label": "tim -> tom", "detail": "", "state": "ok", "pair_index": 0},
-        {"label": "meting -> meeting", "detail": "", "state": "ok", "pair_index": 1},
-    ]
-
-    # No pairs left: the empty-state copy takes over and an error line, when
-    # present, renders as a warn row after the (empty) pair rows.
-    empty = app_window.learning_display_payload([], None, spec)
-    assert empty["welcome"] == "Nothing learned yet."
-    assert empty["rows"] == []
-
-    unreadable = app_window.learning_display_payload([], "Could not read the learned-words file.", spec)
-    assert unreadable["welcome"] == "Nothing learned yet."
-    assert unreadable["rows"] == [
-        {"label": "Could not read the learned-words file.", "detail": "", "state": "warn"}
-    ]
-
-
 def test_suggestions_apply_only_the_reviewed_pair(tmp_path):
     path = tmp_path / "learned_vocabulary.json"
     data = {"corrections": {"claud": {"corrected": "Claude", "count": 1, "last_used": 1}}}
@@ -430,7 +244,7 @@ def test_multi_word_suggestions_approve_and_remove_by_their_full_key(tmp_path):
     corrections = json.loads(path.read_text())["corrections"]
     assert corrections["prakash joshi pages"]["count"] == 2
     assert corrections["pages"]["count"] == 1
-    assert app_window.delete_learned_pair(str(path), "prakash joshi pages") == (True, None)
+    assert app_window.update_learned_pair(str(path), "prakash joshi pages") == (True, None)
     assert list(json.loads(path.read_text())["corrections"]) == ["pages"]
 
 
@@ -447,54 +261,6 @@ def test_learning_busy_file_leaves_suggestion_unchanged(tmp_path):
         assert json.loads(path.read_text()) == data
 
 
-def test_learning_controls_approve_and_remove_on_last_page(tmp_path):
-    kit = pytest.importorskip("AppKit")
-    path = tmp_path / "learned_vocabulary.json"
-    pairs = [
-        {"misheard": f"heard{i}", "corrected": f"word{i}", "active": False}
-        for i in range(9)
-    ]
-    app_window.write_learned_file(str(path), {"corrections": {
-        pair["misheard"]: {"corrected": pair["corrected"], "count": 1, "last_used": 1}
-        for pair in pairs
-    }})
-    ui = _native_ui({
-        "mode": "learning", "title": "Bolo Learned Words", "button": "Done",
-        "learning": {"pairs": pairs, "file": str(path), "confirmations": 2,
-                     "hint_welcome": "Review suggestions."},
-    })
-    window = ui["window"]
-    top = window.frame().origin.y + window.frame().size.height
-
-    def buttons(title):
-        return [v for v in window.contentView().subviews()
-                if isinstance(v, kit.NSButton) and v.title() == title]
-
-    assert len(buttons("Approve")) == 8
-    buttons("Next")[0].performClick_(None)
-    assert [button.tag() for button in buttons("Approve")] == [8]
-    buttons("Approve")[0].performClick_(None)
-    assert json.loads(path.read_text())["corrections"]["heard8"]["count"] == 2
-    assert not buttons("Approve")
-    assert any(isinstance(v, kit.NSTextField) and v.stringValue() == "Active"
-               for v in window.contentView().subviews())
-    buttons("Remove")[0].performClick_(None)
-    assert "heard8" not in json.loads(path.read_text())["corrections"]
-    assert len(buttons("Approve")) == 8 and not buttons("Next")
-    assert window.frame().origin.y + window.frame().size.height == top
-    assert window.contentView().frame().size.height == ui["plan"]["height"]
-    app_window.reset_state()
-
-
-def test_learning_page_preserves_action_indexes():
-    pairs = [{"misheard": str(i), "corrected": "Claude", "active": False} for i in range(21)]
-    display = app_window.learning_display_payload(pairs, "error", {}, page=2)
-    assert display["pages"] == 3
-    assert display["rows"][-2]["pair_index"] == 20
-    assert display["rows"][-2]["state"] == "pending"
-    assert "pair_index" not in display["rows"][-1]
-
-
 def test_delete_learned_pair_removes_only_that_pair(tmp_path):
     path = tmp_path / "learned_vocabulary.json"
     path.write_text(
@@ -509,7 +275,7 @@ def test_delete_learned_pair_removes_only_that_pair(tmp_path):
     )
     path.chmod(0o600)
 
-    removed, error = app_window.delete_learned_pair(str(path), "tim")
+    removed, error = app_window.update_learned_pair(str(path), "tim")
 
     assert removed is True
     assert error is None
@@ -528,18 +294,18 @@ def test_delete_learned_pair_reports_missing_key_and_file(tmp_path):
         json.dumps({"corrections": {"tim": {"corrected": "tom", "count": 1, "last_used": 1}}})
     )
 
-    removed, error = app_window.delete_learned_pair(str(path), "zzabsent")
+    removed, error = app_window.update_learned_pair(str(path), "zzabsent")
     assert removed is False
     assert error
 
-    removed, error = app_window.delete_learned_pair(str(tmp_path / "nope.json"), "tim")
+    removed, error = app_window.update_learned_pair(str(tmp_path / "nope.json"), "tim")
     assert removed is False
     assert error
 
     # An unparsable file fails plainly rather than wiping it.
     corrupt = tmp_path / "corrupt.json"
     corrupt.write_text("this is not json")
-    removed, error = app_window.delete_learned_pair(str(corrupt), "tim")
+    removed, error = app_window.update_learned_pair(str(corrupt), "tim")
     assert removed is False
     assert "Could not read" in error
     assert corrupt.read_text() == "this is not json"
@@ -557,28 +323,6 @@ def test_write_learned_file_matches_runtime_shape(tmp_path):
             '"corrected": "tom",\n      "count": 1,\n      "last_used": 5\n    }\n  }\n}\n'
         )
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
-
-
-def test_try_it_hero_is_styling_only_not_geometry():
-    # The hero line changes fonts and colors in build_ui, never the plan:
-    # payloads with and without it must produce identical geometry.
-    base = {
-        "rows": [
-            {"label": "Try it", "detail": "Hold Right Option.", "state": "pending"}
-        ],
-        "try_it_index": 0,
-        "button": "Done",
-    }
-    plan_plain = app_window.plan_layout(dict(base))
-    plan_hero = app_window.plan_layout(
-        {
-            **base,
-            "try_it_hero": "Hold Right Option. This window will stay open, and the dot turns green when you're done.",
-        }
-    )
-
-    assert plan_plain["rows"] == plan_hero["rows"]
-    assert plan_plain["height"] == plan_hero["height"]
 
 
 # ==== Cleanup-prompts editor ====
@@ -622,76 +366,21 @@ def prompts_spec(overrides=None, error=None):
     }
 
 
-def test_prompts_display_payload_renders_four_profiles():
-    spec = prompts_spec()
-    spec["profiles"][1]["override"] = "zz email custom"
-
-    display = app_window.prompts_display_payload(spec)
-
-    assert [row["key"] for row in display["profiles"]] == [
-        "default", "email", "chat", "notes",
-    ]
-    assert [row["label"] for row in display["profiles"]] == [
-        "Default", "Email", "Chat", "Notes",
-    ]
-    overridden = display["profiles"][1]
-    assert overridden["effective"] == "zz email custom"
-    assert overridden["is_builtin"] is False
-    for index in (0, 2, 3):
-        row = display["profiles"][index]
-        assert row["effective"] == row["builtin"]
-        assert row["is_builtin"] is True
-    assert display["cap"] == 2048
-    assert display["note"] == "Changes apply from your next dictation."
-    assert display["error"] is None
-
-
-def test_prompts_display_payload_tolerates_degraded_specs():
-    # Missing spec, non-dict rows, and a bad cap all degrade to a renderable
-    # editor rather than raising.
-    empty = app_window.prompts_display_payload(None)
-    assert empty["profiles"] == []
-    assert empty["cap"] == 2048
-
-    display = app_window.prompts_display_payload(
-        {"cap": "bogus", "profiles": [None, {"key": "email"}, {"key": "chat", "override": 5}]}
-    )
-    assert display["cap"] == 2048
-    # The empty dict row keeps its key and falls back to the built-in text.
-    assert display["profiles"][0]["effective"] == ""
-    assert display["profiles"][0]["is_builtin"] is True
-    # A non-string override reads as no override.
-    assert display["profiles"][1]["is_builtin"] is True
-
-
 def test_validate_prompt_text_enforces_empty_and_cap():
-    assert app_window.validate_prompt_text("", 2048) == "The prompt cannot be empty."
+    assert app_window.validate_prompt_text("", 2048) == "The instructions can\u2019t be empty."
     assert (
         app_window.validate_prompt_text("   \n\t ", 2048)
-        == "The prompt cannot be empty."
+        == "The instructions can\u2019t be empty."
     )
     assert (
         app_window.validate_prompt_text("x" * 2049, 2048)
-        == "The prompt is too long for Telnyx (2048 characters max)."
+        == "Too long. Telnyx takes 2,048 characters at most."
     )
     assert app_window.validate_prompt_text("x" * 2048, 2048) is None
     assert app_window.validate_prompt_text("Clean up my Hinglish.", 2048) is None
     # Characters, not bytes: Devanagari text measures like Rust's chars().
     assert app_window.validate_prompt_text("जो" * 1024, 2048) is None
     assert app_window.validate_prompt_text("जो" * 1025, 2048) is not None
-
-
-def test_prompts_window_opens_and_switches_profiles():
-    """The editor must build for real: it once crashed on every open."""
-    pytest.importorskip("AppKit")
-    ui = app_window.build_ui({"mode": "prompts", "prompts": prompts_spec()}, preview=True)
-    refs = ui["refs"]
-
-    ui["controller"].promptProfileSelected_(refs["profile_buttons"][1])
-
-    assert refs["selected"] == 1
-    assert refs["text_view"].string() == "builtin email prompt"
-    assert refs["profile_buttons"][1].title() == "Email"
 
 
 def test_write_prompts_file_matches_runtime_shape(tmp_path):
@@ -751,14 +440,14 @@ def test_remove_prompt_override_reports_missing_states(tmp_path):
     # No file: nothing saved for the profile, nothing written.
     removed, error = app_window.remove_prompt_override(path, "email")
     assert removed is False
-    assert error == "No custom prompt is saved for this profile."
+    assert error == "These are already the built-in instructions."
     assert not os.path.exists(path)
 
     # File without that key: same plain message, no write.
     app_window.save_prompt_override(path, "notes", "zz notes prompt")
     removed, error = app_window.remove_prompt_override(path, "email")
     assert removed is False
-    assert error == "No custom prompt is saved for this profile."
+    assert error == "These are already the built-in instructions."
 
     # Corrupt file: plain error, and the file is left untouched.
     with open(path, "w") as handle:
@@ -792,33 +481,6 @@ def test_read_prompts_overrides_accepts_missing_and_rejects_corrupt(tmp_path):
         handle.write("[1, 2, 3]")
     assert app_window.read_prompts_overrides(path) == (
         {}, app_window.PROMPTS_EMPTY_ERROR)
-
-
-def test_appkit_action_selectors_have_single_colons():
-    """Guard against the pyobjc underscore-to-colon trap.
-
-    A method named `validate_key_` would be parsed by pyobjc as the
-    two-part selector `validate:key:`, which raises BadPrototypeError when
-    the class is defined and crashes every onboarding/status window. AppKit
-    action names must carry exactly one trailing underscore.
-    """
-    source = open(os.path.join(os.path.dirname(app_window.__file__), "app_window.py")).read()
-    # Python special methods such as RuntimeInput.__init__ are not actions.
-    bad = re.findall(r"def (?!__\w+__\()(\w+_\w+_)\(", source)
-    assert bad == [], "pyobjc would read these as multi-colon selectors: {0}".format(bad)
-    assert "validateKey_" in source
-    assert '"validateKey:"' in source
-    assert "openAccessibility_" in source
-    assert '"openAccessibility:"' in source
-    assert "restartBolo_" in source
-    assert '"restartBolo:"' in source
-    # The prompts editor's actions follow the same one-colon rule.
-    assert "promptSave_" in source
-    assert '"promptSave:"' in source
-    assert "promptReset_" in source
-    assert '"promptReset:"' in source
-    assert "promptProfileSelected_" in source
-    assert '"promptProfileSelected:"' in source
 
 
 def test_accessibility_settings_url_targets_privacy_accessibility():
@@ -870,143 +532,6 @@ def test_targeted_restart_signals_only_the_alive_parent():
     assert app_window.is_parent_alive(999999) is False
 
 
-def test_row_action_kind_accepts_only_known_kinds():
-    warn = {
-        "label": "Accessibility",
-        "detail": "Enable Bolo in the list.",
-        "state": "warn",
-        "action": {"kind": "open_settings", "title": "Open Accessibility Settings"},
-    }
-    assert app_window.row_action_kind(warn) == "open_settings"
-    assert app_window.row_action_kind({"action": {"kind": "restart"}}) == "restart"
-    assert app_window.row_action_kind({}) is None
-    assert app_window.row_action_kind({"action": None}) is None
-    assert app_window.row_action_kind({"action": {"kind": "self_destruct"}}) is None
-    assert app_window.row_action_kind({"action": "open_settings"}) is None
-    assert app_window.row_action_kind("not a row") is None
-
-
-def test_action_button_title_prefers_payload_then_kind_default():
-    titled = {"action": {"kind": "restart", "title": "Relaunch now"}}
-    assert app_window.action_button_title(titled) == "Relaunch now"
-    assert (
-        app_window.action_button_title({"action": {"kind": "open_settings"}})
-        == "Open Privacy & Security Settings"
-    )
-    assert app_window.action_button_title({"action": {"kind": "restart"}}) == "Restart Bolo"
-    assert (
-        app_window.action_button_title({"action": {"title": ""}})
-        == "Open Privacy & Security Settings"
-    )
-
-
-def test_plan_layout_reserves_space_for_the_row_action_button():
-    payload = {
-        "brand": "BOLO",
-        "welcome": "hello",
-        "rows": [
-            {
-                "label": "Accessibility",
-                "detail": "Click the button, then enable Bolo.",
-                "state": "warn",
-                "action": {"kind": "open_settings"},
-            },
-            {"label": "Try it", "detail": "Hold Right Option.", "state": "pending"},
-        ],
-    }
-    plan = app_window.plan_layout(payload)
-
-    row, following = plan["rows"]
-    assert row["action_y"] is not None
-    assert row["action_y"] > row["detail_y"]
-    assert following["action_y"] is None
-    assert following["label_y"] >= row["action_y"] + app_window.ACTION_BUTTON_H
-
-    plain = app_window.plan_layout(
-        {**payload, "rows": [dict(payload["rows"][0], action=None), payload["rows"][1]]}
-    )
-    assert plan["height"] == (
-        plain["height"] + app_window.ACTION_BUTTON_H + app_window.ACTION_BUTTON_GAP
-    )
-
-
-def test_accessibility_flip_swaps_button_in_bundle_mode():
-    warn = {
-        "label": "Accessibility",
-        "detail": "Bolo needs Accessibility to type for you.",
-        "state": "warn",
-        "action": {"kind": "open_settings", "title": "Open Accessibility Settings"},
-    }
-    # Still untrusted (or the check failed): no change at all.
-    assert app_window.accessibility_flip(warn, False, True) is None
-    assert app_window.accessibility_flip(warn, None, True) is None
-
-    flipped = app_window.accessibility_flip(warn, True, True)
-    assert flipped == {
-        "label": "Accessibility",
-        "detail": "Granted.",
-        "state": "ok",
-        "action": {"kind": "restart", "title": "Restart Bolo"},
-    }
-    # An already-green row never flips again.
-    assert app_window.accessibility_flip(flipped, True, True) is None
-
-
-def test_accessibility_flip_source_mode_keeps_restart_instruction_and_drops_button():
-    warn = {
-        "label": "Accessibility",
-        "detail": "Bolo needs Accessibility to type for you.",
-        "state": "warn",
-        "action": {"kind": "open_settings", "title": "Open Accessibility Settings"},
-    }
-    flipped = app_window.accessibility_flip(warn, True, False)
-
-    assert flipped["state"] == "ok"
-    assert "restart.sh" in flipped["detail"]
-    assert app_window.row_action_kind(flipped) is None
-    # Only the Accessibility row rides this path.
-    assert (
-        app_window.accessibility_flip(
-            {"label": "Microphone", "detail": "None found.", "state": "warn"}, True, True
-        )
-        is None
-    )
-
-
-def test_wizard_screen_queue_skips_key_screen_when_key_present():
-    payload = {"key_missing": False}
-    assert (
-        list(app_window.onboarding_screen_queue(payload)) == [
-            app_window.SCREEN_WELCOME,
-            app_window.SCREEN_MICROPHONE,
-            app_window.SCREEN_ACCESSIBILITY,
-            app_window.SCREEN_PRACTICE,
-            app_window.SCREEN_READY,
-        ]
-    )
-
-
-def test_wizard_screen_queue_includes_key_when_missing():
-    payload = {"key_missing": True}
-    queue = app_window.onboarding_screen_queue(payload)
-    assert queue[0] == app_window.SCREEN_WELCOME
-    assert queue[1] == app_window.SCREEN_CONNECT_SPEECH
-    assert app_window.SCREEN_PRACTICE in queue
-    assert app_window.SCREEN_READY == queue[-1]
-
-
-def test_microphone_devices_count_is_not_permission_grant():
-    zero = app_window.microphone_devices_row(0)
-    one = app_window.microphone_devices_row(1)
-    many = app_window.microphone_devices_row(3)
-    assert zero["state"] == "warn"
-    assert "Allow microphone access" in zero["detail"]
-    assert one["state"] == "ok"
-    assert "permission" not in one["detail"].lower()
-    assert many["state"] == "ok"
-    assert "microphones found" in many["detail"]
-
-
 def test_practice_complete_requires_insert_trusted_field():
     assert app_window.practice_complete_from_update({"try_it_complete": True}) is False
     assert (
@@ -1024,77 +549,6 @@ def test_practice_complete_requires_insert_trusted_field():
     assert app_window.practice_complete_from_update({"try_it_complete": False}) is False
     assert app_window.practice_complete_from_update(None) is False
     assert app_window.practice_complete_from_update("text") is False
-
-
-def test_blocked_continuation_until_practice_done():
-    waiting = app_window.screen_primary_button(
-        app_window.SCREEN_PRACTICE, practice_done=False
-    )
-    ready = app_window.screen_primary_button(
-        app_window.SCREEN_PRACTICE, practice_done=True
-    )
-    assert waiting != ready
-    assert "waiting" in waiting.lower() or "Hold" in waiting
-    assert "Continue" in ready
-
-
-def test_wizard_practice_primary_keeps_continue_label_while_disabled():
-    # The wizard primary keeps the future action as its label while
-    # gated; the status line carries the pending state, not the button.
-    assert (
-        app_window.wizard_primary_title(
-            app_window.SCREEN_PRACTICE, {}, practice_done=False
-        )
-        == "Continue"
-    )
-    assert (
-        app_window.wizard_primary_title(
-            app_window.SCREEN_PRACTICE, {}, practice_done=True
-        )
-        == "Continue"
-    )
-    # Gating is expressed through enabled state, never the title.
-    assert (
-        app_window.wizard_primary_enabled(
-            app_window.SCREEN_PRACTICE, {}, practice_done=False
-        )
-        is False
-    )
-    assert (
-        app_window.wizard_primary_enabled(
-            app_window.SCREEN_PRACTICE, {}, practice_done=True
-        )
-        is True
-    )
-
-
-def test_wizard_microphone_body_explains_allow_in_practice():
-    paragraphs = app_window.wizard_body_paragraphs(
-        app_window.SCREEN_MICROPHONE, {"hotkey": "left_option"}
-    )
-    text = " ".join(paragraphs)
-    # Honest handoff, not a faked permission check: macOS prompts during
-    # the Practice dictation (which follows the Accessibility step, and
-    # may be step 4 or 5 depending on the key screen), and the copy
-    # names Practice without a hard step number.
-    assert "allow microphone access" in text.lower()
-    assert "Click Allow" in text
-    assert "in Practice" in text
-    assert "next step" not in text
-
-
-def test_wizard_status_lines_carry_no_developer_jargon():
-    assert app_window.WIZARD_ACCESSIBILITY_PENDING_STATUS == (
-        "Permission not confirmed yet."
-    )
-    assert app_window.WIZARD_KEY_STATUS_INITIAL == "Key not validated yet."
-    body = " ".join(
-        app_window.wizard_body_paragraphs(
-            app_window.SCREEN_ACCESSIBILITY, {"trust": "warn"}
-        )
-    )
-    assert "runtime" not in body
-    assert "recheck" not in body
 
 
 def test_runtime_trust_reply_is_the_only_source_of_truth():
@@ -1143,7 +597,7 @@ def test_marker_writes_only_after_practice_and_user_close():
         is False
     )
     for earlier in (
-        app_window.SCREEN_WELCOME,
+        app_window.SCREEN_CONNECT_SPEECH,
         app_window.SCREEN_MICROPHONE,
         app_window.SCREEN_ACCESSIBILITY,
         app_window.SCREEN_PRACTICE,
@@ -1183,243 +637,6 @@ def test_marker_v1_still_required_for_new_setup():
     )
 
 
-def test_wizard_trust_primary_avoids_restart_loop_and_keeps_settings_link():
-    # Untrusted: the primary keeps the short settings deep link, not a
-    # second settings button and not a restart.
-    assert app_window.wizard_trust_primary(False, False) == (
-        "Open Settings",
-        "openAccessibility:",
-    )
-    assert app_window.wizard_trust_primary(False, True) == (
-        "Open Settings",
-        "openAccessibility:",
-    )
-    # Trusted with no restart needed: straight to Continue, so a live
-    # grant never traps the user in a restart loop.
-    assert app_window.wizard_trust_primary(True, False) == (
-        "Continue",
-        "advance:",
-    )
-    # Trusted but the runtime only picks the grant up after a relaunch:
-    # the targeted Restart Bolo action, never a broad pkill.
-    assert app_window.wizard_trust_primary(True, True) == (
-        "Restart Bolo",
-        "restartBolo:",
-    )
-
-
-def test_wizard_primary_gates_never_fake_readiness():
-    # The key screen stays disabled until a real validation succeeds.
-    assert (
-        app_window.wizard_primary_enabled(
-            app_window.SCREEN_CONNECT_SPEECH, {}, practice_done=False
-        )
-        is False
-    )
-    assert (
-        app_window.wizard_primary_enabled(
-            app_window.SCREEN_CONNECT_SPEECH, {}, practice_done=True
-        )
-        is False
-    )
-    # Practice unlocks only on a genuine inserted dictation.
-    assert (
-        app_window.wizard_primary_enabled(
-            app_window.SCREEN_PRACTICE, {}, practice_done=False
-        )
-        is False
-    )
-    assert (
-        app_window.wizard_primary_enabled(
-            app_window.SCREEN_PRACTICE, {}, practice_done=True
-        )
-        is True
-    )
-    # Accessibility while untrusted opens settings (enabled); granted or
-    # other screens advance.
-    assert (
-        app_window.wizard_primary_enabled(
-            app_window.SCREEN_ACCESSIBILITY, {"trust": "warn"}
-        )
-        is True
-    )
-    assert (
-        app_window.wizard_primary_enabled(
-            app_window.SCREEN_WELCOME, {}
-        )
-        is True
-    )
-    assert (
-        app_window.wizard_primary_title(
-            app_window.SCREEN_ACCESSIBILITY, {"trust": "ok"}
-        )
-        == "Continue"
-    )
-    assert (
-        app_window.wizard_primary_title(
-            app_window.SCREEN_ACCESSIBILITY, {"trust": "warn"}
-        )
-        == "Open Settings"
-    )
-
-
-def test_wizard_body_names_both_pane_titles_and_stale_grant_path():
-    warn_facts = {"trust": "warn", "hotkey": "left_option"}
-    paragraphs = app_window.wizard_body_paragraphs(
-        app_window.SCREEN_ACCESSIBILITY, warn_facts
-    )
-    text = " ".join(paragraphs)
-    assert "Accessibility" in text
-    assert "Device Control and Data Access" in text
-    assert "remove bolo" in text.lower()
-    assert "add it again" in text
-    assert "checks permission automatically" in text
-    assert "real runtime" not in text
-    # Granted: short, no instructions left.
-    granted = app_window.wizard_body_paragraphs(
-        app_window.SCREEN_ACCESSIBILITY, {"trust": "ok"}
-    )
-    assert len(granted) == 1
-    assert "trusted" in granted[0].lower()
-
-    # Practice copy names the precise configured hotkey, and so does Ready.
-    practice = " ".join(
-        app_window.wizard_body_paragraphs(
-            app_window.SCREEN_PRACTICE, {"hotkey": "left_option"}
-        )
-    )
-    assert "Left Option" in practice
-    ready = " ".join(
-        app_window.wizard_body_paragraphs(
-            app_window.SCREEN_READY, {"hotkey": "right_shift"}
-        )
-    )
-    assert "Right Shift" in ready
-
-
-def test_hotkey_display_name_covers_supported_keys():
-    assert app_window.hotkey_display_name("left_option") == "Left Option"
-    assert app_window.hotkey_display_name("right_shift") == "Right Shift"
-    assert app_window.hotkey_display_name("fn") == "Fn"
-    assert app_window.hotkey_display_name("caps_lock") == "Caps Lock"
-    assert app_window.hotkey_display_name("") == "your dictation key"
-    assert app_window.hotkey_display_name(None) == "your dictation key"
-
-
-def test_wizard_step_totals_frozen_across_mid_flow_updates():
-    # The queue is snapshotted once per window build, so a validated key
-    # or a trust reply cannot renumber later steps.
-    import copy
-
-    facts = {
-        "key_missing": True,
-        "trust": "warn",
-        "microphones": 2,
-        "hotkey": "left_option",
-    }
-    queue_before = app_window.onboarding_screen_queue({"wizard": dict(facts)})
-    facts_after = dict(facts)
-    facts_after["key_missing"] = False
-    facts_after["trust"] = "ok"
-    # An already-built window keeps its queue: the pure helper confirms
-    # the order, and the window's refs["queue"] never recomputes.
-    queue_after = app_window.onboarding_screen_queue({"wizard": dict(facts_after)})
-    assert list(queue_before) == [
-        app_window.SCREEN_WELCOME,
-        app_window.SCREEN_CONNECT_SPEECH,
-        app_window.SCREEN_MICROPHONE,
-        app_window.SCREEN_ACCESSIBILITY,
-        app_window.SCREEN_PRACTICE,
-        app_window.SCREEN_READY,
-    ]
-    # A flow that starts with the key screen present keeps that total;
-    # a fresh flow without the key screen is a different window, not a
-    # renumbering of the same one.
-    assert app_window.SCREEN_CONNECT_SPEECH not in queue_after
-    assert len(queue_after) == len(queue_before) - 1
-
-
-def test_wizard_trust_poll_lifecycle_across_flow():
-    """Native callback regression: the trust poll must follow the flow.
-
-    Welcome and microphone leave the poll inactive; entering the
-    Accessibility step while untrusted activates it so run_event_loop
-    requests checks and Open Settings can become Continue; a granted
-    reply stops the poll; an untrusted reply resumes it (revocation
-    recovery); leaving the step deactivates it. The practice field is
-    first responder on entry so hotkey dictation lands in the field.
-    """
-    app_window.reset_state()
-    payload = {
-        "mode": "onboarding",
-        "wizard": {
-            "key_missing": False,
-            "accessibility_state": "warn",
-            "microphones": 2,
-            "hotkey": "left_option",
-        },
-        "rows": [],
-        "write_marker": False,
-        "wizard_screen": True,
-        "title": "Set up Bolo",
-        "brand": "BOLO",
-    }
-    ui = app_window.build_ui(payload, preview=True)
-    accessibility = ui["accessibility"]
-    refs = ui["refs"]
-
-    assert refs["screen"] == app_window.SCREEN_WELCOME
-    assert accessibility.get("active", False) is False
-
-    ui["advance"]()
-    assert refs["screen"] == app_window.SCREEN_MICROPHONE
-    assert accessibility.get("active", False) is False
-
-    ui["advance"]()
-    assert refs["screen"] == app_window.SCREEN_ACCESSIBILITY
-    assert accessibility["active"] is True
-
-    # Granted, no restart: the primary becomes Continue and the poll stops.
-    ui["apply_trust"](True, False)
-    button = refs["primary_button"]
-    assert str(button.title()) == "Continue"
-    assert str(button.action()) == "advance:"
-    assert accessibility["active"] is False
-
-    # Revoked mid-flow: the next untrusted reply recovers the warn state
-    # and resumes polling so the step can flip back.
-    ui["apply_trust"](False, False)
-    assert str(button.title()) == "Open Settings"
-    assert accessibility["active"] is True
-    assert refs["facts"]["trust"] == "warn"
-
-    # Moving on deactivates the poll, and the practice field takes focus.
-    ui["advance"]()
-    assert refs["screen"] == app_window.SCREEN_PRACTICE
-    assert accessibility.get("active", False) is False
-    assert ui["window"].firstResponder() is not None
-
-    # A revoked grant cannot complete practice through the gate.
-    assert (
-        app_window.practice_complete_from_update(
-            {"try_it_complete": True, "insert_trusted": False}
-        )
-        is False
-    )
-    assert (
-        app_window.should_write_marker(
-            {"write_marker": True}, app_window.SCREEN_READY, False, True
-        )
-        is False
-    )
-    app_window.reset_state()
-
-
-def test_wizard_step_line_shows_number_and_name():
-    line = app_window.wizard_step_line(app_window.SCREEN_ACCESSIBILITY, 3, 5)
-    assert line == "Step 3 of 5 · Accessibility"
-
-
 def test_validated_key_persists_only_on_telnyx_acceptance():
     import os
 
@@ -1443,7 +660,6 @@ def test_validated_key_persists_only_on_telnyx_acceptance():
     )
     assert verdict == "empty"
     assert not os.path.exists("/tmp/bolo-env-no-write-empty")
-
 
 
 def _rust_shape(key_missing=True, trust="warn", microphones=2, hotkey="left_option",
@@ -1471,51 +687,6 @@ def _rust_shape(key_missing=True, trust="warn", microphones=2, hotkey="left_opti
             "activate": activate,
         },
     }
-
-
-def test_build_ui_routes_real_rust_payload_to_wizard():
-    """Live wiring regression: the actual Rust payload carries no
-    wizard_screen flag, so routing on that flag alone showed the empty
-    generic window in production. The mode plus wizard dict must route
-    to the wizard path with the payload's real facts."""
-    app_window.reset_state()
-    payload = _rust_shape()
-    ui = app_window.build_ui(payload, preview=True)
-    refs = ui["refs"]
-    assert len(refs["queue"]) == 6
-    assert app_window.SCREEN_CONNECT_SPEECH in refs["queue"]
-    assert refs["screen"] == app_window.SCREEN_WELCOME
-    assert refs["facts"]["trust"] == "warn"
-    assert refs["facts"]["microphones"] == 2
-    assert refs["facts"]["hotkey"] == "left_option"
-    app_window.reset_state()
-
-
-def test_build_screen_payload_facts_roundtrip():
-    """The preview payload must carry the same facts the runtime sends,
-    so rendering all six screens from one window sequence keeps the key
-    step instead of losing it to a 5-vs-6 queue."""
-    facts = {
-        "key_missing": True,
-        "trust": "warn",
-        "microphones": 3,
-        "hotkey": "right_shift",
-    }
-    payload = app_window.build_screen_payload(
-        facts, app_window.SCREEN_WELCOME, 1, 6
-    )
-    assert payload["wizard"] == {
-        "key_missing": True,
-        "accessibility_state": "warn",
-        "microphones": 3,
-        "hotkey": "right_shift",
-    }
-    restored = app_window.runtime_facts(app_window.raw_wizard_payload(payload))
-    assert restored["key_missing"] is True
-    assert restored["trust"] == "warn"
-    assert restored["microphones"] == 3
-    assert restored["hotkey"] == "right_shift"
-    assert len(app_window.onboarding_screen_queue(payload)) == 6
 
 
 def test_main_writes_marker_only_on_explicit_ready_finish(monkeypatch, tmp_path):
@@ -1609,148 +780,6 @@ class _FakeWindow:
         pass
 
 
-def test_key_validation_unlocks_continue_and_advances_in_wizard():
-    """Live key-bootstrap integration.
-
-    Every speech request reads the key dynamically, so a freshly
-    validated key works in the same runtime with no reload: on_valid
-    unlocks Continue and clears key_missing, the wizard advances in
-    place through microphone to Practice, and the frozen queue keeps
-    every step count stable across the validation.
-    """
-    app_window.reset_state()
-    payload = {
-        "mode": "onboarding",
-        "wizard": {
-            "key_missing": True,
-            "accessibility_state": "warn",
-            "microphones": 2,
-            "hotkey": "left_option",
-        },
-        "rows": [],
-        "write_marker": True,
-        "wizard_screen": True,
-        "title": "Set up Bolo",
-        "brand": "BOLO",
-        "key_entry": {"index": 0, "placeholder": "Paste your key"},
-    }
-    ui = app_window.build_ui(payload, preview=True)
-    refs = ui["refs"]
-    queue = refs["queue"]
-    assert len(queue) == 6
-    assert refs["screen"] == app_window.SCREEN_WELCOME
-    ui["advance"]()
-    assert refs["screen"] == app_window.SCREEN_CONNECT_SPEECH
-    button = refs["primary_button"]
-    assert button.isEnabled() is False
-    assert str(button.title()) == "Continue"
-
-    key_refs = refs["key_refs"]
-    key_refs["on_valid"]()
-    # Continue stays Continue (no reload handoff), now enabled, and the
-    # missing-key fact clears so nothing downstream re-adds the screen.
-    assert button.isEnabled() is True
-    assert str(button.title()) == "Continue"
-    assert str(button.action()) == "advance:"
-    assert refs["facts"]["key_missing"] is False
-
-    ui["advance"]()
-    assert refs["screen"] == app_window.SCREEN_MICROPHONE
-    # The queue is frozen: validation did not drop or renumber steps.
-    assert len(queue) == 6
-    ui["advance"]()
-    assert refs["screen"] == app_window.SCREEN_ACCESSIBILITY
-    ui["advance"]()
-    assert refs["screen"] == app_window.SCREEN_PRACTICE
-    app_window.reset_state()
-
-
-def test_key_screen_pins_telnyx_provider_and_link():
-    """The key screen is Telnyx-only: no provider picker exists, and the
-    key field, the "Get an API key" link, and the saved-validation state
-    all carry the Telnyx provider."""
-    app_window.reset_state()
-    payload = {
-        "mode": "onboarding",
-        "wizard": {
-            "key_missing": True,
-            "accessibility_state": "ok",
-            "microphones": 2,
-            "hotkey": "left_option",
-        },
-        "rows": [],
-        "write_marker": True,
-        "wizard_screen": True,
-        "title": "Set up Bolo",
-        "brand": "BOLO",
-    }
-    ui = app_window.build_ui(payload, preview=True)
-    refs = ui["refs"]
-    ui["advance"]()
-    assert refs["screen"] == app_window.SCREEN_CONNECT_SPEECH
-    key_refs = refs["key_refs"]
-
-    # Telnyx is the only provider: no picker is wired up, and the
-    # refs pin the Telnyx link for the "Get an API key" button.
-    assert "picker" not in key_refs
-    assert key_refs["provider"] == "telnyx"
-    assert key_refs["link_url"] == app_window.WIZARD_PROVIDER_LINKS["telnyx"]
-    field = key_refs["field"]
-    assert str(field.cell().placeholderString()) == (
-        app_window.WIZARD_PROVIDER_PLACEHOLDERS["telnyx"]
-    )
-    # An unvalidated provider keeps the field editable and the status
-    # line at its initial state.
-    assert field.isEnabled() is True
-    assert str(key_refs["detail_label"].stringValue()) == (
-        app_window.WIZARD_KEY_STATUS_INITIAL
-    )
-    app_window.reset_state()
-
-
-def test_configured_key_users_stay_on_continue():
-    """An install whose key is already configured never sees the reload
-    handoff: the key screen is skipped from the queue entirely."""
-    payload = {
-        "mode": "onboarding",
-        "wizard": {
-            "key_missing": False,
-            "accessibility_state": "ok",
-            "microphones": 2,
-            "hotkey": "left_option",
-        },
-        "rows": [],
-        "write_marker": True,
-        "wizard_screen": True,
-        "title": "Set up Bolo",
-        "brand": "BOLO",
-    }
-    ui = app_window.build_ui(payload, preview=True)
-    refs = ui["refs"]
-    assert app_window.SCREEN_CONNECT_SPEECH not in refs["queue"]
-    app_window.reset_state()
-
-
-def test_finish_later_button_exits_every_unfinished_step():
-    for screen in app_window.SCREEN_ORDER:
-        app_window.reset_state()
-        payload = _rust_shape(write_marker=True)
-        payload["screen"] = screen
-        ui = app_window.build_ui(payload, preview=True)
-        button = ui["refs"]["finish_later_button"]
-        if screen == app_window.SCREEN_READY:
-            assert button is None
-        else:
-            assert str(button.title()) == "Finish later"
-            assert str(button.keyEquivalent()) == "\x1b"
-            app_window.STATE["finish_button"] = True
-            button.performClick_(None)
-            assert app_window.STATE["user_done"] is True
-            assert app_window.STATE["finish_button"] is False
-        ui["window"].close()
-    app_window.reset_state()
-
-
 def test_finish_later_does_not_write_completion_marker(monkeypatch, tmp_path):
     payload = _rust_shape(write_marker=True)
     payload["screen"] = app_window.SCREEN_ACCESSIBILITY
@@ -1759,8 +788,8 @@ def test_finish_later_does_not_write_completion_marker(monkeypatch, tmp_path):
     monkeypatch.setattr(app_window, "build_ui", lambda p: build_ui(p, preview=True))
 
     def dismiss(ui):
-        ui["refs"]["finish_later_button"].performClick_(None)
-        assert ui["refs"]["facts"]["trust"] == "warn"
+        ui["setup"].parts["later"].performClick_(None)
+        assert ui["setup"].facts["trust"] == "warn"
         return app_window.STATE["user_done"]
 
     monkeypatch.setattr(app_window, "run_event_loop", dismiss)
@@ -1840,6 +869,13 @@ class _FakeFoundationModule:
 
         self.NSTimer = NSTimer
         self.NSRunLoop = NSRunLoop
+        self.real = sys.modules["Foundation"]
+
+    def __getattr__(self, name):
+        """Everything else the windows import is the real thing."""
+        if name == "real" or name.startswith("__"):
+            raise AttributeError(name)
+        return getattr(self.real, name)
 
 
 class _FakeNSTimer:
@@ -1916,7 +952,7 @@ class _FakeNativeApp:
                     handler(self)
             if not self.running:
                 break
-            timer = self.ui.get("pump") and _current_timer(self)
+            timer = _current_timer(self)
             if timer is not None:
                 timer.fire()
             else:
@@ -2004,7 +1040,6 @@ def test_run_event_loop_schedules_repeating_common_mode_timer(monkeypatch):
     assert fixtures.runloop.timers == [timer]
     assert timer.added_modes == ["kCFRunLoopCommonModes"]
     assert timer.invalidated == 1
-    assert "pump" not in ui
     app_window.reset_state()
 
 
@@ -2043,7 +1078,7 @@ def test_repeated_ticks_dispatch_stdin_updates(monkeypatch):
         },
     }
     ui = _native_ui(payload=payload)
-    refs = ui["refs"]
+    view = ui["dashboard"]
 
     updates = [
         json.dumps({
@@ -2054,9 +1089,7 @@ def test_repeated_ticks_dispatch_stdin_updates(monkeypatch):
                 "microphone": "default",
                 "cleanup_mode": "auto",
                 "history_limit": 10,
-                "saved_dictations": 6,
-                "saved_words": 12,
-                "history": [],
+                "history": [{"text": "second", "raw": "second", "created_at_ms": 0}],
             },
         }),
         json.dumps({"type": "dashboard_activate"}),
@@ -2082,12 +1115,10 @@ def test_repeated_ticks_dispatch_stdin_updates(monkeypatch):
 
     closed = app_window.run_event_loop(ui)
     assert closed is False
-    assert refs["dashboard"]["saved_dictations"] == 6
-    assert refs["dashboard"]["saved_words"] == 12
-    # A preview-built dashboard keeps its refs.preview flag; the loop
-    # honored it and never activated the window (proven separately), and
-    # the final EOF cannot fake a completion.
-    assert refs.get("preview") is True
+    assert [row["text"] for row in view.data["history"]] == ["second"]
+    # The preview flag held, so the window was never activated (proven
+    # separately), and the final EOF cannot fake a completion.
+    assert view.preview is True
     assert app_window.STATE["finish_button"] is False
     assert fixtures.timer is not None and fixtures.timer.invalidated == 1
     app_window.reset_state()
@@ -2197,7 +1228,7 @@ def test_live_window_activates_once_on_first_tick(monkeypatch):
     """Activation ordering for the live (non-preview) window path.
 
     A live UI activates exactly once on the first tick after run()
-    begins, orders the window key and front regardless, and never
+    begins, makes the window key and orders it front, and never
     activates again on any later tick. This proof is kept separate
     from the preview-suppression test above."""
     pytest.importorskip("AppKit")
@@ -2206,7 +1237,6 @@ def test_live_window_activates_once_on_first_tick(monkeypatch):
     payload["screen"] = app_window.SCREEN_ACCESSIBILITY
 
     ui = app_window.build_ui(payload, preview=True)
-    assert "preview" not in ui  # the preview branch returns before activating
     ordered = {"key": 0, "regardless": 0}
 
     class _OrderTrackingWindow:
@@ -2225,6 +1255,7 @@ def test_live_window_activates_once_on_first_tick(monkeypatch):
     # A live window replaces the preview window: preview is absent, so
     # the first tick must activate it and only that tick.
     ui["window"] = _OrderTrackingWindow(ui["window"])
+    ui["preview"] = False
 
     # Three ticks: the first activates, the next two must not; the
     # third consumes the EOF line and stops run().
@@ -2245,9 +1276,9 @@ def test_live_window_activates_once_on_first_tick(monkeypatch):
     fixtures = _loop_fixtures(monkeypatch, ui)
     closed = app_window.run_event_loop(ui)
     # Activation happened exactly once, on the first tick, and the
-    # window was ordered key and front regardless exactly once each.
+    # window was made key and ordered front exactly once.
     assert fixtures.app.activations == 1
-    assert ordered == {"key": 1, "regardless": 1}
+    assert ordered == {"key": 1, "regardless": 0}
     assert closed is False
     assert fixtures.timer is not None and fixtures.timer.invalidated == 1
     app_window.reset_state()
@@ -2316,6 +1347,7 @@ def test_launch_time_wizard_never_takes_focus_on_tick(monkeypatch):
             ordered["regardless"] += 1
 
     ui["window"] = _OrderTrackingWindow(ui["window"])
+    ui["preview"] = False
     lines = ["not-json\n", ""]
     monkeypatch.setattr(app_window.sys, "stdin", _LineStdin(lines))
     ready = iter([True, True])
@@ -2432,6 +1464,7 @@ def test_activate_line_from_runtime_focuses_wizard_in_run_loop(monkeypatch):
             self.real.orderOut_(sender)
 
     ui["window"] = _OrderTrackingWindow(ui["window"])
+    ui["preview"] = False
     # Sent 10s before the loop started (the window was still loading): it
     # is honored only because run_event_loop stamps loop_started_ms, in
     # milliseconds, and the age counts from that stamp.
@@ -2471,6 +1504,28 @@ def test_runtime_input_waits_for_a_complete_line_without_blocking():
         assert app_window.parse_update(runtime_input.read_line()) == {"text": "caf\u00e9"}
 
 
+def test_a_long_history_is_read_in_a_few_ticks():
+    """100 long dictations are about half a megabyte in one line."""
+    import threading
+    import time
+
+    ours, theirs = os.pipe()
+    line = b"x" * 530000 + b"\n"
+
+    def write():
+        with os.fdopen(theirs, "wb") as pipe:
+            pipe.write(line)
+
+    with os.fdopen(ours, "rb") as parent:
+        runtime_input = app_window.RuntimeInput(parent)
+        threading.Thread(target=write, daemon=True).start()
+        got, ticks = None, 0
+        while got is None and ticks < 100:
+            time.sleep(0.01)
+            got, ticks = runtime_input.read_line(), ticks + 1
+    assert len(got) == len(line) and ticks <= 15
+
+
 def test_timer_invalidated_when_run_raises(monkeypatch):
     """The finally invalidates the timer even if run() raises."""
     pytest.importorskip("AppKit")
@@ -2493,15 +1548,13 @@ def test_timer_invalidated_when_run_raises(monkeypatch):
         raise AssertionError("run() raising must propagate")
     assert fixtures.timer is not None
     assert fixtures.timer.invalidated == 1
-    assert "pump" not in ui
     app_window.reset_state()
 
 
 def test_dashboard_preview_ui_never_activates_under_run(monkeypatch):
-    """A dashboard UI whose refs carry preview=True never activates.
+    """A main window built with preview=True never activates.
 
-    The tick guard checks ui.preview first, then dashboard refs.preview;
-    a dashboard preview window built for screenshots must stay quiet
+    A preview window built for screenshots must stay quiet
     even while a mocked run() spins the pump."""
     pytest.importorskip("AppKit")
     payload = {
@@ -2520,8 +1573,7 @@ def test_dashboard_preview_ui_never_activates_under_run(monkeypatch):
         },
     }
     ui = app_window.build_ui(payload, preview=True)
-    assert ui.get("dashboard") is True
-    assert ui["refs"]["preview"] is True
+    assert ui["preview"] is True and ui["dashboard"].preview is True
 
     monkeypatch.setattr(app_window.sys, "stdin", _LineStdin([]))
     monkeypatch.setattr(

@@ -1,16 +1,19 @@
 //! Bolo's Rust push-to-talk dictation runtime.
 
 mod accessibility_recovery;
+mod app_styles;
 mod audio_conditioning;
 mod entity_repair;
 mod failed_audio;
 mod grammar;
 mod local_whisper;
+mod mic_level;
 mod parakeet_sidecar;
 mod quiet_audio;
 mod qwen_sidecar;
 mod recording_fsm;
 mod resample;
+mod taught_words;
 mod verification;
 
 use std::cmp::Ordering;
@@ -25,7 +28,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -52,7 +55,10 @@ use tracing_subscriber::EnvFilter;
 use tray_icon::menu::{
     CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
 };
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+use app_styles::{STYLES, StyleApp, app_context, style_label};
+use taught_words::{TaughtKind, TaughtWord};
 
 use accessibility_recovery::{
     FixPermissionPlan, FreshCheckGate, RecheckOutcome, TRUST_RECHECK_INTERVAL, TrustWatch,
@@ -71,7 +77,11 @@ use resample::mean_sample;
 const LOG_FILE: &str = "/tmp/bolo.log";
 const CHANNELS: u16 = 1;
 const LOCK_DIR: &str = "/tmp/bolo-instance.lock";
-const TRANSCRIPT_HISTORY_LIMIT: usize = 10;
+const TRANSCRIPT_HISTORY_LIMIT: usize = 100;
+/// How many recent dictations keep their timing row.
+const DIAGNOSTICS_LIMIT: usize = 10;
+/// How many recent dictations the menu lists; the window shows the rest.
+const RECENT_MENU_LIMIT: usize = 10;
 const TELNYX_STT_ENDPOINT: &str = "https://api.telnyx.com/v2/ai/audio/transcriptions";
 const TELNYX_STT_STREAMING_ENDPOINT: &str = "wss://api.telnyx.com/v2/speech-to-text/transcription";
 const TELNYX_LLM_ENDPOINT: &str = "https://api.telnyx.com/v2/ai/chat/completions";
@@ -451,12 +461,6 @@ impl DictationCommandKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum HistoryCopyMode {
-    Cleaned,
-    Raw,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum UpdateOutcome {
     Updated,
@@ -596,7 +600,6 @@ struct AppState {
     /// device must never silently bind.
     selected_microphone_id: Option<String>,
     selected_language: Option<String>,
-    cleanup_status: Option<String>,
     post_insert_watch: Option<PostInsertWatch>,
     edit_learning: Option<EditLearningWatch>,
     /// The latest dictation put into an app, so the next one can be spaced
@@ -756,7 +759,7 @@ impl AppState {
             .diagnostics
             .partition_point(|row| row.generation > sample.generation);
         self.diagnostics.insert(index, sample);
-        self.diagnostics.truncate(TRANSCRIPT_HISTORY_LIMIT);
+        self.diagnostics.truncate(DIAGNOSTICS_LIMIT);
     }
 
     fn finish_background(&mut self, generation: u64, status: &'static str, duration: Duration) {
@@ -795,7 +798,6 @@ impl AppState {
             selected_microphone: None,
             selected_microphone_id: None,
             selected_language: None,
-            cleanup_status: None,
             post_insert_watch: None,
             edit_learning: None,
             last_insert: None,
@@ -825,6 +827,9 @@ impl AppState {
 struct ActiveRecording {
     stream: Stream,
     samples: Arc<Mutex<Vec<i16>>>,
+    /// Audio that arrived while a reader held `samples`. Settle it with
+    /// [`settle_captured`] before the recording is read for good.
+    waiting: Arc<Mutex<Vec<i16>>>,
     /// Pre-ASR conditioner shared with the audio callback, when
     /// conditioning is enabled. `finish_recording` locks it once to drain
     /// the sub-frame tail before the stream drops.
@@ -871,6 +876,8 @@ impl ActiveRecording {
         if tail.is_empty() {
             return;
         }
+        // Audio that is still waiting was spoken before this tail.
+        settle_captured(&self.samples, &self.waiting);
         if let Ok(mut samples) = self.samples.lock() {
             samples.extend_from_slice(tail);
         }
@@ -2218,7 +2225,7 @@ struct App {
     vocabulary_aliases: Mutex<Vec<TextReplacement>>,
     learned_aliases: Mutex<Vec<TextReplacement>>,
     /// Mtime of the learned-vocabulary file at the last load, checked at each
-    /// recording start so deletions made in the learning window take effect
+    /// recording start so deletions made in the Bolo window take effect
     /// without a restart.
     learned_vocabulary_mtime: Mutex<Option<SystemTime>>,
     /// Cached cleanup-prompt overrides plus the mtime they were loaded at.
@@ -2227,7 +2234,7 @@ struct App {
     /// halves live under one lock so they can never disagree.
     cleanup_prompts: Mutex<CleanupPromptCache>,
     /// Newest GitHub release found by the startup check, when it is newer
-    /// than this build; surfaced in the status window.
+    /// than this build; surfaced in the Bolo window.
     latest_release: Mutex<Option<UpdateNotice>>,
     prompt_bindings: Mutex<Vec<PromptBinding>>,
     state: Mutex<AppState>,
@@ -2246,16 +2253,50 @@ struct App {
     /// retained history cannot be counted twice. Never written from the audio
     /// frame callback.
     usage: Mutex<UsageCounters>,
-    /// Whether a dashboard settings save changed a restart-requiring value
-    /// (hotkey or cleanup mode) that the running process has not applied.
-    /// Sticky: it survives refreshes and identical re-saves until a restart
-    /// happens, so the window never drops the pending-restart notice.
-    dashboard_restart_pending: Mutex<bool>,
+    /// Settings changed since launch, applied without a restart.
+    live: LiveSettings,
+    /// Home folder the user's own files are read from and written to.
+    /// Tests point it at a temporary folder.
+    home: PathBuf,
     event_proxy: Mutex<Option<EventLoopProxy<UserEvent>>>,
     /// Offline-tier state: the lazily loaded whisper engine (cache cleared
     /// by a model re-download) and the flag guarding the tray menu's
     /// download item against double-clicks.
     local_whisper: LocalWhisperHandle,
+}
+
+/// Settings the Bolo window changes while the runtime runs, plus the
+/// hotkey helpers that must follow a changed key.
+#[derive(Debug, Default)]
+struct LiveSettings {
+    values: Mutex<LiveValues>,
+    dictation_helper: Mutex<Option<HotkeyHelper>>,
+    paste_last_helper: Mutex<Option<HotkeyHelper>>,
+}
+
+#[derive(Debug, Default)]
+struct LiveValues {
+    /// Dictation key picked since launch. `None` keeps the loaded one.
+    hotkey: Option<String>,
+    /// Cleanup mode picked since launch. `None` keeps the loaded one.
+    cleanup_mode: Option<CleanupMode>,
+    /// Phrase fixes removed since launch, as match keys. The config holds
+    /// the copy read at launch, which must not bring them back.
+    removed_replacements: HashSet<String>,
+    /// What the recording pill shows. `None` while it is hidden.
+    overlay_phase: Option<OverlayPhase>,
+}
+
+/// One running `hotkey.py` and the key it listens for. The child stays here
+/// until its listener loop reaps it, so a kill can never reach another
+/// process that reused the pid.
+#[derive(Debug)]
+struct HotkeyHelper {
+    hotkey: String,
+    child: Child,
+    /// Set when the helper was stopped for a key change. A press it had
+    /// already written is ignored: no release would ever follow it.
+    retired: bool,
 }
 
 /// Escape arming for the dictation hotkey helper. The helper registers
@@ -2419,22 +2460,35 @@ enum UserEvent {
     HideOverlayAfter(Duration),
     HistoryChanged,
     DiagnosticsChanged,
-    CleanupStatusChanged,
-    /// The offline model's on-disk state changed (a menu-triggered
-    /// download finished), so the tray item label needs rebuilding.
-    OfflineModelChanged,
+    /// A setting, a style or the known release changed: the menu and the
+    /// Bolo window show it.
+    SettingsChanged,
+    /// The pointer reached the menu bar icon: find out which app is in front
+    /// before the menu opens. `entered` is false for a click, when the pointer
+    /// was already there.
+    TrayPointer {
+        entered: bool,
+    },
+    /// The app in front, read off the event loop. `None` when it could not
+    /// be told. `asked` is the request it answers.
+    FrontApp {
+        asked: u64,
+        app: Option<FrontApp>,
+    },
     RecordingWatchdog,
     ShowOnboarding,
-    ShowStatus,
-    ShowLearned,
-    ShowPrompts,
     ShowDashboard,
     DashboardAction(DashboardAction),
-    DashboardInvalid(String),
+    /// A window request that failed its checks. Nothing was saved.
+    DashboardInvalid {
+        scope: &'static str,
+        message: String,
+    },
     DashboardRestart,
-    /// A retry of a kept failed recording finished; the dashboard shows
-    /// `message` beside the list.
-    FailedAudioRetried {
+    /// Work the window started has finished; the page `scope` names shows
+    /// `message`.
+    DashboardNotice {
+        scope: &'static str,
         ok: bool,
         message: String,
     },
@@ -2446,6 +2500,15 @@ enum UserEvent {
     /// asks for the runtime's real Accessibility trust reading and the
     /// event loop answers on its stdin.
     WindowRequest(WindowRequest),
+}
+
+/// The app in front when the pointer reached the menu bar icon.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FrontApp {
+    bundle_id: String,
+    name: String,
+    /// Process with the focused element, when it could be read.
+    pid: Option<i32>,
 }
 
 /// One helper request awaiting a runtime answer. The runtime only needs
@@ -2472,7 +2535,10 @@ enum OverlayPhase {
     Dictating,
     Thinking,
     Inserting,
+    /// The dictation was put into the app in front.
     Copied,
+    /// The user asked for a copy and it is on the clipboard.
+    Clipboard,
     Error,
     /// Escape threw the dictation away; nothing is pasted.
     Cancelled,
@@ -2481,17 +2547,6 @@ enum OverlayPhase {
 }
 
 impl OverlayPhase {
-    const fn tray_title(self) -> &'static str {
-        match self {
-            Self::Connecting | Self::Dictating => "Bolo Dictating",
-            Self::Thinking => "Bolo Thinking",
-            Self::Inserting => "Bolo Inserting",
-            Self::Copied => "Bolo Copied",
-            Self::Error => "Bolo Error",
-            Self::Cancelled | Self::CancelledSaved => "Bolo Cancelled",
-        }
-    }
-
     const fn overlay_phase(self) -> &'static str {
         match self {
             Self::Connecting => "connecting",
@@ -2499,10 +2554,41 @@ impl OverlayPhase {
             Self::Thinking => "thinking",
             Self::Inserting => "inserting",
             Self::Copied => "copied",
+            Self::Clipboard => "clipboard",
             Self::Error => "error",
             Self::Cancelled => "cancelled",
             Self::CancelledSaved => "cancelled_saved",
         }
+    }
+}
+
+/// The phase as the windows read it.
+fn window_phase(phase: Option<OverlayPhase>) -> &'static str {
+    phase.map_or("idle", OverlayPhase::overlay_phase)
+}
+
+/// Record what the pill shows and tell the open windows when it changed.
+fn change_overlay_phase(
+    app: &App,
+    windows: [&mut Option<AppWindow>; 2],
+    phase: Option<OverlayPhase>,
+) {
+    let previous = std::mem::replace(&mut app.live_values().overlay_phase, phase);
+    if previous == phase {
+        return;
+    }
+    let line = serde_json::json!({"type": "dashboard_phase", "phase": window_phase(phase)});
+    for window in windows {
+        send_window_line(window, &line);
+    }
+}
+
+/// Send one line to a window if it is open.
+fn send_window_line(window: &mut Option<AppWindow>, line: &serde_json::Value) {
+    if let Some(open) = window.as_mut()
+        && open.is_running().unwrap_or(true)
+    {
+        open.lines.send(WindowLine::Message(line.to_string()));
     }
 }
 
@@ -2517,32 +2603,21 @@ const fn overlay_accepts_preview(phase: Option<OverlayPhase>) -> bool {
 
 struct TrayUi {
     tray_icon: TrayIcon,
+    title_item: MenuItem,
+    copy_last_item: MenuItem,
     microphone_menu: Submenu,
     microphone_items: Vec<(MicrophoneDescriptor, CheckMenuItem)>,
     microphone_placeholder_item: Option<MenuItem>,
     microphone_default_item: CheckMenuItem,
     microphone_snapshot: MicrophoneMenuSnapshot,
-    copy_last_item: MenuItem,
-    rewrite_selected_item: MenuItem,
-    bind_prompt_profile_item: MenuItem,
-    cleanup_status_item: MenuItem,
+    style_menu: Submenu,
+    style_automatic_item: CheckMenuItem,
+    style_items: Vec<(CleanupProfile, CheckMenuItem)>,
+    /// The app the style menu speaks about. `None` turns the menu off.
+    front_app: Option<FrontApp>,
     history_menu: Submenu,
     history_items: Vec<MenuItem>,
-    clear_history_item: MenuItem,
     language_items: Vec<(String, CheckMenuItem)>,
-    health_check_item: MenuItem,
-    status_item: MenuItem,
-    update_item: MenuItem,
-    add_vocabulary_item: MenuItem,
-    add_vocabulary_alias_item: MenuItem,
-    add_replacement_item: MenuItem,
-    learned_words_item: MenuItem,
-    show_dashboard_item: MenuItem,
-    show_onboarding_item: MenuItem,
-    fix_accessibility_item: MenuItem,
-    download_offline_model_item: MenuItem,
-    download_qwen_model_item: MenuItem,
-    quit_item: MenuItem,
 }
 
 impl std::fmt::Debug for TrayUi {
@@ -2655,7 +2730,7 @@ fn main() -> Result<(), AppError> {
     apply_failed_audio_launch_policy();
     info!(
         "Bolo Rust runtime started. Hold {} to dictate.",
-        human_readable_hotkey(&app.config.hotkey),
+        human_readable_hotkey(&app.hotkey()),
     );
     if let Some(hotkey) = app.config.paste_last_hotkey.as_deref() {
         info!(
@@ -2699,6 +2774,18 @@ fn open_dashboard_request_path() -> PathBuf {
     home_path(".bolo/open-dashboard.request")
 }
 
+/// Ask the next runtime to open the Bolo window, the way the launcher does,
+/// so a restart from the window brings the window back.
+fn write_open_dashboard_request_at(path: &Path) -> Result<(), AppError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("request.tmp");
+    fs::write(&tmp, "")?;
+    fs::rename(tmp, path)?;
+    Ok(())
+}
+
 /// Consume the launcher's open-dashboard request, if one is waiting.
 ///
 /// The launcher writes the request atomically (tmp-then-rename), so a read
@@ -2740,19 +2827,20 @@ enum LaunchRequestAction {
 }
 
 /// Ask GitHub whether a newer release exists, off the critical path. The
-/// result lands in `app.latest_release` for the status window; every
+/// result lands in `app.latest_release` for the Bolo window; every
 /// failure mode is logged and ignored so startup never depends on it.
 fn spawn_release_check(app: Arc<App>) {
     let join_handle = std::thread::Builder::new()
         .name(String::from("bolo-release-check"))
-        .spawn(move || {
-            if let Some(notice) = fetch_latest_release()
-                && let Ok(mut guard) = app.latest_release.lock()
-            {
-                *guard = Some(notice);
-            } else {
-                info!("no newer release found by the startup check");
+        .spawn(move || match fetch_latest_release() {
+            Ok(Some(notice)) => {
+                if let Ok(mut guard) = app.latest_release.lock() {
+                    *guard = Some(notice);
+                }
+                app.send_user_event(UserEvent::SettingsChanged);
             }
+            Ok(None) => {}
+            Err(reason) => warn!("release check failed: {reason}"),
         });
     if let Err(error) = join_handle {
         warn!("failed to start release check thread: {error}");
@@ -3075,28 +3163,24 @@ fn process_is_running(pid: u32) -> bool {
     )
 }
 
-fn run_hotkey_listener(app: &Arc<App>) {
-    let root_dir = app.config.root_dir.clone();
+/// Keep one hotkey helper alive for `action`. A helper stopped for a key
+/// change is replaced at once; one that died on its own gets a pause first.
+fn run_hotkey_listener(app: &Arc<App>, action: HotkeyAction) {
+    let mut conflict_logged = false;
     loop {
-        if let Err(error) = run_hotkey_helper(app, &root_dir, HotkeyAction::Dictation) {
-            warn!("{error}");
-        }
-        std::thread::sleep(Duration::from_secs(1));
-    }
-}
-
-fn run_paste_last_hotkey_listener(app: &Arc<App>) {
-    let Some(hotkey) = app.config.paste_last_hotkey.as_deref() else {
-        return;
-    };
-    if hotkey == app.config.hotkey {
-        warn!("paste-last-transcript hotkey ignored because it matches BOLO_HOTKEY");
-        return;
-    }
-    let root_dir = app.config.root_dir.clone();
-    loop {
-        if let Err(error) = run_hotkey_helper(app, &root_dir, HotkeyAction::PasteLast) {
-            warn!("{error}");
+        let Some(hotkey) = action.hotkey(app) else {
+            if !conflict_logged {
+                warn!("paste-last-transcript hotkey ignored because it matches the dictation key");
+                conflict_logged = true;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        };
+        conflict_logged = false;
+        match run_hotkey_helper(app, action, hotkey) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(error) => warn!("{error}"),
         }
         std::thread::sleep(Duration::from_secs(1));
     }
@@ -3116,10 +3200,17 @@ impl HotkeyAction {
         }
     }
 
-    fn hotkey(self, app: &App) -> Option<&str> {
+    /// The key this action listens for right now. Paste-last yields while
+    /// the dictation key is the same key.
+    fn hotkey(self, app: &App) -> Option<String> {
+        let dictation = app.hotkey();
         match self {
-            Self::Dictation => Some(app.config.hotkey.as_str()),
-            Self::PasteLast => app.config.paste_last_hotkey.as_deref(),
+            Self::Dictation => Some(dictation),
+            Self::PasteLast => app
+                .config
+                .paste_last_hotkey
+                .clone()
+                .filter(|hotkey| *hotkey != dictation),
         }
     }
 }
@@ -3130,15 +3221,14 @@ fn hotkey_delay_ms(observed: Option<u64>, now: u64) -> Option<u64> {
     now.checked_sub(observed?).filter(|ms| *ms <= 5_000)
 }
 
+/// Run one helper until it ends. Returns whether it was stopped for a key
+/// change, so the caller knows to start the next one right away.
 fn run_hotkey_helper(
     app: &Arc<App>,
-    root_dir: &Path,
     action: HotkeyAction,
-) -> Result<(), AppError> {
-    let hotkey = action
-        .hotkey(app)
-        .ok_or_else(|| AppError::MenuBar(String::from("hotkey action is not configured")))?;
-    let script = root_dir.join("hotkey.py");
+    hotkey: String,
+) -> Result<bool, AppError> {
+    let script = app.config.root_dir.join("hotkey.py");
     // Only the dictation helper owns Escape, armed over its stdin.
     let stdin_mode = match action {
         HotkeyAction::Dictation => Stdio::piped(),
@@ -3147,7 +3237,7 @@ fn run_hotkey_helper(
     let mut child = Command::new(python_helper_executable())
         .arg(script)
         .env("BOLO_PARENT_PID", std::process::id().to_string())
-        .env("BOLO_HOTKEY", hotkey)
+        .env("BOLO_HOTKEY", &hotkey)
         .env("BOLO_HOTKEY_ACTION", action.env_value())
         .stdin(stdin_mode)
         .stdout(Stdio::piped())
@@ -3163,6 +3253,40 @@ fn run_hotkey_helper(
         app.attach_escape_hotkey(stdin);
     }
 
+    *app.hotkey_helper(action) = Some(HotkeyHelper {
+        hotkey,
+        child,
+        retired: false,
+    });
+    let read = read_hotkey_events(app, action, stdout);
+
+    if matches!(action, HotkeyAction::Dictation) {
+        app.detach_escape_hotkey();
+    }
+    let Some(mut helper) = app.hotkey_helper(action).take() else {
+        return Ok(false);
+    };
+    if read.is_err()
+        && let Err(error) = helper.child.kill()
+    {
+        warn!("hotkey helper stop failed: {error}");
+    }
+    let status = helper.child.wait()?;
+    read?;
+    if helper.retired {
+        info!("hotkey helper stopped for a key change ({action:?})");
+    } else {
+        warn!("hotkey helper exited for {action:?}: {status}");
+    }
+    Ok(helper.retired)
+}
+
+/// Act on the helper's messages until its output ends.
+fn read_hotkey_events(
+    app: &Arc<App>,
+    action: HotkeyAction,
+    stdout: ChildStdout,
+) -> Result<(), AppError> {
     let reader = BufReader::new(stdout);
     for line in reader.lines() {
         let line = line?;
@@ -3181,7 +3305,7 @@ fn run_hotkey_helper(
                 };
                 info!("[hotkey] {event} source={source} delay_ms={delay:?}");
                 let result = if event == "press" {
-                    app.handle_press(delay.unwrap_or_default())
+                    app.handle_helper_press(action, delay.unwrap_or_default())
                 } else {
                     app.finish_active_recording(RecordingEvent::Release, observed)
                         .map(|_finished| ())
@@ -3212,12 +3336,6 @@ fn run_hotkey_helper(
             None => warn!("missing hotkey helper event"),
         }
     }
-
-    if matches!(action, HotkeyAction::Dictation) {
-        app.detach_escape_hotkey();
-    }
-    let status = child.wait()?;
-    warn!("hotkey helper exited for {action:?}: {status}");
     Ok(())
 }
 
@@ -3253,29 +3371,47 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
             warn!("menu event dropped because event loop is closed");
         }
     }));
+    let tray_proxy = event_loop.create_proxy();
+    TrayIconEvent::set_event_handler(Some(move |event| {
+        // The pointer gets there before the click that opens the menu, which
+        // is the time needed to look up the app in front.
+        let entered = matches!(event, TrayIconEvent::Enter { .. });
+        let clicked = matches!(
+            event,
+            TrayIconEvent::Click {
+                button_state: MouseButtonState::Down,
+                ..
+            }
+        );
+        if (entered || clicked)
+            && tray_proxy
+                .send_event(UserEvent::TrayPointer { entered })
+                .is_err()
+        {
+            warn!("menu bar icon event dropped because event loop is closed");
+        }
+    }));
 
     let listener_app = Arc::clone(&app);
     let listener_handle = std::thread::Builder::new()
         .name(String::from("bolo-hotkeys"))
         .spawn(move || {
-            run_hotkey_listener(&listener_app);
+            run_hotkey_listener(&listener_app, HotkeyAction::Dictation);
         })?;
     drop(listener_handle);
-    let paste_last_listener_app = Arc::clone(&app);
-    let paste_last_listener_handle = std::thread::Builder::new()
-        .name(String::from("bolo-paste-last-hotkey"))
-        .spawn(move || {
-            run_paste_last_hotkey_listener(&paste_last_listener_app);
-        })?;
-    drop(paste_last_listener_handle);
+    if app.config.paste_last_hotkey.is_some() {
+        let paste_last_listener_app = Arc::clone(&app);
+        let paste_last_listener_handle = std::thread::Builder::new()
+            .name(String::from("bolo-paste-last-hotkey"))
+            .spawn(move || {
+                run_hotkey_listener(&paste_last_listener_app, HotkeyAction::PasteLast);
+            })?;
+        drop(paste_last_listener_handle);
+    }
 
     let mut tray_ui: Option<TrayUi> = None;
     let mut native_overlay: Option<NativeOverlay> = None;
-    let mut native_overlay_phase: Option<OverlayPhase> = None;
     let mut onboarding_window: Option<AppWindow> = None;
-    let mut status_window: Option<AppWindow> = None;
-    let mut learning_window: Option<AppWindow> = None;
-    let mut prompts_window: Option<AppWindow> = None;
     let mut dashboard_window: Option<AppWindow> = None;
     let mut onboarding_try_it_complete = false;
     let mut onboarding_try_it_snapshot: Option<u64> = None;
@@ -3285,13 +3421,18 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
     let mut overlay_hide_at: Option<Instant> = None;
     let mut recording_check_at: Option<Instant> = None;
     let mut request_poll_at: Option<Instant> = None;
+    let mut level_at: Option<Instant> = None;
     event_loop.run(move |event, _event_loop_target, control_flow| {
-        let deadline = match (overlay_hide_at, recording_check_at) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+        // The pill follows the voice only while it shows a recording.
+        level_at = if native_overlay.is_some() && overlay_accepts_preview(app.overlay_phase()) {
+            level_at.or_else(|| Some(Instant::now() + mic_level::LEVEL_INTERVAL))
+        } else {
+            None
         };
+        let deadline = [overlay_hide_at, recording_check_at, level_at]
+            .into_iter()
+            .flatten()
+            .min();
         let next_request_poll_at = request_poll_at.unwrap_or_else(|| {
             let next = Instant::now() + OPEN_DASHBOARD_POLL_INTERVAL;
             request_poll_at = Some(next);
@@ -3344,24 +3485,29 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
             TaoEvent::UserEvent(UserEvent::Overlay(phase)) => {
                 overlay_hide_at = None;
                 *control_flow = ControlFlow::Wait;
-                native_overlay_phase = Some(phase);
+                change_overlay_phase(
+                    &app,
+                    [&mut dashboard_window, &mut onboarding_window],
+                    Some(phase),
+                );
                 if let Err(error) =
                     show_native_overlay(&mut native_overlay, &app.config.root_dir, phase, None)
                 {
                     error!("{error}");
-                }
-                if let Some(ui) = tray_ui.as_ref() {
-                    ui.tray_icon.set_title(Some(phase.tray_title()));
                 }
             }
             TaoEvent::UserEvent(UserEvent::OverlayLive) => {
                 // Promote only while the overlay still shows its connecting
                 // phase: a release (Thinking and after) or a later phase
                 // must never regress back to the REC cue.
-                if native_overlay_phase.is_some_and(|phase| phase == OverlayPhase::Connecting) {
+                if app.overlay_phase() == Some(OverlayPhase::Connecting) {
                     overlay_hide_at = None;
                     *control_flow = ControlFlow::Wait;
-                    native_overlay_phase = Some(OverlayPhase::Dictating);
+                    change_overlay_phase(
+                        &app,
+                        [&mut dashboard_window, &mut onboarding_window],
+                        Some(OverlayPhase::Dictating),
+                    );
                     if let Err(error) = show_native_overlay(
                         &mut native_overlay,
                         &app.config.root_dir,
@@ -3370,20 +3516,20 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                     ) {
                         error!("{error}");
                     }
-                    if let Some(ui) = tray_ui.as_ref() {
-                        ui.tray_icon
-                            .set_title(Some(OverlayPhase::Dictating.tray_title()));
-                    }
                 }
             }
             TaoEvent::UserEvent(UserEvent::OverlayPreview(preview)) => {
                 // A preview that lands after release or a hide belongs to a
                 // finished session: showing it respawned an overlay nobody
                 // hid, stuck on "Dictating" until the stall timeout.
-                if overlay_accepts_preview(native_overlay_phase) {
+                if overlay_accepts_preview(app.overlay_phase()) {
                     overlay_hide_at = None;
                     *control_flow = ControlFlow::Wait;
-                    native_overlay_phase = Some(OverlayPhase::Dictating);
+                    change_overlay_phase(
+                        &app,
+                        [&mut dashboard_window, &mut onboarding_window],
+                        Some(OverlayPhase::Dictating),
+                    );
                     if let Err(error) = show_native_overlay(
                         &mut native_overlay,
                         &app.config.root_dir,
@@ -3402,7 +3548,11 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                 // ladder runs, so the processing wait is never silent.
                 overlay_hide_at = None;
                 *control_flow = ControlFlow::Wait;
-                native_overlay_phase = Some(OverlayPhase::Thinking);
+                change_overlay_phase(
+                    &app,
+                    [&mut dashboard_window, &mut onboarding_window],
+                    Some(OverlayPhase::Thinking),
+                );
                 if let Err(error) = show_native_overlay(
                     &mut native_overlay,
                     &app.config.root_dir,
@@ -3411,19 +3561,13 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                 ) {
                     error!("{error}");
                 }
-                if let Some(ui) = tray_ui.as_ref() {
-                    ui.tray_icon
-                        .set_title(Some(OverlayPhase::Thinking.tray_title()));
-                }
             }
             TaoEvent::UserEvent(UserEvent::HideOverlay) => {
                 overlay_hide_at = None;
-                native_overlay_phase = None;
+                change_overlay_phase(&app, [&mut dashboard_window, &mut onboarding_window], None);
                 *control_flow = ControlFlow::Wait;
                 hide_native_overlay(&mut native_overlay);
-                if let Some(ui) = tray_ui.as_ref() {
-                    ui.tray_icon.set_title(Some("Bolo"));
-                }
+                app.retire_stale_hotkey_helpers();
                 info!("recording overlay hidden");
             }
             TaoEvent::UserEvent(UserEvent::HideOverlayAfter(duration)) => {
@@ -3445,7 +3589,7 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                 if let Err(error) = copy_to_clipboard(&text) {
                     warn!("popup copy clipboard write failed: {error}");
                 }
-                app.send_user_event(UserEvent::Overlay(OverlayPhase::Copied));
+                app.send_user_event(UserEvent::Overlay(OverlayPhase::Clipboard));
                 app.send_user_event(UserEvent::HideOverlayAfter(POST_INSERT_OVERLAY_HOLD));
             }
             TaoEvent::UserEvent(UserEvent::ShowOnboarding) => {
@@ -3458,48 +3602,54 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                     true,
                 );
             }
-            TaoEvent::UserEvent(UserEvent::ShowStatus) => {
-                open_status_window(&app, &mut status_window);
-            }
-            TaoEvent::UserEvent(UserEvent::ShowLearned) => {
-                open_learning_window(&app, &mut learning_window);
-            }
-            TaoEvent::UserEvent(UserEvent::ShowPrompts) => {
-                open_prompts_window(&app, &mut prompts_window);
-            }
             TaoEvent::UserEvent(UserEvent::ShowDashboard) => {
                 open_dashboard_window(&app, &mut dashboard_window);
             }
             TaoEvent::UserEvent(UserEvent::DashboardAction(action)) => {
                 let reply = handle_dashboard_action(&app, action);
-                if let Some(window) = dashboard_window.as_mut()
-                    && let Err(error) = window.send_line(&reply.to_string())
-                {
-                    warn!("dashboard action reply failed: {error}");
+                send_window_line(&mut dashboard_window, &reply);
+                if let Some(ui) = tray_ui.as_mut() {
+                    sync_settings_menus(&app, ui);
+                }
+                app.retire_stale_hotkey_helpers();
+            }
+            TaoEvent::UserEvent(UserEvent::DashboardNotice { scope, ok, message }) => {
+                if dashboard_window.is_some() {
+                    let reply = dashboard_reply(&app, scope, ok, &message);
+                    send_window_line(&mut dashboard_window, &reply);
                 }
             }
-            TaoEvent::UserEvent(UserEvent::FailedAudioRetried { ok, message }) => {
-                if let Some(window) = dashboard_window.as_mut() {
-                    let reply = failed_audio_reply(&app, ok, &message);
-                    if let Err(error) = window.send_line(&reply.to_string()) {
-                        warn!("dashboard retry reply failed: {error}");
-                    }
-                }
-            }
-            TaoEvent::UserEvent(UserEvent::DashboardInvalid(message)) => {
+            TaoEvent::UserEvent(UserEvent::DashboardInvalid { scope, message }) => {
                 // Validation failed before any persistence: reply ok:false so
                 // the window can surface the message and keep its current
                 // values.
-                let reply = serde_json::json!({
-                    "type": "dashboard_action_reply",
-                    "ok": false,
-                    "message": message,
-                    "restart_needed": false,
-                });
-                if let Some(window) = dashboard_window.as_mut()
-                    && let Err(error) = window.send_line(&reply.to_string())
+                let reply = dashboard_reply(&app, scope, false, &message);
+                send_window_line(&mut dashboard_window, &reply);
+            }
+            TaoEvent::UserEvent(UserEvent::TrayPointer { entered }) => {
+                // The user may have switched apps since the last visit: a
+                // style must never be saved for the app from back then.
+                if entered && let Some(ui) = tray_ui.as_mut() {
+                    ui.front_app = None;
+                    update_style_menu(&app, ui);
+                }
+                read_front_app(&app);
+            }
+            TaoEvent::UserEvent(UserEvent::FrontApp {
+                asked,
+                app: front_app,
+            }) => {
+                // An answer to an older request may name the app from before
+                // the user switched. The newest one is on its way.
+                if front_app_reads().asked == asked
+                    && let Some(ui) = tray_ui.as_mut()
                 {
-                    warn!("dashboard validation reply failed: {error}");
+                    let own_pids = [&dashboard_window, &onboarding_window]
+                        .into_iter()
+                        .filter_map(|window| window.as_ref().map(|open| open.child.id()))
+                        .collect::<Vec<_>>();
+                    ui.front_app = front_app.filter(|front| !is_bolo_window(front, &own_pids));
+                    update_style_menu(&app, ui);
                 }
             }
             TaoEvent::UserEvent(UserEvent::DashboardRestart) => {
@@ -3515,25 +3665,18 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                     !reload_is_busy(&state)
                 };
                 if idle {
+                    if let Err(error) =
+                        write_open_dashboard_request_at(&open_dashboard_request_path())
+                    {
+                        warn!("the Bolo window will not reopen after the restart: {error}");
+                    }
                     drop(onboarding_window.take());
-                    drop(status_window.take());
-                    drop(learning_window.take());
-                    drop(prompts_window.take());
                     drop(dashboard_window.take());
                     info!("dashboard requested restart; exiting for the supervisor");
                     exit_runtime(UPDATE_RESTART_EXIT_CODE);
                 } else {
-                    let reply = serde_json::json!({
-                        "type": "dashboard_action_reply",
-                        "ok": false,
-                        "message": "Bolo is busy. Try again when idle.",
-                        "restart_needed": false,
-                    });
-                    if let Some(window) = dashboard_window.as_mut()
-                        && let Err(error) = window.send_line(&reply.to_string())
-                    {
-                        warn!("dashboard restart reply failed: {error}");
-                    }
+                    let reply = dashboard_reply(&app, "settings", false, RESTART_BUSY);
+                    send_window_line(&mut dashboard_window, &reply);
                 }
             }
             TaoEvent::UserEvent(UserEvent::WindowRequest(request)) => {
@@ -3556,17 +3699,11 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
             TaoEvent::UserEvent(UserEvent::DiagnosticsChanged) => {
                 refresh_dashboard_window(&app, &mut dashboard_window);
             }
-            TaoEvent::UserEvent(UserEvent::CleanupStatusChanged) => {
-                if let Some(ui) = tray_ui.as_ref() {
-                    update_cleanup_status_item(&app, ui);
+            TaoEvent::UserEvent(UserEvent::SettingsChanged) => {
+                if let Some(ui) = tray_ui.as_mut() {
+                    sync_settings_menus(&app, ui);
                 }
                 refresh_dashboard_window(&app, &mut dashboard_window);
-            }
-            TaoEvent::UserEvent(UserEvent::OfflineModelChanged) => {
-                if let Some(ui) = tray_ui.as_ref() {
-                    update_offline_model_item(&app, ui);
-                    update_qwen_model_item(&app, ui);
-                }
             }
             TaoEvent::UserEvent(UserEvent::RecordingWatchdog) => {
                 let max_seconds = app.config.max_recording_seconds;
@@ -3599,6 +3736,7 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                 if let Some(ui) = tray_ui.as_mut() {
                     refresh_microphone_menu(app.as_ref(), ui);
                 }
+                app.retire_stale_hotkey_helpers();
                 refresh_dashboard_window(&app, &mut dashboard_window);
                 // A first key saved during setup is usable immediately.
                 // Reload the startup configuration
@@ -3637,8 +3775,6 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                         onboarding_missing_key.unwrap_or("UNKNOWN")
                     );
                     drop(onboarding_window.take());
-                    drop(status_window.take());
-                    drop(learning_window.take());
                     drop(dashboard_window.take());
                     exit_runtime(UPDATE_RESTART_EXIT_CODE);
                 }
@@ -3673,11 +3809,26 @@ fn run_app_event_loop(app: Arc<App>) -> Result<(), AppError> {
                 if overlay_hide_at.is_some_and(|at| now >= at) {
                     overlay_hide_at = None;
                     *control_flow = ControlFlow::Wait;
+                    change_overlay_phase(
+                        &app,
+                        [&mut dashboard_window, &mut onboarding_window],
+                        None,
+                    );
                     hide_native_overlay(&mut native_overlay);
-                    if let Some(ui) = tray_ui.as_ref() {
-                        ui.tray_icon.set_title(Some("Bolo"));
-                    }
+                    app.retire_stale_hotkey_helpers();
                     info!("recording overlay hidden after delay");
+                }
+                if level_at.is_some_and(|at| now >= at) {
+                    level_at = Some(now + mic_level::LEVEL_INTERVAL);
+                    if let Some(level) = app.recording_level()
+                        && let Some(overlay) = native_overlay.as_mut()
+                        && let Err(error) = overlay.send_level(level)
+                    {
+                        // Clearing the slot stops the levels; the next phase
+                        // or preview starts a new pill.
+                        warn!("overlay level update failed: {error}");
+                        hide_native_overlay(&mut native_overlay);
+                    }
                 }
                 if recording_check_at.is_some_and(|at| now >= at) {
                     recording_check_at = Some(now + RECORDING_WATCHDOG_INTERVAL);
@@ -3705,13 +3856,15 @@ impl App {
         let selected_microphone = config.microphone.clone();
         let selected_microphone_id = config.microphone_id.clone();
         let selected_language = Some(config.stt_language.clone());
-        let vocabulary = load_vocabulary(&config.root_dir);
+        let home = home_path("");
+        let vocabulary =
+            load_vocabulary_with_learned(&config.root_dir, &home, &learned_vocabulary_path());
         let vocabulary_usage_path = home_path(".bolo/vocabulary_usage.json");
         let vocabulary_usage = load_vocabulary_usage(&vocabulary_usage_path);
         let learned_vocabulary_mtime = fs::metadata(learned_vocabulary_path())
             .and_then(|metadata| metadata.modified())
             .ok();
-        let prompt_bindings = load_prompt_bindings();
+        let prompt_bindings = load_prompt_bindings(&prompt_bindings_path(&home));
         let history = load_transcript_history();
         let http = Client::builder().timeout(STT_REQUEST_TIMEOUT).build()?;
         Ok(Self {
@@ -3736,10 +3889,116 @@ impl App {
             copy_prompt: Mutex::new(None),
             escape_hotkey: Mutex::new(EscapeHotkey::default()),
             usage: Mutex::new(load_usage_counters()),
-            dashboard_restart_pending: Mutex::new(false),
+            live: LiveSettings::default(),
+            home,
             event_proxy: Mutex::new(None),
             local_whisper: LocalWhisperHandle::default(),
         })
+    }
+
+    fn live_values(&self) -> MutexGuard<'_, LiveValues> {
+        self.live
+            .values
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The dictation key in use right now.
+    fn hotkey(&self) -> String {
+        let picked = self.live_values().hotkey.clone();
+        picked.unwrap_or_else(|| self.config.hotkey.clone())
+    }
+
+    /// The cleanup mode in use right now.
+    fn cleanup_mode(&self) -> CleanupMode {
+        let picked = self.live_values().cleanup_mode;
+        picked.unwrap_or(self.config.llm_cleanup)
+    }
+
+    /// Tell the Bolo window how work it can see turned out.
+    fn send_dashboard_notice(&self, scope: &'static str, ok: bool, message: &str) {
+        self.send_user_event(UserEvent::DashboardNotice {
+            scope,
+            ok,
+            message: message.to_owned(),
+        });
+    }
+
+    /// What the recording pill shows right now. `None` while it is hidden.
+    fn overlay_phase(&self) -> Option<OverlayPhase> {
+        self.live_values().overlay_phase
+    }
+
+    const fn hotkey_helper_slot(&self, action: HotkeyAction) -> &Mutex<Option<HotkeyHelper>> {
+        match action {
+            HotkeyAction::Dictation => &self.live.dictation_helper,
+            HotkeyAction::PasteLast => &self.live.paste_last_helper,
+        }
+    }
+
+    fn hotkey_helper(&self, action: HotkeyAction) -> MutexGuard<'_, Option<HotkeyHelper>> {
+        self.hotkey_helper_slot(action)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Stop any hotkey helper that listens for a key the user has since
+    /// changed; its listener loop then starts one with the new key. Skips
+    /// while a dictation is running or a press is being handled, and the
+    /// event loop asks again a moment later.
+    fn retire_stale_hotkey_helpers(&self) {
+        for action in [HotkeyAction::Dictation, HotkeyAction::PasteLast] {
+            let wanted = action.hotkey(self);
+            // A press holds this lock until its recording is up, so the
+            // idle check below cannot miss one that is starting.
+            let Ok(mut slot) = self.hotkey_helper_slot(action).try_lock() else {
+                continue;
+            };
+            let Some(helper) = slot
+                .as_mut()
+                .filter(|helper| !helper.retired && Some(&helper.hotkey) != wanted.as_ref())
+            else {
+                continue;
+            };
+            let idle = self
+                .lock_state()
+                .is_ok_and(|state| state.active.is_none() && !state.recording_fsm.escape_armed());
+            if !idle {
+                continue;
+            }
+            helper.retired = true;
+            if let Err(error) = helper.child.kill() {
+                warn!("hotkey helper stop failed: {error}");
+            }
+        }
+    }
+
+    /// Handle a press from the helper that reported it, unless that helper
+    /// was already stopped for a key change.
+    fn handle_helper_press(&self, action: HotkeyAction, delay_ms: u64) -> Result<(), AppError> {
+        let helper = self.hotkey_helper(action);
+        if helper.as_ref().is_some_and(|helper| helper.retired) {
+            info!("[hotkey] press ignored after a key change");
+            return Ok(());
+        }
+        let result = self.handle_press(delay_ms);
+        drop(helper);
+        result
+    }
+
+    /// Loudness of the newest moment of the running recording, for the pill.
+    /// `None` when nothing records or another reader holds a lock: the next
+    /// tick tries again, so this never delays a press or a release.
+    fn recording_level(&self) -> Option<f32> {
+        let (samples, sample_rate) = self
+            .state
+            .try_lock()
+            .ok()?
+            .active
+            .as_ref()
+            .map(|recording| (Arc::clone(&recording.samples), recording.sample_rate))?;
+        let newest = mic_level::newest_samples(&samples.try_lock().ok()?, sample_rate).to_vec();
+        Some(mic_level::level(&newest))
     }
 
     fn handle_press(&self, delay_ms: u64) -> Result<(), AppError> {
@@ -3747,7 +4006,7 @@ impl App {
         let pressed_at = now
             .checked_sub(Duration::from_millis(delay_ms))
             .unwrap_or(now);
-        // The learning window deletes pairs by rewriting the file behind the
+        // The Bolo window deletes pairs by rewriting the file behind the
         // runtime's back, so each recording start re-checks it: unchanged
         // mtime means the stat-only common case, a change reloads.
         self.refresh_learned_vocabulary_at(&learned_vocabulary_path());
@@ -3869,9 +4128,15 @@ impl App {
                 press_bundle_id(&recording.warmup),
             )
         });
+        let waiting = recording
+            .as_ref()
+            .map(|recording| Arc::clone(&recording.waiting));
         // Dropping the capture stops the microphone, closes the streaming
         // socket's audio feed and restores quiet audio.
         drop(recording);
+        if let Some(((samples, _, _), waiting)) = captured.as_ref().zip(waiting) {
+            settle_captured(samples, &waiting);
+        }
         info!(
             "[cancel] dictation_cancelled {}",
             serde_json::json!({"stage": stage, "generation": generation})
@@ -4106,6 +4371,8 @@ impl App {
         // total-samples contract byte exact.
         recording.flush_conditioning_tail();
         drop(recording.stream);
+        // No callback comes anymore to bring in what the last one left.
+        settle_captured(&recording.samples, &recording.waiting);
         // Release the recording's hub reference now that the callback is
         // gone: the streamed dictation upload reaches EOF only when every
         // hub sender is dropped, so leaving this Arc alive burns the
@@ -5269,7 +5536,7 @@ impl App {
                             "[stt] local_fallback_model_missing {}",
                             serde_json::json!({
                                 "model": self.config.local_model_file,
-                                "hint": "choose Download Offline Model in the Bolo menu to fetch it",
+                                "hint": "download the English offline model in Bolo > Settings",
                             })
                         );
                         return None;
@@ -5970,8 +6237,8 @@ impl App {
         // cleanup decision: the paste never waits on it, and the deferred
         // LLM pass starts from an already-formatted base.
         let stripped = format_transcript_style(&stripped);
-        if provider_cleaned.is_some()
-            && matches!(self.config.llm_cleanup, CleanupMode::Auto | CleanupMode::On)
+        let cleanup_mode = self.cleanup_mode();
+        if provider_cleaned.is_some() && matches!(cleanup_mode, CleanupMode::Auto | CleanupMode::On)
         {
             // The provider's cleaned text already did the LLM cleanup work, so
             // there is nothing to defer; only Bolo's local replacements run.
@@ -5991,13 +6258,14 @@ impl App {
                 cleanup_input: None,
             });
         }
-        let (should_cleanup, cleanup_reason) = cleanup_decision(&self.config, &stripped);
+        let (should_cleanup, cleanup_reason) =
+            cleanup_decision(&self.config, cleanup_mode, &stripped);
         info!(
             "[cleanup] llm_decision {}",
             serde_json::json!({
                 "run": should_cleanup,
                 "reason": cleanup_reason,
-                "mode": format!("{:?}", self.config.llm_cleanup),
+                "mode": format!("{cleanup_mode:?}"),
                 "word_count": stripped.split_whitespace().count(),
             })
         );
@@ -6006,10 +6274,8 @@ impl App {
         let mut cleanup_input = stripped;
         // Give the history formatter the same corrected wording as the paste.
         // Never rewrite a configured substitution or a command argument.
-        if matches!(
-            self.config.llm_cleanup,
-            CleanupMode::Grammar | CleanupMode::Auto
-        ) && final_text == cleanup_input
+        if matches!(cleanup_mode, CleanupMode::Grammar | CleanupMode::Auto)
+            && final_text == cleanup_input
             && grammar::is_english(&self.stt_language()?)
             && !matches!(warmup.accessibility_context(), WarmupValue::Ready(Some(ctx))
                 if is_terminal_app(&ctx.bundle_id))
@@ -6163,10 +6429,8 @@ impl App {
         context: Option<&AccessibilityContext>,
         generation: u64,
     ) {
-        if matches!(
-            self.config.llm_cleanup,
-            CleanupMode::Off | CleanupMode::Grammar
-        ) || pasted.split_whitespace().count() < 2
+        if matches!(self.cleanup_mode(), CleanupMode::Off | CleanupMode::Grammar)
+            || pasted.split_whitespace().count() < 2
         {
             return;
         }
@@ -6329,7 +6593,7 @@ impl App {
         warmup: &DictationWarmup,
         generation: u64,
     ) -> Result<(), AppError> {
-        self.set_cleanup_status(String::from("Cleanup: running in background"));
+        log_cleanup_status("Cleanup: running in background");
         let app = Arc::clone(self);
         let warmup = warmup.clone();
         let join_handle = std::thread::Builder::new()
@@ -6351,7 +6615,7 @@ impl App {
                 }
                 match outcome {
                     Ok(DeferredCleanupOutcome::Updated) => {
-                        app.set_cleanup_status(format!(
+                        log_cleanup_status(&format!(
                             "Cleanup: updated history in {}ms",
                             started.elapsed().as_millis()
                         ));
@@ -6363,7 +6627,7 @@ impl App {
                         );
                     }
                     Ok(DeferredCleanupOutcome::Skipped(reason)) => {
-                        app.set_cleanup_status(format!(
+                        log_cleanup_status(&format!(
                             "Cleanup: {reason} in {}ms",
                             started.elapsed().as_millis()
                         ));
@@ -6376,7 +6640,7 @@ impl App {
                         );
                     }
                     Err(error) => {
-                        app.set_cleanup_status(format!(
+                        log_cleanup_status(&format!(
                             "Cleanup: failed in {}ms",
                             started.elapsed().as_millis()
                         ));
@@ -6388,7 +6652,7 @@ impl App {
                 if let Ok(mut state) = self.lock_state() {
                     state.finish_background(generation, "failed", Duration::ZERO);
                 }
-                self.set_cleanup_status(String::from("Cleanup: could not start"));
+                log_cleanup_status("Cleanup: could not start");
             })?;
         drop(join_handle);
         Ok(())
@@ -6566,7 +6830,8 @@ impl App {
                 let Some(replacement) = command.replacement.as_ref() else {
                     return Ok(());
                 };
-                if add_text_replacement(&command.text, replacement)? {
+                if add_text_replacement(&self.home, &command.text, replacement)? {
+                    self.send_user_event(UserEvent::SettingsChanged);
                     show_notification(
                         "Bolo Correction Added",
                         &format!("{} -> {}", command.text, replacement),
@@ -6613,11 +6878,11 @@ impl App {
             | DictationCommandKind::Rewrite
             | DictationCommandKind::AddCorrection => return Ok(()),
         };
-        self.set_cleanup_status(format!("{name}: running"));
+        log_cleanup_status(&format!("{name}: running"));
         let rewritten = self.rewrite_selected_text_with_llm(&previous, instruction, &context)?;
         let rewritten = rewritten.trim();
         if rewritten.is_empty() {
-            self.set_cleanup_status(format!("{name}: empty output"));
+            log_cleanup_status(&format!("{name}: empty output"));
             show_notification("Bolo", "Transform returned empty text.");
             return Ok(());
         }
@@ -6626,7 +6891,7 @@ impl App {
             || target_changed(Some(&context), current.as_ref())
             || !select_text_before_caret(&self.config.root_dir, &previous)?
         {
-            self.set_cleanup_status(format!("{name}: target moved"));
+            log_cleanup_status(&format!("{name}: target moved"));
             show_notification(
                 "Bolo",
                 "Nothing transformed. The last dictation moved or changed.",
@@ -6635,7 +6900,7 @@ impl App {
         }
         paste_text(&self.config.root_dir, rewritten)?;
         self.remember_result(&previous, rewritten, None)?;
-        self.set_cleanup_status(format!("{name}: inserted"));
+        log_cleanup_status(&format!("{name}: inserted"));
         show_notification("Bolo", &format!("{name} applied."));
         play_sound("Pop");
         Ok(())
@@ -6753,6 +7018,7 @@ impl App {
         };
         let in_flight = std::mem::take(&mut state.in_flight_audio);
         let recording = state.active.as_ref().and_then(|recording| {
+            settle_captured(&recording.samples, &recording.waiting);
             let samples = recording.samples.lock().ok()?.clone();
             Some((
                 samples,
@@ -7108,32 +7374,6 @@ impl App {
         let _ = updated;
     }
 
-    fn set_cleanup_status(&self, status: String) {
-        match self.state.lock() {
-            Ok(mut state) => {
-                state.cleanup_status = Some(status);
-            }
-            Err(error) => {
-                warn!("cleanup status update failed: {error}");
-                return;
-            }
-        }
-        self.send_user_event(UserEvent::CleanupStatusChanged);
-    }
-
-    fn cleanup_status(&self) -> String {
-        match self.state.lock() {
-            Ok(state) => state
-                .cleanup_status
-                .clone()
-                .unwrap_or_else(|| String::from("Cleanup: no background run yet")),
-            Err(error) => {
-                warn!("cleanup status read failed: {error}");
-                String::from("Cleanup: status unavailable")
-            }
-        }
-    }
-
     fn check_stt_language_latency(&self, stt_duration: Option<Duration>) {
         const SLOW_STT_LANGUAGE_THRESHOLD: Duration = Duration::from_secs(2);
         let Some(duration) = stt_duration else {
@@ -7211,13 +7451,13 @@ impl App {
                 instruction
             }
         };
-        self.set_cleanup_status(String::from("Rewrite: running"));
+        log_cleanup_status("Rewrite: running");
         let started = Instant::now();
         let rewritten =
             self.rewrite_selected_text_with_llm(selected_text, &instruction, &context)?;
         let rewritten = rewritten.trim();
         if rewritten.is_empty() {
-            self.set_cleanup_status(String::from("Rewrite: empty output"));
+            log_cleanup_status("Rewrite: empty output");
             show_notification("Bolo", "Rewrite returned empty text.");
             return Ok(());
         }
@@ -7228,13 +7468,13 @@ impl App {
                 .as_ref()
                 .is_none_or(|now| now.selected_text != context.selected_text)
         {
-            self.set_cleanup_status(String::from("Rewrite: selection changed"));
+            log_cleanup_status("Rewrite: selection changed");
             show_notification("Bolo", "Selection changed. Nothing replaced.");
             return Ok(());
         }
         paste_text(&self.config.root_dir, rewritten)?;
         self.remember_result(selected_text, rewritten, None)?;
-        self.set_cleanup_status(format!(
+        log_cleanup_status(&format!(
             "Rewrite: inserted in {}ms",
             started.elapsed().as_millis()
         ));
@@ -7333,17 +7573,19 @@ impl App {
             drop(state);
         }
         self.send_user_event(UserEvent::HistoryChanged);
-        #[cfg(not(test))]
-        show_notification("Bolo", "Transcript history cleared.");
         Ok(())
     }
 
-    fn run_health_check(&self) {
+    fn health_check(&self) -> String {
         let microphone_status = {
             // Cached catalog read: the health check runs on the UI thread
             // and must not block on hardware probing.
             let count = cached_input_device_names().len();
-            format!("{count} mic(s)")
+            if count == 1 {
+                String::from("1 microphone")
+            } else {
+                format!("{count} microphones")
+            }
         };
         let language = self
             .stt_language()
@@ -7351,10 +7593,10 @@ impl App {
         let history_count = self.history_entries().map_or(0, |history| history.len());
         let streaming_status = streaming_status_label(&self.config);
         let message = format!(
-            "{microphone_status}. Language: {language}. STT: {streaming_status}. History: {history_count}."
+            "{microphone_status}. Language: {language}. Speech: {streaming_status}. Saved dictations: {history_count}."
         );
         info!("[health] {message}");
-        show_notification("Bolo Health Check", &message);
+        message
     }
 
     fn lock_state(&self) -> Result<MutexGuard<'_, AppState>, AppError> {
@@ -7555,7 +7797,13 @@ impl App {
         if previous == current {
             return;
         }
-        let loaded = load_vocabulary_with_learned(&self.config.root_dir, learned_path);
+        self.reload_vocabulary(learned_path);
+        info!("[learning] vocabulary_reloaded");
+    }
+
+    /// Read every vocabulary file again and use what they say from now on.
+    fn reload_vocabulary(&self, learned_path: &Path) {
+        let loaded = load_vocabulary_with_learned(&self.config.root_dir, &self.home, learned_path);
         if let Ok(mut vocabulary) = self.vocabulary.lock() {
             *vocabulary = loaded.terms;
         }
@@ -7565,7 +7813,6 @@ impl App {
         if let Ok(mut learned) = self.learned_aliases.lock() {
             *learned = loaded.learned_aliases;
         }
-        info!("[learning] vocabulary_reloaded");
     }
 
     /// Reload the cleanup-prompt overrides from disk when the file changed
@@ -7719,177 +7966,176 @@ impl App {
         Ok(())
     }
 
-    fn add_vocabulary_term(&self, term: &str) -> Result<bool, AppError> {
-        let term = term.trim();
-        if term.is_empty() {
-            return Ok(false);
-        }
-        let added = add_personal_vocabulary_term(term)?;
+    /// Teach a word. Without `heard` it is a name or word to spell this way;
+    /// with it, `heard` is what Bolo mishears. Returns false when Bolo
+    /// already knew. Applies from the next dictation.
+    fn teach_word(&self, heard: &str, write: &str) -> Result<bool, AppError> {
+        let added = if heard.is_empty() {
+            taught_words::add_term(&self.home, write)?
+        } else {
+            taught_words::add_alias(&self.home, heard, write)?
+        };
         if added {
-            let mut vocabulary = self
-                .vocabulary
-                .lock()
-                .map_err(|error| AppError::PoisonedMutex(error.to_string()))?;
-            let key = term.to_ascii_lowercase();
-            if !vocabulary
-                .iter()
-                .any(|existing| existing.to_ascii_lowercase() == key)
-            {
-                vocabulary.push(term.to_owned());
-            }
+            self.reload_vocabulary(&learned_vocabulary_path_in(&self.home));
         }
         Ok(added)
     }
 
-    fn add_vocabulary_alias(&self, term: &str, alias: &str) -> Result<bool, AppError> {
-        let term = term.trim();
-        let alias = alias.trim();
-        if term.is_empty() || alias.is_empty() {
-            return Ok(false);
-        }
-        let added = add_personal_vocabulary_alias(term, alias)?;
-        if added {
-            let mut vocabulary = self
-                .vocabulary
-                .lock()
-                .map_err(|error| AppError::PoisonedMutex(error.to_string()))?;
-            let key = term.to_ascii_lowercase();
-            if !vocabulary
-                .iter()
-                .any(|existing| existing.to_ascii_lowercase() == key)
-            {
-                vocabulary.push(term.to_owned());
+    /// Forget one taught word. Returns false when it was already gone.
+    fn forget_word(&self, word: &TaughtWord) -> Result<bool, AppError> {
+        let removed = taught_words::remove(&self.home, word)?;
+        if removed {
+            if word.kind == TaughtKind::Replacement {
+                let _new = self
+                    .live_values()
+                    .removed_replacements
+                    .insert(normalize_for_matching(&word.heard));
+            } else {
+                self.reload_vocabulary(&learned_vocabulary_path_in(&self.home));
             }
-            drop(vocabulary);
-
-            let mut aliases = self
-                .vocabulary_aliases
-                .lock()
-                .map_err(|error| AppError::PoisonedMutex(error.to_string()))?;
-            upsert_replacement(
-                &mut aliases,
-                TextReplacement {
-                    spoken: alias.to_owned(),
-                    replacement: term.to_owned(),
-                },
-            );
-            sort_replacements(&mut aliases);
         }
-        Ok(added)
+        Ok(removed)
     }
 
-    fn bind_current_app_prompt_profile(
+    fn prompt_bindings(&self) -> MutexGuard<'_, Vec<PromptBinding>> {
+        self.prompt_bindings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Use one cleanup style in one app from now on.
+    fn bind_app(
         &self,
+        bundle_id: &str,
+        app_name: &str,
         profile: CleanupProfile,
-        context: &AccessibilityContext,
     ) -> Result<(), AppError> {
-        let binding = PromptBinding {
-            bundle_id: context.bundle_id.trim().to_owned(),
-            app_name: context.app_name.trim().to_owned(),
-            profile,
-        };
-        if binding.bundle_id.is_empty() && binding.app_name.is_empty() {
-            show_notification("Bolo", "Could not identify the current app.");
-            return Ok(());
-        }
-        let bindings = {
-            let mut stored = self
-                .prompt_bindings
-                .lock()
-                .map_err(|error| AppError::PoisonedMutex(error.to_string()))?;
-            upsert_prompt_binding(&mut stored, binding.clone());
-            stored.clone()
-        };
-        save_prompt_bindings(&bindings)?;
-        show_notification(
-            "Bolo",
-            &format!(
-                "{} uses {} cleanup.",
-                if binding.app_name.is_empty() {
-                    binding.bundle_id.as_str()
-                } else {
-                    binding.app_name.as_str()
-                },
-                cleanup_profile_label(binding.profile)
-            ),
+        let mut stored = self.prompt_bindings();
+        let mut bindings = stored.clone();
+        upsert_prompt_binding(
+            &mut bindings,
+            PromptBinding {
+                bundle_id: bundle_id.to_owned(),
+                app_name: app_name.to_owned(),
+                profile,
+            },
+        );
+        save_prompt_bindings(&prompt_bindings_path(&self.home), &bindings)?;
+        *stored = bindings;
+        drop(stored);
+        info!(
+            "[style] {bundle_id} uses {}",
+            cleanup_profile_label(profile)
         );
         Ok(())
     }
 
+    /// Go back to the style Bolo picks for an app by itself. Returns false
+    /// when the user had not picked one.
+    fn unbind_app(&self, bundle_id: &str, app_name: &str) -> Result<bool, AppError> {
+        let mut stored = self.prompt_bindings();
+        let mut bindings = stored.clone();
+        let removed = app_styles::remove_binding(&mut bindings, bundle_id, app_name);
+        if removed {
+            save_prompt_bindings(&prompt_bindings_path(&self.home), &bindings)?;
+            *stored = bindings;
+            info!(
+                "[style] {bundle_id}{} is automatic",
+                if bundle_id.is_empty() { app_name } else { "" }
+            );
+        }
+        drop(stored);
+        Ok(removed)
+    }
+
     fn replacements_snapshot(&self) -> Vec<TextReplacement> {
         let mut replacements = self.config.replacements.clone();
-        for replacement in load_replacements() {
+        {
+            let live = self.live_values();
+            replacements.retain(|fix| {
+                !live
+                    .removed_replacements
+                    .contains(&normalize_for_matching(&fix.spoken))
+            });
+        }
+        for replacement in load_replacements(&self.home) {
             upsert_replacement(&mut replacements, replacement);
         }
         sort_replacements(&mut replacements);
         replacements
     }
-    /// Persist a validated dashboard settings change. Only the choices that
-    /// differ from the running config are written: an identical save must not
-    /// claim a restart or rewrite the env file. The microphone goes through
-    /// the same setter the menu uses, which records the selection the
-    /// recording start already reads. Hotkey and cleanup-mode changes need a
-    /// restart on the live runtime; the returned flag is sticky in the
-    /// dashboard state so a later refresh does not silently clear it.
-    fn apply_dashboard_settings(
-        &self,
-        hotkey: Option<&str>,
-        microphone: Option<&str>,
-        cleanup_mode: Option<&str>,
-    ) -> Result<bool, AppError> {
-        let new_key = hotkey.filter(|key| *key != self.config.hotkey);
-        let new_mode =
-            cleanup_mode.filter(|mode| *mode != dashboard_cleanup_mode(self.config.llm_cleanup));
-        if let Some(key) = new_key {
-            write_bolo_env_value("BOLO_HOTKEY", key)?;
+
+    /// Save checked settings from the window and use them right away. Only
+    /// what differs from the values in use is written. A new dictation key
+    /// takes over once no dictation is running.
+    fn apply_dashboard_settings(&self, change: &SettingsChange) -> Result<(), AppError> {
+        if let Some(hotkey) = change.hotkey.as_deref()
+            && hotkey != self.hotkey()
+        {
+            write_bolo_env_value("BOLO_HOTKEY", hotkey)?;
+            self.live_values().hotkey = Some(hotkey.to_owned());
+            info!("selected dictation key: {hotkey}");
         }
-        if let Some(mode) = new_mode {
-            write_bolo_env_value("BOLO_LLM_CLEANUP", mode)?;
+        if let Some(mode) = change.cleanup_mode
+            && mode != self.cleanup_mode()
+        {
+            write_bolo_env_value("BOLO_LLM_CLEANUP", dashboard_cleanup_mode(mode))?;
+            self.live_values().cleanup_mode = Some(mode);
+            info!("selected cleanup mode: {}", dashboard_cleanup_mode(mode));
         }
-        let restart_needed = new_key.is_some() || new_mode.is_some();
-        if let Some(microphone) = microphone {
-            let descriptors = cached_microphone_snapshot().descriptors;
-            match normalize_microphone_value(microphone, &descriptors) {
-                Ok(MicrophoneSelection::SystemDefault) => {
-                    // Explicit System Default: clear the stored UID so a
-                    // later hotplug can never rebind silently.
+        if let Some(language) = change.language.as_deref()
+            && !language.eq_ignore_ascii_case(&self.stt_language()?)
+        {
+            self.set_stt_language(language)?;
+        }
+        if let Some(microphone) = change.microphone.as_deref() {
+            self.apply_dashboard_microphone(microphone)?;
+        }
+        Ok(())
+    }
+
+    fn apply_dashboard_microphone(&self, microphone: &str) -> Result<(), AppError> {
+        let descriptors = cached_microphone_snapshot().descriptors;
+        match normalize_microphone_value(microphone, &descriptors) {
+            Ok(MicrophoneSelection::SystemDefault) => {
+                // Explicit System Default: clear the stored UID so a
+                // later hotplug can never rebind silently.
+                let stored_id = self
+                    .selected_microphone_id()?
+                    .or_else(|| self.config.microphone_id.clone());
+                let stored_name = self.selected_microphone()?;
+                if stored_id.is_some() || stored_name.is_some() {
+                    self.clear_microphone()?;
+                }
+            }
+            Ok(MicrophoneSelection::Device(descriptor)) => match descriptor.id.as_deref() {
+                Some(id) => {
+                    let name = if descriptor.name.is_empty() {
+                        None
+                    } else {
+                        Some(descriptor.name.as_str())
+                    };
+                    self.set_microphone_by_uid(id, name)?;
+                }
+                None => {
+                    self.set_microphone(&descriptor.name)?;
+                }
+            },
+            Err(_) => {
+                // The saved UID may point at a currently disconnected
+                // device: keep it untouched instead of clearing the
+                // user's choice while saving unrelated settings.
+                if let Some(id) = microphone.strip_prefix("uid:") {
                     let stored_id = self
                         .selected_microphone_id()?
                         .or_else(|| self.config.microphone_id.clone());
-                    let stored_name = self.selected_microphone()?;
-                    if stored_id.is_some() || stored_name.is_some() {
-                        self.clear_microphone()?;
-                    }
-                }
-                Ok(MicrophoneSelection::Device(descriptor)) => match descriptor.id.as_deref() {
-                    Some(id) => {
-                        let name = if descriptor.name.is_empty() {
-                            None
-                        } else {
-                            Some(descriptor.name.as_str())
-                        };
-                        self.set_microphone_by_uid(id, name)?;
-                    }
-                    None => {
-                        self.set_microphone(&descriptor.name)?;
-                    }
-                },
-                Err(_) => {
-                    // The saved UID may point at a currently disconnected
-                    // device: keep it untouched instead of clearing the
-                    // user's choice while saving unrelated settings.
-                    if let Some(id) = microphone.strip_prefix("uid:") {
-                        let stored_id = self
-                            .selected_microphone_id()?
-                            .or_else(|| self.config.microphone_id.clone());
-                        if stored_id.as_deref() != Some(id) {
-                            self.set_microphone_by_uid(id, None)?;
-                        }
+                    if stored_id.as_deref() != Some(id) {
+                        self.set_microphone_by_uid(id, None)?;
                     }
                 }
             }
         }
-        Ok(restart_needed)
+        Ok(())
     }
 
     fn log_text(&self, text: &str) -> serde_json::Value {
@@ -7900,16 +8146,9 @@ impl App {
 impl Config {
     fn load(root_dir: PathBuf) -> Result<Self, AppError> {
         let telnyx_api_key = load_env_value("TELNYX_API_KEY");
-        let llm_cleanup = match load_env_value("BOLO_LLM_CLEANUP")
-            .unwrap_or_else(|| String::from("auto"))
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "off" => CleanupMode::Off,
-            "on" => CleanupMode::On,
-            "grammar" => CleanupMode::Grammar,
-            _ => CleanupMode::Auto,
-        };
+        let llm_cleanup = load_env_value("BOLO_LLM_CLEANUP")
+            .and_then(|value| parse_cleanup_mode(&value))
+            .unwrap_or(CleanupMode::Auto);
         let hotkey = load_env_value("BOLO_HOTKEY").unwrap_or_else(|| String::from("right_option"));
         if !is_supported_hotkey(&hotkey) {
             return Err(AppError::InvalidConfig("BOLO_HOTKEY", hotkey));
@@ -7944,7 +8183,7 @@ impl Config {
             stt_fallbacks,
             microphone: load_env_value("BOLO_MICROPHONE"),
             microphone_id: load_env_value("BOLO_MICROPHONE_ID"),
-            replacements: load_replacements(),
+            replacements: load_replacements(&home_path("")),
             root_dir,
             hotkey,
             paste_last_hotkey,
@@ -8069,6 +8308,17 @@ impl Config {
     }
 }
 
+/// The cleanup modes as the env file and the Bolo window write them.
+fn parse_cleanup_mode(value: &str) -> Option<CleanupMode> {
+    match value.to_ascii_lowercase().as_str() {
+        "auto" => Some(CleanupMode::Auto),
+        "on" => Some(CleanupMode::On),
+        "off" => Some(CleanupMode::Off),
+        "grammar" => Some(CleanupMode::Grammar),
+        _ => None,
+    }
+}
+
 fn is_supported_hotkey(value: &str) -> bool {
     if matches!(
         value,
@@ -8146,12 +8396,14 @@ fn start_recording(
     // Both the audio callback and finish_recording's tail flush need the
     // conditioner; the recording keeps the clone the flush locks.
     let recording_conditioner = conditioner.as_ref().map(Arc::clone);
+    let waiting = Arc::new(Mutex::new(Vec::new()));
     let stream = match supported.sample_format() {
         SampleFormat::I16 => build_stream::<i16>(
             &device,
             &config,
             channels,
             Arc::clone(&samples),
+            Arc::clone(&waiting),
             Arc::clone(hub),
             conditioner,
         )?,
@@ -8160,6 +8412,7 @@ fn start_recording(
             &config,
             channels,
             Arc::clone(&samples),
+            Arc::clone(&waiting),
             Arc::clone(hub),
             conditioner,
         )?,
@@ -8168,6 +8421,7 @@ fn start_recording(
             &config,
             channels,
             Arc::clone(&samples),
+            Arc::clone(&waiting),
             Arc::clone(hub),
             conditioner,
         )?,
@@ -8195,6 +8449,7 @@ fn start_recording(
     Ok(ActiveRecording {
         stream,
         samples,
+        waiting,
         conditioner: recording_conditioner,
         hub: Some(Arc::clone(hub)),
         started_at: Instant::now(),
@@ -8623,178 +8878,108 @@ fn device_name(device: &cpal::Device) -> String {
     )
 }
 
+/// The key as it reads inside a sentence: "right Option", "F5".
 fn human_readable_hotkey(hotkey: &str) -> String {
     match hotkey {
-        "right_option" => String::from("Right Option"),
-        "left_option" => String::from("Left Option"),
-        "right_control" => String::from("Right Control"),
-        "right_shift" => String::from("Right Shift"),
+        "right_option" => String::from("right Option"),
+        "left_option" => String::from("left Option"),
+        "right_control" => String::from("right Control"),
+        "right_shift" => String::from("right Shift"),
+        "caps_lock" => String::from("Caps Lock"),
         "fn" => String::from("Fn"),
-        _ => {
-            let mut chars = hotkey.chars();
-            chars.next().map_or_else(
-                || hotkey.to_owned(),
-                |first| {
-                    let rest: String = chars.collect();
-                    format!("{}{rest}", first.to_ascii_uppercase())
-                },
-            )
-        }
+        _ => hotkey.to_ascii_uppercase(),
     }
 }
 
-/// Build the menu-bar menu. Item ids stay stable across label changes (menu
-/// events match on ids), labels are plain English a non-developer reads at
-/// a glance, separators group the menu into: everyday dictation actions,
-/// review surfaces, input choices, app info, and secondary actions nested
-/// under "More..." so the top level stays short.
+/// Menu bar items as (id, label), in sentence case. Events match on the id.
+const MENU_COPY_LAST: (&str, &str) = ("copy-last-transcript", "Copy last dictation");
+const MENU_CLEAR_HISTORY: (&str, &str) = ("clear-transcript-history", "Clear recent dictations");
+const MENU_REWRITE: (&str, &str) = ("rewrite-selected-text", "Rewrite selected text");
+const MENU_OPEN: (&str, &str) = ("open-dashboard", "Open Bolo");
+const MENU_UPDATES: (&str, &str) = ("check-for-updates", "Check for updates");
+const MENU_QUIT: (&str, &str) = ("quit", "Quit Bolo");
+const MENU_STYLE_AUTOMATIC: (&str, &str) = ("style:automatic", "Automatic");
+const MENU_RECENT: &str = "Recent dictations";
+const MENU_STYLE: &str = "Style in this app";
+const MENU_MICROPHONE: &str = "Microphone";
+const MENU_LANGUAGE: &str = "Language";
+
+/// Dictation languages as (code, label).
+const LANGUAGES: [(&str, &str); 4] = [
+    ("en-IN", "English, India"),
+    ("en-US", "English, US"),
+    ("en-GB", "English, UK"),
+    ("auto", "Auto detect"),
+];
+
+/// The menu's first line: which key to hold.
+fn menu_title(hotkey: &str) -> String {
+    format!("Hold {} to talk", human_readable_hotkey(hotkey))
+}
+
+/// The style menu's own label: it names the style in use when an app is
+/// known to be in front.
+fn style_menu_title(profile: Option<CleanupProfile>) -> String {
+    profile.map_or_else(
+        || String::from(MENU_STYLE),
+        |profile| format!("{MENU_STYLE}: {}", style_label(profile)),
+    )
+}
+
+fn menu_item((id, label): (&str, &str)) -> MenuItem {
+    MenuItem::with_id(id, label, true, None)
+}
+
+/// The error a failed menu change reports.
+trait MenuResult {
+    fn or_menu_error(self) -> Result<(), AppError>;
+}
+
+impl MenuResult for Result<(), tray_icon::menu::Error> {
+    fn or_menu_error(self) -> Result<(), AppError> {
+        self.map_err(|error| AppError::MenuBar(error.to_string()))
+    }
+}
+
+/// Build the menu-bar menu: dictation actions, then the choices for this app,
+/// microphone and language, then the app itself. Everything else lives in the
+/// Bolo window.
 #[expect(
     clippy::too_many_lines,
     reason = "keep menu construction in display order"
 )]
 fn create_tray_ui(app: &App) -> Result<TrayUi, AppError> {
     let tray_menu = Menu::new();
-    let append_separator = |menu: &Menu| -> Result<(), AppError> {
-        menu.append(&PredefinedMenuItem::separator())
-            .map_err(|error| AppError::MenuBar(error.to_string()))
-    };
-    let title = MenuItem::new(
-        format!("Bolo - Hold {}", human_readable_hotkey(&app.config.hotkey)),
+    let title_item = MenuItem::new(menu_title(&app.hotkey()), false, None);
+    let copy_last_item = menu_item(MENU_COPY_LAST);
+    let history_menu = Submenu::new(MENU_RECENT, true);
+    history_menu
+        .append_items(&[
+            &PredefinedMenuItem::separator(),
+            &menu_item(MENU_CLEAR_HISTORY),
+        ])
+        .or_menu_error()?;
+    let style_menu = Submenu::new(MENU_STYLE, false);
+    let style_automatic_item = CheckMenuItem::with_id(
+        MENU_STYLE_AUTOMATIC.0,
+        MENU_STYLE_AUTOMATIC.1,
+        true,
         false,
         None,
     );
-    tray_menu
-        .append(&title)
-        .map_err(|error| AppError::MenuBar(error.to_string()))?;
-
-    let copy_last_item =
-        MenuItem::with_id("copy-last-transcript", "Copy Last Dictation", true, None);
-    tray_menu
-        .append(&copy_last_item)
-        .map_err(|error| AppError::MenuBar(error.to_string()))?;
-
-    let rewrite_selected_item = MenuItem::with_id(
-        "rewrite-selected-text",
-        "Rewrite Selected Text...",
-        true,
-        None,
-    );
-    tray_menu
-        .append(&rewrite_selected_item)
-        .map_err(|error| AppError::MenuBar(error.to_string()))?;
-
-    let bind_prompt_profile_item = MenuItem::with_id(
-        "bind-prompt-profile",
-        "Set Cleanup Style for Current App...",
-        true,
-        None,
-    );
-    tray_menu
-        .append(&bind_prompt_profile_item)
-        .map_err(|error| AppError::MenuBar(error.to_string()))?;
-
-    append_separator(&tray_menu)?;
-
-    let cleanup_status_item =
-        MenuItem::with_id("cleanup-status", app.cleanup_status(), false, None);
-    tray_menu
-        .append(&cleanup_status_item)
-        .map_err(|error| AppError::MenuBar(error.to_string()))?;
-
-    let history_menu = Submenu::new("Recent Dictations", true);
-    tray_menu
-        .append(&history_menu)
-        .map_err(|error| AppError::MenuBar(error.to_string()))?;
-
-    let learned_words_item = MenuItem::with_id("show-learned-words", "Learned Words", true, None);
-    let show_dashboard_item = MenuItem::with_id("open-dashboard", "Open Bolo...", true, None);
-    tray_menu
-        .append(&learned_words_item)
-        .map_err(|error| AppError::MenuBar(error.to_string()))?;
-
-    append_separator(&tray_menu)?;
-
-    let clear_history_item = MenuItem::with_id(
-        "clear-transcript-history",
-        "Clear Recent Dictations",
-        true,
-        None,
-    );
-    let health_check_item = MenuItem::with_id("health-check", "Run Health Check", true, None);
-    let add_vocabulary_item =
-        MenuItem::with_id("add-vocabulary-term", "Teach Bolo a Word...", true, None);
-    let add_vocabulary_alias_item =
-        MenuItem::with_id("add-vocabulary-alias", "Fix a Misheard Word...", true, None);
-    let add_replacement_item =
-        MenuItem::with_id("add-replacement-rule", "Replace a Phrase...", true, None);
-    let show_onboarding_item = MenuItem::with_id("show-onboarding", "Set Up Bolo...", true, None);
-    // Always listed: the action rechecks trust itself and never resets a
-    // working grant, and the stale-entry case looks granted in Settings.
-    let fix_accessibility_item = MenuItem::with_id(
-        "fix-accessibility",
-        FIX_ACCESSIBILITY_MENU_TITLE,
-        true,
-        None,
-    );
-    // The offline model item's label states what clicking will do: a
-    // first download, or replacing the model already on disk. The qwen
-    // item mirrors it for the multilingual rung's HF snapshot.
-    let download_offline_model_item = MenuItem::with_id(
-        "download-offline-model",
-        offline_model_menu_label(app),
-        true,
-        None,
-    );
-    let download_qwen_model_item = MenuItem::with_id(
-        "download-qwen-model",
-        qwen_model_menu_label(app),
-        true,
-        None,
-    );
-    let more_menu = Submenu::new("More...", true);
-    for item in [
-        &add_vocabulary_item,
-        &add_vocabulary_alias_item,
-        &add_replacement_item,
-        &clear_history_item,
-        &health_check_item,
-        &show_onboarding_item,
-        &fix_accessibility_item,
-        &download_offline_model_item,
-        &download_qwen_model_item,
-    ] {
-        more_menu
-            .append(item)
-            .map_err(|error| AppError::MenuBar(error.to_string()))?;
+    style_menu.append(&style_automatic_item).or_menu_error()?;
+    let mut style_items = Vec::new();
+    for (profile, label) in STYLES {
+        let id = format!("style:{}", cleanup_profile_label(profile));
+        let item = CheckMenuItem::with_id(id, label, true, false, None);
+        style_menu.append(&item).or_menu_error()?;
+        style_items.push((profile, item));
     }
-    tray_menu
-        .append(&more_menu)
-        .map_err(|error| AppError::MenuBar(error.to_string()))?;
 
-    let status_item = MenuItem::with_id("status", "About Bolo", true, None);
-    tray_menu
-        .append(&status_item)
-        .map_err(|error| AppError::MenuBar(error.to_string()))?;
-
-    let update_item = MenuItem::with_id("check-for-updates", "Check for Updates", true, None);
-    tray_menu
-        .append(&show_dashboard_item)
-        .map_err(|error| AppError::MenuBar(error.to_string()))?;
-    tray_menu
-        .append(&update_item)
-        .map_err(|error| AppError::MenuBar(error.to_string()))?;
-
-    append_separator(&tray_menu)?;
-
-    let language_menu = Submenu::new("Dictation Language", true);
+    let language_menu = Submenu::new(MENU_LANGUAGE, true);
     let selected_language = app.stt_language()?;
     let mut language_items = Vec::new();
-    for (language, label) in [
-        ("en-IN", "English, India"),
-        ("en-US", "English, US"),
-        ("en-GB", "English, UK"),
-        ("auto", "Auto detect"),
-    ] {
+    for (language, label) in LANGUAGES {
         let item = CheckMenuItem::with_id(
             MenuId::new(format!("language:{language}")),
             label,
@@ -8807,11 +8992,8 @@ fn create_tray_ui(app: &App) -> Result<TrayUi, AppError> {
             .map_err(|error| AppError::MenuBar(error.to_string()))?;
         language_items.push((language.to_owned(), item));
     }
-    tray_menu
-        .append(&language_menu)
-        .map_err(|error| AppError::MenuBar(error.to_string()))?;
 
-    let microphone_menu = Submenu::new("Choose Microphone", true);
+    let microphone_menu = Submenu::new(MENU_MICROPHONE, true);
     let selected_microphone_id = app.selected_microphone_id()?;
     let selected_microphone_name = app.selected_microphone()?;
     let catalog = cached_microphone_snapshot();
@@ -8834,7 +9016,7 @@ fn create_tray_ui(app: &App) -> Result<TrayUi, AppError> {
             .is_none());
     let default_item = CheckMenuItem::with_id(
         MenuId::new("microphone:default"),
-        "System Default",
+        "System default",
         true,
         default_checked,
         None,
@@ -8847,7 +9029,7 @@ fn create_tray_ui(app: &App) -> Result<TrayUi, AppError> {
         // discovery the list is simply not known yet, so the menu says
         // so instead of claiming no devices exist.
         let pending_text = if catalog_pending {
-            "Looking for input devices..."
+            "Looking for input devices"
         } else {
             "No input devices found"
         };
@@ -8886,19 +9068,24 @@ fn create_tray_ui(app: &App) -> Result<TrayUi, AppError> {
         }
     }
     tray_menu
-        .append(&microphone_menu)
-        .map_err(|error| AppError::MenuBar(error.to_string()))?;
-
-    append_separator(&tray_menu)?;
-
-    let quit_item = MenuItem::with_id("quit", "Quit Bolo", true, None);
-    tray_menu
-        .append(&quit_item)
-        .map_err(|error| AppError::MenuBar(error.to_string()))?;
+        .append_items(&[
+            &title_item,
+            &copy_last_item,
+            &history_menu,
+            &menu_item(MENU_REWRITE),
+            &PredefinedMenuItem::separator(),
+            &style_menu,
+            &microphone_menu,
+            &language_menu,
+            &PredefinedMenuItem::separator(),
+            &menu_item(MENU_OPEN),
+            &menu_item(MENU_UPDATES),
+            &menu_item(MENU_QUIT),
+        ])
+        .or_menu_error()?;
 
     let tray_icon = TrayIconBuilder::new()
         .with_menu(Box::new(tray_menu))
-        .with_title("Bolo")
         .with_tooltip("Bolo")
         .with_icon(tray_icon_image()?)
         .with_icon_as_template(true)
@@ -8907,41 +9094,25 @@ fn create_tray_ui(app: &App) -> Result<TrayUi, AppError> {
 
     let mut ui = TrayUi {
         tray_icon,
+        title_item,
+        copy_last_item,
         microphone_menu,
         microphone_items,
         microphone_placeholder_item: microphone_placeholder,
         microphone_default_item: default_item,
         microphone_snapshot: MicrophoneMenuSnapshot::capture(app),
-        copy_last_item,
-        rewrite_selected_item,
-        bind_prompt_profile_item,
-        cleanup_status_item,
+        style_menu,
+        style_automatic_item,
+        style_items,
+        front_app: None,
         history_menu,
         history_items: Vec::new(),
-        clear_history_item,
         language_items,
-        health_check_item,
-        status_item,
-        update_item,
-        add_vocabulary_item,
-        add_vocabulary_alias_item,
-        add_replacement_item,
-        learned_words_item,
-        show_dashboard_item,
-        show_onboarding_item,
-        fix_accessibility_item,
-        download_offline_model_item,
-        download_qwen_model_item,
-        quit_item,
     };
     update_history_menu(app, &mut ui)?;
     Ok(ui)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "one dispatcher maps menu IDs to actions"
-)]
 fn handle_menu_event(
     app: &Arc<App>,
     tray_ui: &TrayUi,
@@ -8949,90 +9120,55 @@ fn handle_menu_event(
     control_flow: &mut ControlFlow,
 ) {
     let event_id = event.id().as_ref();
-    if event_id == tray_ui.quit_item.id().as_ref() {
+    if event_id == MENU_QUIT.0 {
         app.keep_audio_for_quit();
         quiet_audio::restore_before_exit();
         *control_flow = ControlFlow::Exit;
         return;
     }
-    if event_id == tray_ui.copy_last_item.id().as_ref() {
-        copy_history_item(app, 0, HistoryCopyMode::Cleaned);
+    if event_id == MENU_COPY_LAST.0 {
+        copy_history_item(app, 0);
         return;
     }
-    if event_id == tray_ui.rewrite_selected_item.id().as_ref() {
+    if event_id == MENU_REWRITE.0 {
         rewrite_selected_from_menu(Arc::clone(app));
         return;
     }
-    if event_id == tray_ui.bind_prompt_profile_item.id().as_ref() {
-        bind_prompt_profile_from_menu(app);
-        return;
-    }
-    if event_id == tray_ui.clear_history_item.id().as_ref() {
-        if let Err(error) = app.clear_transcript_history() {
-            warn!("history clear failed: {error}");
+    if event_id == MENU_CLEAR_HISTORY.0 {
+        match app.clear_transcript_history() {
+            Ok(()) => show_notification("Bolo", "Transcript history cleared."),
+            Err(error) => warn!("history clear failed: {error}"),
         }
         return;
     }
-    if event_id == tray_ui.health_check_item.id().as_ref() {
-        app.run_health_check();
-        return;
-    }
-    if event_id == tray_ui.status_item.id().as_ref() {
-        app.send_user_event(UserEvent::ShowStatus);
-        return;
-    }
-    if event_id == tray_ui.learned_words_item.id().as_ref() {
-        app.send_user_event(UserEvent::ShowLearned);
-        return;
-    }
-    if event_id == tray_ui.show_dashboard_item.id().as_ref() {
+    if event_id == MENU_OPEN.0 {
         app.send_user_event(UserEvent::ShowDashboard);
         return;
     }
-    if event_id == tray_ui.show_onboarding_item.id().as_ref() {
-        app.send_user_event(UserEvent::ShowOnboarding);
+    if event_id == MENU_UPDATES.0 {
+        check_for_updates(app);
         return;
     }
-    if event_id == tray_ui.fix_accessibility_item.id().as_ref() {
-        fix_accessibility_from_menu(app);
-        return;
-    }
-    if event_id == tray_ui.update_item.id().as_ref() {
-        check_for_updates_from_menu(app);
-        return;
-    }
-    if event_id == tray_ui.download_offline_model_item.id().as_ref() {
-        download_offline_model_from_menu(app);
-        return;
-    }
-    if event_id == tray_ui.download_qwen_model_item.id().as_ref() {
-        download_qwen_model_from_menu(app);
-        return;
-    }
-    if event_id == tray_ui.add_vocabulary_item.id().as_ref() {
-        add_vocabulary_from_menu(app);
-        return;
-    }
-    if event_id == tray_ui.add_vocabulary_alias_item.id().as_ref() {
-        add_vocabulary_alias_from_menu(app);
-        return;
-    }
-    if event_id == tray_ui.add_replacement_item.id().as_ref() {
-        add_replacement_from_menu();
+    if let Some(style) = event_id.strip_prefix("style:") {
+        if let Some(front) = tray_ui.front_app.as_ref() {
+            let saved = parse_cleanup_profile(style).map_or_else(
+                || app.unbind_app(&front.bundle_id, &front.name).map(|_| ()),
+                |profile| app.bind_app(&front.bundle_id, &front.name, profile),
+            );
+            if let Err(error) = saved {
+                warn!("style save failed: {error}");
+                show_notification("Bolo", "Could not save the style for this app.");
+            }
+        }
+        // Also after a failure: the click already moved the check mark.
+        app.send_user_event(UserEvent::SettingsChanged);
         return;
     }
     if let Some(index) = event_id
         .strip_prefix("transcript-history:")
         .and_then(|value| value.parse::<usize>().ok())
     {
-        copy_history_item(app, index, HistoryCopyMode::Cleaned);
-        return;
-    }
-    if let Some(index) = event_id
-        .strip_prefix("transcript-history-raw:")
-        .and_then(|value| value.parse::<usize>().ok())
-    {
-        copy_history_item(app, index, HistoryCopyMode::Raw);
+        copy_history_item(app, index);
         return;
     }
     if let Some((language, _)) = tray_ui
@@ -9042,11 +9178,8 @@ fn handle_menu_event(
     {
         if let Err(error) = app.set_stt_language(language) {
             error!("{error}");
-            return;
         }
-        for (candidate, item) in &tray_ui.language_items {
-            item.set_checked(candidate == language);
-        }
+        app.send_user_event(UserEvent::SettingsChanged);
         return;
     }
     if event_id == tray_ui.microphone_default_item.id().as_ref() {
@@ -9058,6 +9191,7 @@ fn handle_menu_event(
         for (_, item) in &tray_ui.microphone_items {
             item.set_checked(false);
         }
+        app.send_user_event(UserEvent::SettingsChanged);
         return;
     }
     if let Some((descriptor, _)) = tray_ui
@@ -9083,6 +9217,7 @@ fn handle_menu_event(
         for (candidate, item) in &tray_ui.microphone_items {
             item.set_checked(candidate == descriptor);
         }
+        app.send_user_event(UserEvent::SettingsChanged);
     }
 }
 
@@ -9144,7 +9279,7 @@ fn refresh_microphone_menu(app: &App, tray_ui: &mut TrayUi) {
     let labels = microphone_labels(&descriptors);
     if descriptors.is_empty() {
         let label = if snapshot.pending {
-            "Looking for input devices..."
+            "Looking for input devices"
         } else {
             "No input devices found"
         };
@@ -9196,68 +9331,177 @@ fn refresh_microphone_menu(app: &App, tray_ui: &mut TrayUi) {
     tray_ui.microphone_snapshot = snapshot;
 }
 
+/// Show the settings in use in the menu: the key, language, microphone and
+/// the style of the app in front.
+fn sync_settings_menus(app: &App, tray_ui: &mut TrayUi) {
+    tray_ui.title_item.set_text(menu_title(&app.hotkey()));
+    match app.stt_language() {
+        Ok(selected) => {
+            for (language, item) in &tray_ui.language_items {
+                item.set_checked(selected.eq_ignore_ascii_case(language));
+            }
+        }
+        Err(error) => warn!("language menu update failed: {error}"),
+    }
+    refresh_microphone_menu(app, tray_ui);
+    update_style_menu(app, tray_ui);
+}
+
+/// The style menu for the app in front: its label, whether it can be used,
+/// and the check mark, on Automatic until the user picks a style.
+fn update_style_menu(app: &App, tray_ui: &TrayUi) {
+    let (picked, in_use) = tray_ui
+        .front_app
+        .as_ref()
+        .map_or((None, None), |front| front_app_style(app, front));
+    tray_ui.style_menu.set_text(style_menu_title(in_use));
+    tray_ui.style_menu.set_enabled(in_use.is_some());
+    tray_ui
+        .style_automatic_item
+        .set_checked(in_use.is_some() && picked.is_none());
+    for (profile, item) in &tray_ui.style_items {
+        item.set_checked(picked == Some(*profile));
+    }
+}
+
+/// The style the user picked for an app, if any, and the one in use there.
+fn front_app_style(
+    app: &App,
+    front: &FrontApp,
+) -> (Option<CleanupProfile>, Option<CleanupProfile>) {
+    let context = app_context(&front.bundle_id, &front.name);
+    let bindings = app.prompt_bindings().clone();
+    (
+        prompt_binding_profile(&context, &bindings),
+        Some(cleanup_profile(Some(&context), &bindings)),
+    )
+}
+
+/// Whether the app in front is one of Bolo's own windows, which are helper
+/// processes: by process when that is known, else by who runs them.
+fn is_bolo_window(front: &FrontApp, own_pids: &[u32]) -> bool {
+    let own_process = front
+        .pid
+        .and_then(|pid| u32::try_from(pid).ok())
+        .is_some_and(|pid| own_pids.contains(&pid));
+    own_process
+        || front.bundle_id.eq_ignore_ascii_case(BOLO_BUNDLE_ID)
+        || (!own_pids.is_empty() && front.bundle_id.eq_ignore_ascii_case(PYTHON_BUNDLE_ID))
+}
+
+/// Bolo's own bundle id, as `scripts/build-dmg.sh` writes it.
+const BOLO_BUNDLE_ID: &str = "com.a692570.bolo";
+/// Bundle id of the interpreter that runs Bolo's windows.
+const PYTHON_BUNDLE_ID: &str = "org.python.python";
+
+/// One reader at a time looks up the app in front. A request that comes in
+/// while it is busy makes it look again, because its answer may name the app
+/// from before the user switched.
+#[derive(Default)]
+struct FrontAppReads {
+    asked: u64,
+    reading: bool,
+}
+
+impl FrontAppReads {
+    /// Ask for a read. True when the caller has to start the reader.
+    const fn ask(&mut self) -> bool {
+        self.asked += 1;
+        !std::mem::replace(&mut self.reading, true)
+    }
+
+    /// Whether an answer to request `asked` is current. If so the reader is
+    /// done, otherwise it has to look again.
+    const fn finish(&mut self, asked: u64) -> bool {
+        let current = self.asked == asked;
+        self.reading = !current;
+        current
+    }
+}
+
+static FRONT_APP_READS: Mutex<FrontAppReads> = Mutex::new(FrontAppReads {
+    asked: 0,
+    reading: false,
+});
+
+fn front_app_reads() -> MutexGuard<'static, FrontAppReads> {
+    FRONT_APP_READS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Read which app is in front, off the event loop: it asks another process.
+fn read_front_app(app: &Arc<App>) {
+    if !front_app_reads().ask() {
+        return;
+    }
+    let reader = Arc::clone(app);
+    let spawned = std::thread::Builder::new()
+        .name(String::from("bolo-front-app"))
+        .spawn(move || {
+            loop {
+                let asked = front_app_reads().asked;
+                let front_app = read_accessibility_context(&reader.config.root_dir)
+                    .and_then(|context| front_app_from(&context));
+                if front_app_reads().finish(asked) {
+                    reader.send_user_event(UserEvent::FrontApp {
+                        asked,
+                        app: front_app,
+                    });
+                    return;
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        warn!("front app read failed to start: {error}");
+        front_app_reads().reading = false;
+    }
+}
+
+/// The app a context names. Without a usable bundle id there is nothing to
+/// pick a style for.
+fn front_app_from(context: &AccessibilityContext) -> Option<FrontApp> {
+    let bundle_id = context.bundle_id.trim();
+    app_styles::is_bundle_id(bundle_id).then(|| FrontApp {
+        bundle_id: bundle_id.to_owned(),
+        name: context.app_name.trim().to_owned(),
+        pid: context.focused_pid,
+    })
+}
+
+/// Menu labels for the newest dictations.
+fn recent_menu_labels(history: &[TranscriptHistoryEntry]) -> Vec<String> {
+    history
+        .iter()
+        .take(RECENT_MENU_LIMIT)
+        .map(|entry| transcript_menu_preview(&entry.text))
+        .collect()
+}
+
+/// Rebuild the recent dictations above the separator and the clear item.
 fn update_history_menu(app: &App, tray_ui: &mut TrayUi) -> Result<(), AppError> {
     for item in tray_ui.history_items.drain(..) {
-        tray_ui
-            .history_menu
-            .remove(&item)
-            .map_err(|error| AppError::MenuBar(error.to_string()))?;
+        tray_ui.history_menu.remove(&item).or_menu_error()?;
     }
-    let history = app.history_entries()?;
-    tray_ui.copy_last_item.set_enabled(!history.is_empty());
-    if history.is_empty() {
-        let item = MenuItem::with_id(
-            "transcript-history:empty",
-            "No transcripts yet",
-            false,
-            None,
-        );
-        tray_ui
-            .history_menu
-            .append(&item)
-            .map_err(|error| AppError::MenuBar(error.to_string()))?;
-        tray_ui.history_items.push(item);
-        return Ok(());
+    let mut items: Vec<MenuItem> = recent_menu_labels(&app.history_entries()?)
+        .into_iter()
+        .enumerate()
+        .map(|(index, label)| {
+            MenuItem::with_id(format!("transcript-history:{index}"), label, true, None)
+        })
+        .collect();
+    tray_ui.copy_last_item.set_enabled(!items.is_empty());
+    if items.is_empty() {
+        items.push(MenuItem::new("No dictations yet", false, None));
     }
-    for (index, entry) in history.iter().enumerate() {
-        let label = format!(
-            "Copy {}: {}",
-            index + 1,
-            transcript_menu_preview(&entry.text)
-        );
-        let item = MenuItem::with_id(format!("transcript-history:{index}"), label, true, None);
-        tray_ui
-            .history_menu
-            .append(&item)
-            .map_err(|error| AppError::MenuBar(error.to_string()))?;
+    for (index, item) in items.into_iter().enumerate() {
+        tray_ui.history_menu.insert(&item, index).or_menu_error()?;
         tray_ui.history_items.push(item);
-        if entry.raw != entry.text {
-            let raw_label = format!(
-                "Copy Raw {}: {}",
-                index + 1,
-                transcript_menu_preview(&entry.raw)
-            );
-            let raw_item = MenuItem::with_id(
-                format!("transcript-history-raw:{index}"),
-                raw_label,
-                true,
-                None,
-            );
-            tray_ui
-                .history_menu
-                .append(&raw_item)
-                .map_err(|error| AppError::MenuBar(error.to_string()))?;
-            tray_ui.history_items.push(raw_item);
-        }
     }
     Ok(())
 }
 
-fn update_cleanup_status_item(app: &App, tray_ui: &TrayUi) {
-    tray_ui.cleanup_status_item.set_text(app.cleanup_status());
-}
-
-fn copy_history_item(app: &App, index: usize, mode: HistoryCopyMode) {
+fn copy_history_item(app: &App, index: usize) {
     let history = match app.history_entries() {
         Ok(history) => history,
         Err(error) => {
@@ -9268,15 +9512,11 @@ fn copy_history_item(app: &App, index: usize, mode: HistoryCopyMode) {
     let Some(entry) = history.get(index) else {
         return;
     };
-    let text = match mode {
-        HistoryCopyMode::Cleaned => &entry.text,
-        HistoryCopyMode::Raw => &entry.raw,
-    };
-    if let Err(error) = copy_to_clipboard(text) {
+    if let Err(error) = copy_to_clipboard(&entry.text) {
         warn!("transcript history copy failed: {error}");
         return;
     }
-    info!("copied transcript history item {index} as {mode:?}");
+    info!("copied transcript history item {index}");
 }
 
 fn rewrite_selected_from_menu(app: Arc<App>) {
@@ -9299,7 +9539,7 @@ fn rewrite_selected_from_menu(app: Arc<App>) {
     }
 }
 
-fn check_for_updates_from_menu(app: &Arc<App>) {
+fn check_for_updates(app: &Arc<App>) {
     if bundle_mode() {
         // The bundle has no git checkout; the GitHub releases check is the
         // only update signal, surfaced the same way the startup check does.
@@ -9307,20 +9547,37 @@ fn check_for_updates_from_menu(app: &Arc<App>) {
         let app = Arc::clone(app);
         let join_handle = std::thread::Builder::new()
             .name(String::from("bolo-release-check"))
-            .spawn(move || match fetch_latest_release() {
-                Some(notice) => {
-                    if let Ok(mut guard) = app.latest_release.lock() {
-                        *guard = Some(notice.clone());
+            .spawn(move || {
+                let notice = match fetch_latest_release() {
+                    Ok(Some(notice)) => notice,
+                    Ok(None) => {
+                        app.send_dashboard_notice("settings", true, "Bolo is up to date.");
+                        show_notification("Bolo Update", "Bolo is up to date.");
+                        return;
                     }
-                    show_notification(
-                        "Bolo update available",
-                        &format!(
-                            "Download Bolo v{} from {} and replace Bolo in Applications.",
-                            notice.version, notice.url
-                        ),
-                    );
+                    Err(reason) => {
+                        warn!("release check failed: {reason}");
+                        let message = "Bolo could not check for updates. Try again later.";
+                        app.send_dashboard_notice("settings", false, message);
+                        show_notification("Bolo Update", message);
+                        return;
+                    }
+                };
+                if let Ok(mut guard) = app.latest_release.lock() {
+                    *guard = Some(notice.clone());
                 }
-                None => show_notification("Bolo Update", "Bolo is up to date."),
+                app.send_dashboard_notice(
+                    "settings",
+                    true,
+                    &format!("Bolo {} is available.", notice.version),
+                );
+                show_notification(
+                    "Bolo update available",
+                    &format!(
+                        "Download Bolo v{} from {} and replace Bolo in Applications.",
+                        notice.version, notice.url
+                    ),
+                );
             });
         if let Err(error) = join_handle {
             warn!("failed to start the update check thread: {error}");
@@ -9344,18 +9601,19 @@ fn check_for_updates_from_menu(app: &Arc<App>) {
             }
             Ok(UpdateOutcome::Current) => {
                 info!("Bolo update check: already current");
+                updater_app.send_dashboard_notice("settings", true, "Bolo is up to date.");
                 show_notification("Bolo Update", "Bolo is already up to date.");
             }
             Ok(UpdateOutcome::Skipped(reason)) => {
                 warn!("Bolo update skipped: {reason}");
+                updater_app.send_dashboard_notice("settings", false, &reason);
                 show_notification("Bolo Update Skipped", &reason);
             }
             Err(error) => {
                 warn!("Bolo update failed: {error}");
-                show_notification(
-                    "Bolo Update Failed",
-                    &short_menu_message(&error.to_string()),
-                );
+                let reason = short_menu_message(&error.to_string());
+                updater_app.send_dashboard_notice("settings", false, &reason);
+                show_notification("Bolo Update Failed", &reason);
             }
         });
     if let Err(error) = join_handle {
@@ -9363,36 +9621,18 @@ fn check_for_updates_from_menu(app: &Arc<App>) {
     }
 }
 
-/// Menu label for the offline model item: the first download differs from
-/// replacing the model already on disk, and the tray library rebuilds
-/// this text whenever the download state changes.
-fn offline_model_menu_label(app: &App) -> String {
-    offline_model_menu_label_for(matches!(app.local_model_status(), LocalModelStatus::Ready))
-}
-
-/// Testable core of [`offline_model_menu_label`].
-fn offline_model_menu_label_for(model_present: bool) -> String {
-    if model_present {
-        String::from("Re-download Offline Model...")
-    } else {
-        String::from("Download Offline Model...")
-    }
-}
-
-/// Start (or acknowledge) the offline model download from the tray menu.
-/// A second click while a download is running logs and does nothing; a
-/// click with the model already present logs that instead of
-/// re-downloading. The transfer itself runs on a background thread with
-/// decile progress in the standard log, and on completion the menu label
-/// refreshes through the event loop so the item never goes stale.
-fn download_offline_model_from_menu(app: &Arc<App>) {
+/// Start the English offline model download. Returns what to tell the user:
+/// `Ok` when it started, `Err` when there is nothing to do or it could not
+/// start. The transfer runs on a background thread with decile progress in
+/// the log, and the window hears how it ended.
+fn download_offline_model(app: &Arc<App>) -> Result<&'static str, &'static str> {
     {
         let Ok(mut downloading) = app.local_whisper.downloading.lock() else {
-            return;
+            return Err(DOWNLOAD_NOT_STARTED);
         };
         if *downloading {
             info!("[stt] offline model download already in progress; click ignored");
-            return;
+            return Err(DOWNLOAD_RUNNING);
         }
         *downloading = true;
     }
@@ -9405,7 +9645,7 @@ fn download_offline_model_from_menu(app: &Arc<App>) {
                 "[stt] offline model already present at {}; nothing to do",
                 models_dir.join(&app.config.local_model_file).display()
             );
-            return;
+            return Err(DOWNLOAD_PRESENT);
         }
         LocalModelStatus::Missing | LocalModelStatus::Invalid(_) => {
             info!(
@@ -9444,26 +9684,40 @@ fn download_offline_model_from_menu(app: &Arc<App>) {
                         *cached = None;
                     }
                     reset_download_flag(&download_app);
-                    show_notification(
-                        "Bolo Offline Model",
-                        "Offline transcription model downloaded. BOLO_LOCAL_STT can use it.",
-                    );
+                    finish_model_download(&download_app, Ok("The English offline model is ready."));
                 }
                 Err(error) => {
                     warn!("[stt] offline model download failed: {error}");
                     reset_download_flag(&download_app);
-                    show_notification(
-                        "Bolo Offline Model Failed",
-                        &short_menu_message(&error.to_string()),
-                    );
+                    finish_model_download(&download_app, Err(&error.to_string()));
                 }
             }
-            download_app.send_user_event(UserEvent::OfflineModelChanged);
         });
     if let Err(error) = join_handle {
         warn!("failed to start model download thread: {error}");
         reset_download_flag(&spawn_failed_app);
+        return Err(DOWNLOAD_NOT_STARTED);
     }
+    Ok(DOWNLOAD_STARTED)
+}
+
+const DOWNLOAD_STARTED: &str = "Downloading. Bolo tells you when it is ready.";
+const DOWNLOAD_RUNNING: &str = "This model is already downloading.";
+const DOWNLOAD_PRESENT: &str = "This model is already on this Mac.";
+const DOWNLOAD_NOT_STARTED: &str = "The download could not start. Try again.";
+
+/// Report a finished model download in the window and as a notification.
+fn finish_model_download(app: &App, outcome: Result<&str, &str>) {
+    let (ok, title, message) = match outcome {
+        Ok(message) => (true, "Bolo Offline Model", message.to_owned()),
+        Err(reason) => (
+            false,
+            "Bolo Offline Model Failed",
+            format!("The download failed. {}", short_menu_message(reason)),
+        ),
+    };
+    app.send_dashboard_notice("settings", ok, &message);
+    show_notification(title, &message);
 }
 
 /// Clear the download-in-progress flag on every exit path of the
@@ -9474,59 +9728,11 @@ fn reset_download_flag(app: &Arc<App>) {
     }
 }
 
-/// Refresh the offline model item's text from the on-disk state, called
-/// when a download completes and at menu construction.
-fn update_offline_model_item(app: &App, tray_ui: &TrayUi) {
-    tray_ui
-        .download_offline_model_item
-        .set_text(offline_model_menu_label(app));
-}
-
-/// On-disk state of the qwen weights snapshot, for the tray item's
-/// label. `Downloading` reflects the menu-triggered transfer in
-/// flight; the sidecar's own first-use download still shows whatever
-/// the cache reports while it loads.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum QwenModelMenuState {
-    /// The HF snapshot resolves from the cache.
-    Ready,
-    /// No usable snapshot in the cache.
-    Missing,
-    /// A menu-triggered `snapshot_download` is running right now.
-    Downloading,
-}
-
-/// Menu label for the qwen model item: presence states the download,
-/// the in-flight transfer freezes the label so the state is readable,
-/// and ready keeps the re-download affordance the whisper item has.
-fn qwen_model_menu_label(app: &App) -> String {
-    let downloading = QWEN_MODEL_DOWNLOADING.load(std::sync::atomic::Ordering::SeqCst);
-    qwen_model_menu_label_for(if downloading {
-        QwenModelMenuState::Downloading
-    } else if qwen_sidecar::model_present(&app.config.qwen_model_id) {
-        QwenModelMenuState::Ready
-    } else {
-        QwenModelMenuState::Missing
-    })
-}
-
-/// Testable core of [`qwen_model_menu_label`].
-fn qwen_model_menu_label_for(state: QwenModelMenuState) -> String {
-    match state {
-        QwenModelMenuState::Ready => String::from("Re-download Qwen ASR Model..."),
-        QwenModelMenuState::Missing => String::from("Download Qwen ASR Model..."),
-        QwenModelMenuState::Downloading => String::from("Qwen ASR Model: Downloading..."),
-    }
-}
-
-/// Start (or decline) the qwen weights download from the tray menu.
-/// Mirrors [`download_offline_model_from_menu`]: a second click while a
-/// download runs logs and does nothing; a click with the snapshot
-/// already cached logs that instead of re-downloading. The transfer is
-/// the sidecar venv's own `huggingface_hub` `snapshot_download` (the same
-/// code path the sidecar takes on first use), run on a background
-/// thread because ~1.2 GB does not fit an event-loop click.
-fn download_qwen_model_from_menu(app: &Arc<App>) {
+/// Start the multilingual (Qwen) model download, with the same answers as
+/// [`download_offline_model`]. The transfer is the sidecar venv's own
+/// `huggingface_hub` `snapshot_download`, the same code path the sidecar
+/// takes on first use.
+fn download_qwen_model(app: &Arc<App>) -> Result<&'static str, &'static str> {
     use std::sync::atomic::Ordering;
 
     if QWEN_MODEL_DOWNLOADING
@@ -9534,7 +9740,7 @@ fn download_qwen_model_from_menu(app: &Arc<App>) {
         .is_err()
     {
         info!("[stt] qwen model download already in progress; click ignored");
-        return;
+        return Err(DOWNLOAD_RUNNING);
     }
     let Some(python) = qwen_sidecar::qwen_python_executable() else {
         QWEN_MODEL_DOWNLOADING.store(false, Ordering::SeqCst);
@@ -9544,11 +9750,7 @@ fn download_qwen_model_from_menu(app: &Arc<App>) {
                 "hint": "run ./ensure-python-env.sh --qwen to install ~/.bolo/qwen-venv",
             })
         );
-        show_notification(
-            "Bolo Qwen ASR Unavailable",
-            "Install the qwen environment first: ./ensure-python-env.sh --qwen",
-        );
-        return;
+        return Err("Install the multilingual engine first: ./ensure-python-env.sh --qwen");
     };
     if qwen_sidecar::model_present(&app.config.qwen_model_id) {
         QWEN_MODEL_DOWNLOADING.store(false, Ordering::SeqCst);
@@ -9556,7 +9758,7 @@ fn download_qwen_model_from_menu(app: &Arc<App>) {
             "[stt] qwen model already cached ({}); nothing to do",
             app.config.qwen_model_id
         );
-        return;
+        return Err(DOWNLOAD_PRESENT);
     }
     let model_id = app.config.qwen_model_id.clone();
     info!(
@@ -9575,6 +9777,7 @@ fn download_qwen_model_from_menu(app: &Arc<App>) {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .output();
+            QWEN_MODEL_DOWNLOADING.store(false, Ordering::SeqCst);
             match outcome {
                 Ok(output) if output.status.success() => {
                     // The child prints the resolved snapshot path.
@@ -9586,9 +9789,9 @@ fn download_qwen_model_from_menu(app: &Arc<App>) {
                             "path": text.trim(),
                         })
                     );
-                    show_notification(
-                        "Bolo Qwen ASR Model",
-                        "Offline Hindi and English transcription model downloaded.",
+                    finish_model_download(
+                        &download_app,
+                        Ok("The multilingual offline model is ready."),
                     );
                 }
                 Ok(output) => {
@@ -9600,35 +9803,60 @@ fn download_qwen_model_from_menu(app: &Arc<App>) {
                             "stderr": short_menu_message(&text),
                         })
                     );
-                    show_notification(
-                        "Bolo Qwen ASR Model Failed",
-                        &short_menu_message(&text),
-                    );
+                    finish_model_download(&download_app, Err(&text));
                 }
                 Err(error) => {
                     warn!("[stt] qwen model download failed to run: {error}");
-                    show_notification(
-                        "Bolo Qwen ASR Model Failed",
-                        &short_menu_message(&error.to_string()),
-                    );
+                    finish_model_download(&download_app, Err(&error.to_string()));
                 }
             }
-            QWEN_MODEL_DOWNLOADING.store(false, Ordering::SeqCst);
-            download_app.send_user_event(UserEvent::OfflineModelChanged);
         });
     if let Err(error) = join_handle {
         warn!("failed to start qwen model download thread: {error}");
         QWEN_MODEL_DOWNLOADING.store(false, Ordering::SeqCst);
+        return Err(DOWNLOAD_NOT_STARTED);
     }
+    Ok(DOWNLOAD_STARTED)
 }
 
-/// Refresh the qwen model item's text from the on-disk state, called
-/// alongside [`update_offline_model_item`] when an offline-model event
-/// lands and at menu construction.
-fn update_qwen_model_item(app: &App, tray_ui: &TrayUi) {
-    tray_ui
-        .download_qwen_model_item
-        .set_text(qwen_model_menu_label(app));
+/// The two offline models as the window lists them. The size is known only
+/// for a pinned English model.
+fn offline_models(app: &App) -> [OfflineModelRow; 2] {
+    let state = |downloading: bool, present: bool| match (downloading, present) {
+        (true, _) => "downloading",
+        (false, true) => "ready",
+        (false, false) => "missing",
+    };
+    let english_downloading = app
+        .local_whisper
+        .downloading
+        .lock()
+        .is_ok_and(|downloading| *downloading);
+    [
+        OfflineModelRow {
+            id: "english",
+            state: state(
+                english_downloading,
+                app.local_model_status() == LocalModelStatus::Ready,
+            ),
+            size: local_whisper::offline_model_spec(&app.config.local_model_file)
+                .expected_size
+                .map(megabytes),
+        },
+        OfflineModelRow {
+            id: "multilingual",
+            state: state(
+                QWEN_MODEL_DOWNLOADING.load(std::sync::atomic::Ordering::SeqCst),
+                qwen_sidecar::model_present(&app.config.qwen_model_id),
+            ),
+            size: None,
+        },
+    ]
+}
+
+/// A download size the way macOS counts it: "488 MB".
+fn megabytes(bytes: u64) -> String {
+    format!("{} MB", bytes.saturating_add(500_000) / 1_000_000)
 }
 
 fn run_bolo_update(root_dir: &Path) -> Result<UpdateOutcome, AppError> {
@@ -9688,113 +9916,6 @@ fn short_menu_message(message: &str) -> String {
         String::from("Unknown error.")
     } else {
         short
-    }
-}
-
-fn add_vocabulary_from_menu(app: &App) {
-    let term = match prompt_for_text(
-        "Add Vocabulary Term",
-        "Enter a name, acronym, product, or phrase Bolo should preserve.",
-    ) {
-        Ok(Some(term)) => term,
-        Ok(None) => return,
-        Err(error) => {
-            warn!("vocabulary prompt failed: {error}");
-            return;
-        }
-    };
-    match app.add_vocabulary_term(&term) {
-        Ok(true) => {
-            info!("added vocabulary term");
-            show_notification("Bolo", "Vocabulary term added.");
-        }
-        Ok(false) => show_notification("Bolo", "That vocabulary term is already saved."),
-        Err(error) => warn!("vocabulary term save failed: {error}"),
-    }
-}
-
-fn add_vocabulary_alias_from_menu(app: &App) {
-    let term = match prompt_for_text(
-        "Add Vocabulary Alias",
-        "Enter the correct word or phrase, for example Claude.",
-    ) {
-        Ok(Some(value)) => value,
-        Ok(None) => return,
-        Err(error) => {
-            warn!("vocabulary alias prompt failed: {error}");
-            return;
-        }
-    };
-    let alias = match prompt_for_text(
-        "Add Vocabulary Alias",
-        "Enter what Bolo often hears instead, for example cloud.",
-    ) {
-        Ok(Some(value)) => value,
-        Ok(None) => return,
-        Err(error) => {
-            warn!("vocabulary alias prompt failed: {error}");
-            return;
-        }
-    };
-    match app.add_vocabulary_alias(&term, &alias) {
-        Ok(true) => show_notification("Bolo", "Vocabulary alias added."),
-        Ok(false) => show_notification("Bolo", "That vocabulary alias is already saved."),
-        Err(error) => warn!("vocabulary alias save failed: {error}"),
-    }
-}
-
-fn add_replacement_from_menu() {
-    let spoken = match prompt_for_text(
-        "Add Correction Rule",
-        "Enter the words Bolo hears, for example cloud doc.",
-    ) {
-        Ok(Some(value)) => value,
-        Ok(None) => return,
-        Err(error) => {
-            warn!("replacement prompt failed: {error}");
-            return;
-        }
-    };
-    let replacement = match prompt_for_text(
-        "Add Correction Rule",
-        "Enter what Bolo should paste instead.",
-    ) {
-        Ok(Some(value)) => value,
-        Ok(None) => return,
-        Err(error) => {
-            warn!("replacement prompt failed: {error}");
-            return;
-        }
-    };
-    match add_text_replacement(&spoken, &replacement) {
-        Ok(true) => show_notification("Bolo", "Correction rule added."),
-        Ok(false) => show_notification("Bolo", "Correction rule was empty."),
-        Err(error) => warn!("replacement save failed: {error}"),
-    }
-}
-
-fn bind_prompt_profile_from_menu(app: &Arc<App>) {
-    let Some(context) = read_accessibility_context(&app.config.root_dir) else {
-        show_notification("Bolo", "Could not identify the current app.");
-        return;
-    };
-    let profile_text = match prompt_for_text(
-        "Set Cleanup Style",
-        "Enter default, email, chat, or notes for the current app.",
-    ) {
-        Ok(Some(value)) => value,
-        Ok(None) => return,
-        Err(error) => {
-            warn!("prompt profile prompt failed: {error}");
-            return;
-        }
-    };
-    let Some(profile) = parse_cleanup_profile(&profile_text) else {
-        show_notification("Bolo", "Use default, email, chat, or notes.");
-        return;
-    };
-    if let Err(error) = app.bind_current_app_prompt_profile(profile, &context) {
-        warn!("prompt profile save failed: {error}");
     }
 }
 
@@ -9888,12 +10009,18 @@ impl NativeOverlay {
         self.stdin.flush()?;
         Ok(())
     }
+
+    fn send_level(&mut self, level: f32) -> Result<(), AppError> {
+        writeln!(self.stdin, "{}", mic_level::level_line(level))?;
+        self.stdin.flush()?;
+        Ok(())
+    }
 }
 
-// ==== First-run onboarding and status window ====
+// ==== First-run onboarding and the Bolo window ====
 //
 // The runtime owns no windowing of its own: like the recording overlay, the
-// onboarding and status windows are Python AppKit helper processes spawned
+// onboarding and Bolo windows are Python AppKit helper processes spawned
 // by the Rust runtime, fed one JSON payload line on stdin plus optional
 // update lines (app_window.py). Onboarding completion is persisted by the
 // helper itself, mirroring how onboarding.py writes the hotkey choice.
@@ -9938,8 +10065,7 @@ fn onboarding_status_at(path: &Path) -> OnboardingStatus {
     }
 }
 
-/// Resolved streaming mode label, shared by the health notification and the
-/// status window.
+/// Resolved streaming mode label for the health check.
 fn streaming_status_label(config: &Config) -> String {
     if config.local_stt == LocalSttMode::On {
         return String::from("On-device only");
@@ -9955,74 +10081,15 @@ fn streaming_status_label(config: &Config) -> String {
     )
 }
 
-/// Tappable row action: `kind` drives the window behavior (`open_settings`
-/// opens the macOS Accessibility pane, `restart` relaunches the runtime)
-/// and `title` is the button label.
-#[derive(Debug, Serialize)]
-struct RowAction {
-    kind: String,
-    title: String,
-}
-
-/// One rendered line pair in the onboarding and status windows.
-#[derive(Debug, Serialize)]
-struct WindowRow {
-    label: String,
-    detail: String,
-    /// `ok`, `warn`, or `pending`; the helper maps it to a dot color.
-    state: String,
-    /// Optional tappable button rendered inside the row. Absent rows
-    /// render exactly as before, so older helpers ignore it safely.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    action: Option<RowAction>,
-}
-
-impl WindowRow {
-    fn new(label: &str, detail: String, state: &str) -> Self {
-        Self {
-            label: String::from(label),
-            detail,
-            state: String::from(state),
-            action: None,
-        }
-    }
-}
-
 /// Payload for one `app_window.py` helper process.
 #[derive(Debug, Serialize)]
 struct AppWindowPayload {
     mode: String,
     title: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    welcome: String,
-    /// Brand row wordmark (for example "BOLO"); absent rows render without
-    /// the brand row, which keeps older helpers compatible.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    brand: Option<String>,
-    rows: Vec<WindowRow>,
-    button: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    try_it_index: Option<usize>,
-    /// Emphasized try-it instruction line, sent only when every earlier row
-    /// is already green so the try-it step is the one thing left to do.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    try_it_hero: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    key_entry: Option<KeyEntrySpec>,
     write_marker: bool,
-    /// Progressive-wizard facts; present only for mode "onboarding", whose
-    /// helper walks welcome > key > microphone > Accessibility > practice >
-    /// ready screens from these facts.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    wizard: Option<WizardSpec>,
-    /// Learning-window spec; present only for mode "learning", which renders
-    /// its rows from the pairs instead of the generic `rows` list.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    learning: Option<LearningWindowSpec>,
-    /// Prompts-editor spec; present only for mode "prompts", which renders
-    /// the four cleanup profiles with their editable effective prompts.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    prompts: Option<PromptsWindowSpec>,
+    /// The helper walks key > microphone > Accessibility > practice > ready
+    /// screens from these facts.
+    wizard: WizardSpec,
 }
 
 /// Facts the runtime reports for the onboarding wizard: whether the
@@ -10033,7 +10100,9 @@ struct AppWindowPayload {
 struct WizardSpec {
     key_missing: bool,
     accessibility_state: String,
-    microphones: usize,
+    /// `None` until the first look for input devices has finished, so the
+    /// window never says there is no microphone before that is known.
+    microphones: Option<usize>,
     hotkey: String,
     /// Whether the wizard may take keyboard focus when it shows. A
     /// launch-time auto-open the user did not start (login item, restart
@@ -10044,94 +10113,65 @@ struct WizardSpec {
     activate: bool,
 }
 
-/// Placement of the API-key entry field inside legacy onboarding payloads.
-/// The wizard renderer owns the provider picker and reveals its own field
-/// per provider, so live payloads leave this None; the struct stays the
-/// wire shape for the generic rows renderer the preview scripts use.
-#[derive(Debug, Serialize)]
-struct KeyEntrySpec {
-    index: usize,
-    placeholder: String,
-}
-
-/// One learned pair listed in the learning window; `misheard` is the exact
-/// key in the corrections file so the window can delete it.
+/// One learned pair; `misheard` is the exact key in the corrections file so
+/// the window can delete it.
 #[derive(Debug, Serialize)]
 struct LearnedPairRow {
     misheard: String,
     corrected: String,
     active: bool,
+    count: u64,
 }
 
-/// Learning-window spec: the file the window edits (deletions rewrite it),
-/// its copy lines, a plain error line when it is unreadable, and the pairs
-/// themselves, most recent first.
+/// Learned corrections for the window: the file it edits, how many times an
+/// edit must repeat before it is used, a plain error line when the file is
+/// unreadable, and the pairs, most recent first.
 #[derive(Debug, Serialize)]
-struct LearningWindowSpec {
+struct LearningSpec {
     file: String,
     confirmations: u64,
-    hint_welcome: String,
-    empty_welcome: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     pairs: Vec<LearnedPairRow>,
 }
 
-/// One profile in the prompts editor: its wire key, display label, the
-/// built-in prompt text, and the user's saved override when one exists.
+/// One cleanup style: its wire key, label, the built-in prompt text, the
+/// user's saved override when one exists, and the apps that use it.
 #[derive(Debug, Serialize)]
-struct PromptEditorProfile {
-    key: String,
-    label: String,
-    builtin: String,
+struct StyleSpec {
+    key: &'static str,
+    label: &'static str,
+    builtin: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     r#override: Option<String>,
+    apps: Vec<StyleApp>,
 }
 
-/// Prompts-editor spec: the file the window edits, the per-profile cap the
-/// editor enforces at save time, the copy lines, a plain error line when the
-/// file is unreadable, and the four profiles in the editor's fixed order.
+/// Cleanup styles for the window: the file it edits, the length limit it
+/// enforces when saving, a plain error line when the file is unreadable, and
+/// the four styles in their fixed order.
 #[derive(Debug, Serialize)]
-struct PromptsWindowSpec {
+struct PromptsSpec {
     file: String,
     cap: usize,
-    note: String,
-    reset_line: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
-    profiles: Vec<PromptEditorProfile>,
+    profiles: Vec<StyleSpec>,
 }
 
-/// Footer note the prompts editor shows under its actions: both cleanup
-/// routes read the override at call time, so an edit never needs a restart.
-const PROMPTS_WINDOW_NOTE: &str = "Changes apply from your next dictation.";
+/// One offline model row. `size` is present only when it is known.
+#[derive(Debug, Serialize)]
+struct OfflineModelRow {
+    id: &'static str,
+    state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size: Option<String>,
+}
 
-/// Reset-button label carried in the spec so the copy lives with the rest of
-/// the window's lines.
-const PROMPTS_WINDOW_RESET_LINE: &str = "Reset to built-in";
+/// Plain line for a cleanup-prompts file that exists but cannot be read.
+const PROMPTS_UNREADABLE_LINE: &str = "Could not read the cleanup-prompts file.";
 
-/// Plain line the prompts editor shows when the overrides file exists but
-/// cannot be read or parsed.
-const PROMPTS_WINDOW_UNREADABLE_LINE: &str = "Could not read the cleanup-prompts file.";
-
-/// The editor's fixed profile order and their display labels.
-const PROMPT_EDITOR_PROFILES: [(CleanupProfile, &str); 4] = [
-    (CleanupProfile::Default, "Default"),
-    (CleanupProfile::Email, "Email"),
-    (CleanupProfile::Chat, "Chat"),
-    (CleanupProfile::Notes, "Notes"),
-];
-
-/// Welcome line shown at the top of the learning window when pairs exist.
-const LEARNING_HINT_WELCOME: &str = "Approve a suggestion or make the same edit twice.";
-
-/// Empty state for the learning window, also used when the file does not
-/// exist yet.
-const LEARNING_EMPTY_WELCOME: &str =
-    "Bolo learns corrections when you edit them after dictation. Nothing learned yet.";
-
-/// Plain line appended to the learning window when the file exists but
-/// cannot be read or parsed.
+/// Plain line for a learned-words file that exists but cannot be read.
 const LEARNING_UNREADABLE_LINE: &str = "Could not read the learned-words file.";
 
 /// Whether Bolo is running as the distributed `Bolo.app` bundle. The
@@ -10148,21 +10188,20 @@ fn bundle_mode() -> bool {
 /// itself; from source it names the exact interpreter to trust.
 /// `auto_recover` says the trust watcher is running, so the grant is picked
 /// up live; only when it is not does the text keep the restart step, and
-/// it says why. Bundle mode also names the menu's Fix Accessibility
-/// Permission action for the entry that shows as on but does nothing.
+/// it says why. Bundle mode also points to Settings in the Bolo window for
+/// the entry that shows as on but does nothing.
 fn accessibility_fix_detail(bundle: bool, python: &str, auto_recover: bool) -> String {
-    let fix_action = FIX_ACCESSIBILITY_MENU_TITLE.trim_end_matches('.');
     match (bundle, auto_recover) {
-        (true, true) => format!(
+        (true, true) => String::from(
             "Turn on Bolo in System Settings > Privacy & Security > Accessibility. \
-             Bolo starts pasting by itself. Already on? Choose More > {fix_action} \
-             in the Bolo menu."
+             Bolo starts pasting by itself. Already on? Open Bolo, go to Settings \
+             and allow Accessibility there.",
         ),
-        (true, false) => format!(
+        (true, false) => String::from(
             "Turn on Bolo in System Settings > Privacy & Security > Accessibility \
-             (already on? Choose More > {fix_action} in the Bolo menu), then quit \
-             Bolo from its menu bar and open Bolo again. Bolo could not start its \
-             permission check, so it needs the restart to see the change."
+             (already on? Open Bolo, go to Settings and allow Accessibility there), \
+             then quit Bolo from its menu bar and open Bolo again. Bolo could not \
+             start its permission check, so it needs the restart to see the change.",
         ),
         (false, true) => format!(
             "Add this Python interpreter in System Settings > Privacy & Security > \
@@ -10183,34 +10222,8 @@ fn onboarding_try_it_done_detail() -> String {
     String::from("First dictation captured. You're set.")
 }
 
-/// Rows for the status window: version, resolved provider and streaming
-/// mode, the log path, and an optional newer-release row.
-fn status_rows(
-    version: &str,
-    streaming: &str,
-    log_path: &str,
-    update: Option<&UpdateNotice>,
-) -> Vec<WindowRow> {
-    let mut rows = vec![
-        WindowRow::new("Version", String::from(version), "ok"),
-        WindowRow::new("Speech to text", String::from(streaming), "ok"),
-        WindowRow::new("Log", String::from(log_path), "ok"),
-    ];
-    if let Some(notice) = update {
-        rows.push(WindowRow::new(
-            "Update",
-            format!(
-                "Update available: v{}. Download at {}",
-                notice.version, notice.url
-            ),
-            "warn",
-        ));
-    }
-    rows
-}
-
 /// A newer GitHub release discovered by the startup check.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 struct UpdateNotice {
     version: String,
     url: String,
@@ -10267,44 +10280,124 @@ fn parse_latest_release(payload: &serde_json::Value) -> Option<UpdateNotice> {
 }
 
 /// Ask GitHub for the latest published release and keep it only when it is
-/// newer than the running build. Network failures are logged and dropped;
-/// the caller never treats the check as fatal.
-fn fetch_latest_release() -> Option<UpdateNotice> {
-    let client = Client::builder()
+/// newer than the running build. An error means the answer is not known, so
+/// a caller must not report it as up to date.
+fn fetch_latest_release() -> Result<Option<UpdateNotice>, String> {
+    let response = Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
-        .ok()?;
-    let request = client
-        .get(RELEASES_LATEST_URL)
-        .header("User-Agent", format!("bolo/{}", env!("CARGO_PKG_VERSION")))
-        .header("Accept", "application/vnd.github+json")
-        .build()
-        .ok()?;
-    let response = client.execute(request).ok()?;
-    let status = response.status();
-    if !status.is_success() {
-        warn!("release check returned status {status}; skipping");
-        return None;
+        .and_then(|client| {
+            client
+                .get(RELEASES_LATEST_URL)
+                .header("User-Agent", format!("bolo/{}", env!("CARGO_PKG_VERSION")))
+                .header("Accept", "application/vnd.github+json")
+                .send()
+        })
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .map_err(|error| error.to_string())?;
+    let payload: serde_json::Value = response.json().map_err(|error| error.to_string())?;
+    let found = parse_latest_release(&payload)
+        .ok_or_else(|| String::from("the release has no comparable version"))?;
+    if version_is_newer(env!("CARGO_PKG_VERSION"), &found.version) {
+        info!(
+            "newer release available: v{} at {}",
+            found.version, found.url
+        );
+        return Ok(Some(found));
     }
-    let payload: serde_json::Value = response.json().ok()?;
-    let notice = parse_latest_release(&payload);
-    match &notice {
-        Some(found) if version_is_newer(env!("CARGO_PKG_VERSION"), &found.version) => {
-            info!(
-                "newer release available: v{} at {}",
-                found.version, found.url
-            );
+    info!("latest release v{} is not newer", found.version);
+    Ok(None)
+}
+
+/// Lines on their way to a window, written by a thread of their own. A pipe
+/// holds far less than 100 long dictations, so writing from the event loop
+/// would stop the menu, the pill and the recording limit until the window
+/// has read them all.
+struct WindowLines {
+    shared: Arc<(Mutex<WindowQueue>, Condvar)>,
+}
+
+#[derive(Default)]
+struct WindowQueue {
+    lines: VecDeque<WindowLine>,
+    closed: bool,
+}
+
+enum WindowLine {
+    /// Everything the window shows. Only the newest one matters.
+    Facts(String),
+    /// Any other message. All of these arrive, in order.
+    Message(String),
+}
+
+impl WindowLines {
+    fn start(mut pipe: impl Write + Send + 'static) -> Result<Self, AppError> {
+        let shared = Arc::new((Mutex::new(WindowQueue::default()), Condvar::new()));
+        let queue = Arc::clone(&shared);
+        let _writer = std::thread::Builder::new()
+            .name(String::from("bolo-window-writer"))
+            .spawn(move || {
+                while let Some(line) = Self::next(&queue) {
+                    let (WindowLine::Facts(line) | WindowLine::Message(line)) = line;
+                    if let Err(error) = writeln!(pipe, "{line}").and_then(|()| pipe.flush()) {
+                        warn!("window update failed: {error}");
+                        Self::lock(&queue).closed = true;
+                        return;
+                    }
+                }
+            })?;
+        Ok(Self { shared })
+    }
+
+    fn lock(shared: &(Mutex<WindowQueue>, Condvar)) -> MutexGuard<'_, WindowQueue> {
+        shared
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The next line to write, or `None` once closed and empty.
+    fn next(shared: &(Mutex<WindowQueue>, Condvar)) -> Option<WindowLine> {
+        shared
+            .1
+            .wait_while(Self::lock(shared), |queue| {
+                queue.lines.is_empty() && !queue.closed
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lines
+            .pop_front()
+    }
+
+    /// Queue a line. Never waits for the window.
+    fn send(&self, line: WindowLine) {
+        let mut queue = Self::lock(&self.shared);
+        if queue.closed {
+            return;
         }
-        Some(found) => info!("latest release v{} is not newer", found.version),
-        None => warn!("latest release payload did not include a comparable tag"),
+        if matches!(line, WindowLine::Facts(_)) {
+            queue
+                .lines
+                .retain(|waiting| matches!(waiting, WindowLine::Message(_)));
+        }
+        queue.lines.push_back(line);
+        drop(queue);
+        self.shared.1.notify_one();
     }
-    notice.filter(|found| version_is_newer(env!("CARGO_PKG_VERSION"), &found.version))
+}
+
+impl Drop for WindowLines {
+    /// The writer finishes what is queued and closes the pipe, which is how
+    /// the window learns to exit.
+    fn drop(&mut self) {
+        Self::lock(&self.shared).closed = true;
+        self.shared.1.notify_one();
+    }
 }
 
 /// A spawned `app_window.py` helper process.
 struct AppWindow {
     child: Child,
-    stdin: ChildStdin,
+    lines: WindowLines,
     /// Reader half of the helper's stdout; the Accessibility screen asks
     /// for the runtime's real trust reading there, and the event loop
     /// answers on stdin. Drained by a reader thread once pumping starts.
@@ -10326,12 +10419,6 @@ impl AppWindow {
             .try_wait()
             .map(|status| status.is_none())
             .map_err(AppError::Io)
-    }
-
-    fn send_line(&mut self, line: &str) -> Result<(), AppError> {
-        writeln!(self.stdin, "{line}")?;
-        self.stdin.flush()?;
-        Ok(())
     }
 
     /// Start the stdout reader thread. The helper writes one JSON request
@@ -10384,8 +10471,9 @@ impl AppWindow {
                                     }
                                 }
                                 Err(message) => {
+                                    let scope = dashboard_action_scope(&request.action);
                                     if proxy
-                                        .send_event(UserEvent::DashboardInvalid(message))
+                                        .send_event(UserEvent::DashboardInvalid { scope, message })
                                         .is_err()
                                     {
                                         return;
@@ -10405,8 +10493,9 @@ impl AppWindow {
 /// Payload for the dashboard window (`dashboard_window.py` via the shared
 /// `app_window.py` helper entry point). Frozen contract: `mode` is
 /// "dashboard", the title is "Bolo", `write_marker` is always false, and
-/// `dashboard` carries every fact the window renders. No keys, file paths, or
-/// debug logs ever appear here, and no count claims anything beyond the
+/// `dashboard` carries every fact the window renders. No keys or debug logs
+/// ever appear here, the only file paths are the two the window edits
+/// (`learning.file` and `prompts.file`), and no count claims anything beyond the
 /// retained saved history or the locally persisted usage counters.
 #[derive(Debug, Serialize)]
 struct DashboardPayload {
@@ -10417,7 +10506,7 @@ struct DashboardPayload {
 }
 
 /// Facts for the dashboard window, exactly the frozen field set: version,
-/// the configured hotkey label, the microphone selection, cleanup mode,
+/// the dictation key in use, the microphone selection, cleanup mode,
 /// Accessibility trust, provider, the retained-history stats, and optional
 /// cumulative usage counting from 1.9.
 #[derive(Debug, Serialize)]
@@ -10444,6 +10533,19 @@ struct DashboardSpec {
     usage: DashboardUsage,
     /// Kept recordings of failed dictations, newest first.
     failed_audio: Vec<DashboardFailedAudio>,
+    language: String,
+    /// What the recording pill shows, or "idle".
+    phase: &'static str,
+    /// Whether a Telnyx key is loaded. The key itself never leaves the runtime.
+    key_present: bool,
+    learning: LearningSpec,
+    /// Only what the user added, never the built-in vocabulary.
+    taught: Vec<TaughtWord>,
+    prompts: PromptsSpec,
+    offline_models: [OfflineModelRow; 2],
+    /// A newer release, when one is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    update: Option<UpdateNotice>,
 }
 
 /// One kept failed recording for the Dictations window: its opaque id,
@@ -10492,68 +10594,154 @@ impl DashboardUsage {
 
 /// One typed request from the dashboard window's stdout. The dashboard never
 /// dispatches on substring matches: the runtime parses the JSON and matches
-/// the `action` field against this enum.
+/// the `action` field against this enum. Every value in it has been checked.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum DashboardAction {
     Refresh,
-    SaveSettings {
-        hotkey: Option<String>,
-        microphone: Option<String>,
-        cleanup_mode: Option<String>,
-    },
+    SaveSettings(SettingsChange),
     Restart,
     OpenSetup,
-    OpenLearned,
-    OpenPrompts,
     /// Transcribe a kept failed recording again.
     RetryFailedAudio(String),
     /// Delete a kept failed recording.
     DeleteFailedAudio(String),
+    /// Teach a word; `heard` is empty for a plain name or word.
+    AddWord {
+        heard: String,
+        write: String,
+    },
+    RemoveWord(TaughtWord),
+    BindApp {
+        bundle_id: String,
+        name: String,
+        profile: CleanupProfile,
+    },
+    /// Take back a picked style. An old pick may have only a name.
+    UnbindApp {
+        bundle_id: String,
+        name: String,
+    },
+    DownloadModel(OfflineModel),
+    FixAccessibility,
+    CheckUpdates,
+    HealthCheck,
+    OpenLog,
+    ClearHistory,
+}
+
+/// The settings one save changes; absent ones stay as they are.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct SettingsChange {
+    hotkey: Option<String>,
+    microphone: Option<String>,
+    cleanup_mode: Option<CleanupMode>,
+    language: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OfflineModel {
+    English,
+    Multilingual,
 }
 
 /// A raw dashboard request line before validation.
 #[derive(Debug)]
 struct DashboardRequestLine {
     action: String,
-    hotkey: Option<String>,
-    microphone: Option<String>,
-    cleanup_mode: Option<String>,
-    id: Option<String>,
+    fields: serde_json::Map<String, serde_json::Value>,
 }
+
+impl DashboardRequestLine {
+    /// One text value, trimmed. Absent, null and blank all read as `None`;
+    /// anything that is not one short line of text is an error.
+    fn text(&self, name: &str) -> Result<Option<&str>, String> {
+        let value = match self.fields.get(name) {
+            None | Some(serde_json::Value::Null) => return Ok(None),
+            Some(value) => value.as_str().map(str::trim),
+        };
+        let Some(text) = value else {
+            return Err(String::from("That value is not text."));
+        };
+        if text.chars().count() > DASHBOARD_TEXT_LIMIT {
+            return Err(format!("Keep it under {DASHBOARD_TEXT_LIMIT} characters."));
+        }
+        if text.chars().any(char::is_control) {
+            return Err(String::from("Keep it on one line."));
+        }
+        Ok(Some(text).filter(|text| !text.is_empty()))
+    }
+
+    /// Text the window sends back exactly as Bolo listed it, to name a saved
+    /// row. It is only compared, so a long or multi-line one is fine.
+    fn listed_text(&self, name: &str) -> Result<&str, String> {
+        match self.fields.get(name) {
+            None | Some(serde_json::Value::Null) => Ok(""),
+            Some(value) => value
+                .as_str()
+                .ok_or_else(|| String::from("That value is not text.")),
+        }
+    }
+
+    fn bundle_id(&self) -> Result<String, String> {
+        self.text("bundle_id")?
+            .filter(|id| app_styles::is_bundle_id(id))
+            .map(str::to_owned)
+            .ok_or_else(|| String::from("Unknown app."))
+    }
+
+    /// The row a remove names.
+    fn taught_word(&self) -> Result<TaughtWord, String> {
+        let kind = self
+            .text("kind")?
+            .and_then(TaughtKind::parse)
+            .ok_or_else(|| String::from("Unknown kind of word."))?;
+        let heard = self.listed_text("heard")?;
+        let write = self.listed_text("write")?;
+        // A phrase fix may paste nothing; every other row has a word.
+        if (kind != TaughtKind::Term && heard.trim().is_empty())
+            || (kind != TaughtKind::Replacement && write.trim().is_empty())
+        {
+            return Err(String::from("Unknown word."));
+        }
+        Ok(TaughtWord {
+            kind,
+            heard: heard.to_owned(),
+            write: write.to_owned(),
+        })
+    }
+}
+
+/// Longest value the window may send, in characters.
+const DASHBOARD_TEXT_LIMIT: usize = 200;
 
 /// Parse one dashboard stdout line into its raw request. Anything that is not
 /// a well-formed `dashboard_action` object is rejected; a reply the frontend
 /// cannot parse is better than a half-guessed request.
 fn parse_dashboard_request_line(line: &str) -> Option<DashboardRequestLine> {
-    let value: serde_json::Value = serde_json::from_str(line).ok()?;
-    if value.get("type")?.as_str()? != "dashboard_action" {
+    let serde_json::Value::Object(fields) = serde_json::from_str(line).ok()? else {
+        return None;
+    };
+    if fields.get("type")?.as_str()? != "dashboard_action" {
         return None;
     }
     Some(DashboardRequestLine {
-        action: value.get("action")?.as_str()?.to_owned(),
-        hotkey: value
-            .get("hotkey")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned),
-        microphone: value
-            .get("microphone")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned),
-        cleanup_mode: value
-            .get("cleanup_mode")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned),
-        id: value
-            .get("id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned),
+        action: fields.get("action")?.as_str()?.to_owned(),
+        fields,
     })
 }
 
-/// Turn a raw request into a typed action, validating every settings value
-/// BEFORE any persistence happens. The hotkey must be one the hotkey helper
-/// supports, the microphone must be a real current input device or "default",
-/// and the cleanup mode must be supported.
+/// The page a reply to `action` belongs to.
+fn dashboard_action_scope(action: &str) -> &'static str {
+    match action {
+        "add_word" | "remove_word" => "words",
+        "bind_app" | "unbind_app" => "styles",
+        "retry_failed_audio" | "delete_failed_audio" => "failed_audio",
+        _ => "settings",
+    }
+}
+
+/// Turn a raw request into a typed action, checking every value BEFORE
+/// anything is saved.
 fn typed_dashboard_action(
     request: &DashboardRequestLine,
     microphones: &[String],
@@ -10562,12 +10750,14 @@ fn typed_dashboard_action(
         "refresh" => Ok(DashboardAction::Refresh),
         "restart" => Ok(DashboardAction::Restart),
         "open_setup" => Ok(DashboardAction::OpenSetup),
-        "open_learned" => Ok(DashboardAction::OpenLearned),
-        "open_prompts" => Ok(DashboardAction::OpenPrompts),
+        "fix_accessibility" => Ok(DashboardAction::FixAccessibility),
+        "check_updates" => Ok(DashboardAction::CheckUpdates),
+        "health_check" => Ok(DashboardAction::HealthCheck),
+        "open_log" => Ok(DashboardAction::OpenLog),
+        "clear_history" => Ok(DashboardAction::ClearHistory),
         "retry_failed_audio" | "delete_failed_audio" => {
             let Some(id) = request
-                .id
-                .as_deref()
+                .text("id")?
                 .filter(|id| failed_audio::is_valid_id(id))
             else {
                 return Err(String::from("Unknown recording."));
@@ -10579,42 +10769,98 @@ fn typed_dashboard_action(
             }
         }
         "save_settings" => {
-            if let Some(hotkey) = request.hotkey.as_deref()
-                && !is_supported_hotkey(hotkey)
-            {
-                return Err(String::from("Unsupported hotkey."));
-            }
-            if let Some(microphone) = request.microphone.as_deref() {
-                // Accept the stable uid:/name: values plus the legacy
-                // plain-name and "default" forms; a disconnected saved
-                // UID stays valid so an unrelated save keeps it.
-                let valid = if microphone == "default" {
-                    true
-                } else if let Some(id) = microphone.strip_prefix("uid:") {
-                    !id.is_empty()
-                } else {
-                    let name = microphone.strip_prefix("name:").unwrap_or(microphone);
-                    microphones.iter().any(|available| available == name)
-                };
-                if !valid {
-                    return Err(String::from("Unknown microphone."));
-                }
-            }
-            if let Some(mode) = request.cleanup_mode.as_deref()
-                && !matches!(mode, "auto" | "on" | "off" | "grammar")
-            {
-                return Err(String::from(
-                    "Cleanup mode must be auto, on, off, or grammar.",
-                ));
-            }
-            Ok(DashboardAction::SaveSettings {
-                hotkey: request.hotkey.clone(),
-                microphone: request.microphone.clone(),
-                cleanup_mode: request.cleanup_mode.clone(),
+            typed_settings_change(request, microphones).map(DashboardAction::SaveSettings)
+        }
+        "add_word" => {
+            let write = request
+                .text("write")?
+                .ok_or_else(|| String::from("Type the word to add."))?;
+            // Hearing the word itself in another case is the plain word.
+            let heard = request
+                .text("heard")?
+                .filter(|heard| !heard.eq_ignore_ascii_case(write))
+                .unwrap_or_default();
+            Ok(DashboardAction::AddWord {
+                heard: heard.to_owned(),
+                write: write.to_owned(),
             })
         }
+        "remove_word" => request.taught_word().map(DashboardAction::RemoveWord),
+        "bind_app" => {
+            let profile = request
+                .text("profile")?
+                .and_then(parse_cleanup_profile)
+                .ok_or_else(|| String::from("Unknown style."))?;
+            Ok(DashboardAction::BindApp {
+                bundle_id: request.bundle_id()?,
+                name: request.text("name")?.unwrap_or_default().to_owned(),
+                profile,
+            })
+        }
+        "unbind_app" => {
+            let bundle_id = request.listed_text("bundle_id")?.trim();
+            let name = request.listed_text("name")?.trim();
+            if bundle_id.is_empty() && name.is_empty() {
+                return Err(String::from("Unknown app."));
+            }
+            Ok(DashboardAction::UnbindApp {
+                bundle_id: bundle_id.to_owned(),
+                name: name.to_owned(),
+            })
+        }
+        "download_model" => match request.text("model")? {
+            Some("english") => Ok(DashboardAction::DownloadModel(OfflineModel::English)),
+            Some("multilingual") => Ok(DashboardAction::DownloadModel(OfflineModel::Multilingual)),
+            Some(_) | None => Err(String::from("Unknown model.")),
+        },
         other => Err(format!("Unknown dashboard action: {other}")),
     }
+}
+
+/// Check the settings of one save: a key the hotkey helper supports, a real
+/// current input device or "default", and a known cleanup mode and language.
+fn typed_settings_change(
+    request: &DashboardRequestLine,
+    microphones: &[String],
+) -> Result<SettingsChange, String> {
+    let hotkey = request.text("hotkey")?;
+    if hotkey.is_some_and(|hotkey| !is_supported_hotkey(hotkey)) {
+        return Err(String::from("Unsupported hotkey."));
+    }
+    let microphone = request.text("microphone")?;
+    let known_microphone = microphone.is_none_or(|microphone| {
+        // Accept the stable uid:/name: values plus the legacy plain-name and
+        // "default" forms; a disconnected saved UID stays valid so an
+        // unrelated save keeps it.
+        if microphone == "default" {
+            true
+        } else if let Some(id) = microphone.strip_prefix("uid:") {
+            !id.is_empty()
+        } else {
+            let name = microphone.strip_prefix("name:").unwrap_or(microphone);
+            microphones.iter().any(|available| available == name)
+        }
+    });
+    if !known_microphone {
+        return Err(String::from("Unknown microphone."));
+    }
+    let cleanup_mode = request
+        .text("cleanup_mode")?
+        .map(|mode| {
+            parse_cleanup_mode(mode)
+                .ok_or_else(|| String::from("Cleanup mode must be auto, on, off, or grammar."))
+        })
+        .transpose()?;
+    let language = request.text("language")?;
+    if language.is_some_and(|language| !LANGUAGES.iter().any(|(code, _)| *code == language)) {
+        return Err(String::from("Unknown language."));
+    }
+    Ok(SettingsChange {
+        hotkey: hotkey.map(str::to_owned),
+        microphone: microphone.map(str::to_owned),
+        cleanup_mode,
+        language: language.map(str::to_owned),
+    })
 }
 
 /// The frozen cleanup-mode wire values, matching how `Config::load` reads
@@ -10749,31 +10995,16 @@ fn dashboard_payload(app: &App) -> Result<String, AppError> {
     dashboard_payload_with_microphones(app, &descriptors)
 }
 
-fn dashboard_payload_with_microphones(
+/// The chosen microphone's wire value and every choice the window lists. A
+/// saved microphone that is not connected stays in the list, marked so.
+fn dashboard_microphone(
     app: &App,
     descriptors: &[MicrophoneDescriptor],
-) -> Result<String, AppError> {
-    let entries = app.history_entries()?;
-    let diagnostics = app.lock_state()?.diagnostics.clone();
-    let (pairs, _) = learning_window_pairs(&learned_vocabulary_path());
-    let learned_count = pairs.iter().filter(|pair| pair.active).count();
-    let saved_words = entries
-        .iter()
-        .map(|entry| entry.text.split_whitespace().count())
-        .sum::<usize>();
-    let mut microphones = Vec::new();
-    for descriptor in descriptors {
-        if !microphones.contains(&descriptor.name) {
-            microphones.push(descriptor.name.clone());
-        }
-    }
-    if microphones.is_empty() {
-        microphones.push(String::from("default"));
-    }
+) -> Result<(String, Vec<DashboardMicChoice>), AppError> {
     let mut choices = dashboard_microphone_choices(descriptors);
     let selected_id = app.selected_microphone_id()?;
     let selected_name = app.selected_microphone()?;
-    let microphone = selected_id.as_deref().map_or_else(
+    let value = selected_id.as_deref().map_or_else(
         || {
             selected_name
                 .as_deref()
@@ -10797,22 +11028,52 @@ fn dashboard_payload_with_microphones(
             value
         },
     );
+    Ok((value, choices))
+}
+
+fn dashboard_payload_with_microphones(
+    app: &App,
+    descriptors: &[MicrophoneDescriptor],
+) -> Result<String, AppError> {
+    let entries = app.history_entries()?;
+    let diagnostics = app.lock_state()?.diagnostics.clone();
+    let learning = learning_spec(&learned_vocabulary_path_in(&app.home));
+    let learned_count = learning.pairs.iter().filter(|pair| pair.active).count();
+    let saved_words = entries
+        .iter()
+        .map(|entry| entry.text.split_whitespace().count())
+        .sum::<usize>();
+    let mut microphones = Vec::new();
+    for descriptor in descriptors {
+        if !microphones.contains(&descriptor.name) {
+            microphones.push(descriptor.name.clone());
+        }
+    }
+    if microphones.is_empty() {
+        microphones.push(String::from("default"));
+    }
+    let (microphone, choices) = dashboard_microphone(app, descriptors)?;
     let accessibility =
         dashboard_accessibility_state(accessibility_trust(&app.config.root_dir, false));
     let usage =
         DashboardUsage::from_counters(app.usage.lock().map(|usage| *usage).unwrap_or_default());
     let failed_audio = dashboard_failed_audio(app, &failed_audio_store(), failed_audio_enabled());
+    let bindings = app.prompt_bindings().clone();
+    let update = app
+        .latest_release
+        .lock()
+        .map_or(None, |known| known.clone());
     let payload = DashboardPayload {
         mode: String::from("dashboard"),
         title: String::from("Bolo"),
         write_marker: false,
         dashboard: DashboardSpec {
             version: String::from(env!("CARGO_PKG_VERSION")),
-            hotkey: app.config.hotkey.clone(),
+            hotkey: app.hotkey(),
             microphone,
             microphones,
             microphone_choices: choices,
-            cleanup_mode: dashboard_cleanup_mode(app.config.llm_cleanup),
+            cleanup_mode: dashboard_cleanup_mode(app.cleanup_mode()),
             accessibility_state: accessibility,
             provider: if app.config.local_stt == LocalSttMode::On {
                 String::from("On-device")
@@ -10824,21 +11085,29 @@ fn dashboard_payload_with_microphones(
             },
             history_limit: TRANSCRIPT_HISTORY_LIMIT,
             diagnostics,
+            saved_dictations: entries.len(),
+            saved_words,
             history: entries
-                .iter()
+                .into_iter()
                 .map(|entry| DashboardHistoryEntry {
-                    text: entry.text.clone(),
-                    raw: entry.raw.clone(),
+                    text: entry.text,
+                    raw: entry.raw,
                     created_at_ms: entry.created_at_ms,
                     edited_after_insert: entry.edited_after_insert,
                 })
                 .collect(),
-            saved_dictations: entries.len(),
-            saved_words,
             learned_words_count: learned_count,
-            suggested_words_count: pairs.len() - learned_count,
+            suggested_words_count: learning.pairs.len() - learned_count,
             usage,
             failed_audio,
+            language: app.stt_language()?,
+            phase: window_phase(app.overlay_phase()),
+            key_present: app.config.resolved_telnyx_key().is_some(),
+            learning,
+            taught: taught_words::list(&app.home),
+            prompts: prompts_spec(&cleanup_prompts_path_in(&app.home), &bindings),
+            offline_models: offline_models(app),
+            update,
         },
     };
     serde_json::to_string(&payload).map_err(|error| AppError::MenuBar(error.to_string()))
@@ -10884,9 +11153,9 @@ fn open_dashboard_window(app: &App, window_slot: &mut Option<AppWindow>) {
             return;
         };
         let activation = serde_json::json!({"type": "dashboard_activate"});
-        if let Err(error) = window.send_line(&activation.to_string()) {
-            warn!("dashboard activation failed: {error}");
-        }
+        window
+            .lines
+            .send(WindowLine::Message(activation.to_string()));
         return;
     }
     drop(window_slot.take());
@@ -10935,140 +11204,116 @@ fn refresh_dashboard_window(app: &App, window_slot: &mut Option<AppWindow>) {
     };
     if window.is_running().unwrap_or(true) {
         match dashboard_update_payload(app) {
-            Ok(update) => {
-                if let Err(error) = window.send_line(&update) {
-                    warn!("dashboard update failed: {error}");
-                }
-            }
+            Ok(update) => window.lines.send(WindowLine::Facts(update)),
             Err(error) => warn!("dashboard update payload failed: {error}"),
         }
     }
 }
 
+const RESTART_BUSY: &str = "Bolo is busy. Try again when idle.";
+
 /// Answer one typed dashboard action. Returns the reply object the event
-/// loop serializes to the window's stdin. Every settings value has already
-/// been validated by the event loop before this runs, and validation errors
-/// reply ok:false without touching any persistence.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one dispatcher answers every dashboard action in order"
-)]
+/// loop sends to the window. Every value was checked before this runs.
 fn handle_dashboard_action(app: &Arc<App>, action: DashboardAction) -> serde_json::Value {
+    let settings = |ok: bool, message: &str| dashboard_reply(app, "settings", ok, message);
     match action {
-        DashboardAction::Refresh | DashboardAction::SaveSettings { .. } => {
-            let mut message = String::from("Updated.");
-            if let DashboardAction::SaveSettings {
-                hotkey,
-                microphone,
-                cleanup_mode,
-            } = action
-            {
-                match app.apply_dashboard_settings(
-                    hotkey.as_deref(),
-                    microphone.as_deref(),
-                    cleanup_mode.as_deref(),
-                ) {
-                    Ok(change_needs_restart) => {
-                        if change_needs_restart {
-                            if let Ok(mut pending) = app.dashboard_restart_pending.lock() {
-                                *pending = true;
-                            }
-                            message = String::from(
-                                "Saved. Restart Bolo to apply the new hotkey or cleanup mode.",
-                            );
-                        }
-                    }
-                    Err(error) => {
-                        // The env writer is atomic per value, so a failure can
-                        // land after an earlier value was already written.
-                        // Report the failure without claiming that nothing
-                        // changed.
-                        warn!("dashboard settings save failed: {error}");
-                        if let Ok(mut pending) = app.dashboard_restart_pending.lock() {
-                            *pending = true;
-                        }
-                        return serde_json::json!({
-                            "type": "dashboard_action_reply",
-                            "ok": false,
-                            "message":
-                                "Saving failed partway. Check Bolo's settings and save again.",
-                            "restart_needed": true,
-                        });
-                    }
-                }
+        DashboardAction::Refresh => settings(true, "Updated."),
+        DashboardAction::SaveSettings(change) => match app.apply_dashboard_settings(&change) {
+            Ok(()) => settings(true, "Updated."),
+            Err(error) => {
+                // Settings are written one by one, so an earlier one may
+                // already be saved. The reply carries what is in use now.
+                warn!("dashboard settings save failed: {error}");
+                settings(false, "Not everything could be saved. Try again.")
             }
-            let restart_needed = app
-                .dashboard_restart_pending
-                .lock()
-                .is_ok_and(|pending| *pending);
-            match dashboard_update_payload(app) {
-                Ok(update) => {
-                    let value: serde_json::Value =
-                        serde_json::from_str(&update).unwrap_or_default();
-                    serde_json::json!({
-                        "type": "dashboard_action_reply",
-                        "ok": true,
-                        "message": message,
-                        "restart_needed": restart_needed,
-                        "dashboard": value.get("dashboard").cloned().unwrap_or_default(),
-                    })
-                }
-                Err(error) => {
-                    warn!("dashboard refresh payload failed: {error}");
-                    serde_json::json!({
-                        "type": "dashboard_action_reply",
-                        "ok": false,
-                        "message": "Bolo could not read its current settings.",
-                        "restart_needed": restart_needed,
-                    })
-                }
-            }
-        }
+        },
         DashboardAction::Restart => {
-            let idle = {
-                let Ok(state) = app.state.lock() else {
-                    return serde_json::json!({
-                        "type": "dashboard_action_reply",
-                        "ok": false,
-                        "message": "Bolo is busy. Try again when idle.",
-                        "restart_needed": false,
-                    });
-                };
-                !reload_is_busy(&state)
-            };
-            if idle {
+            if app.lock_state().is_ok_and(|state| !reload_is_busy(&state)) {
                 app.send_user_event(UserEvent::DashboardRestart);
-                serde_json::json!({
-                    "type": "dashboard_action_reply",
-                    "ok": true,
-                    "message": "Restarting Bolo.",
-                    "restart_needed": false,
-                })
+                settings(true, "Restarting Bolo.")
             } else {
-                serde_json::json!({
-                    "type": "dashboard_action_reply",
-                    "ok": false,
-                    "message": "Bolo is busy. Try again when idle.",
-                    "restart_needed": false,
-                })
+                settings(false, RESTART_BUSY)
             }
         }
-        DashboardAction::OpenSetup => open_dashboard_panel(app, UserEvent::ShowOnboarding),
-        DashboardAction::OpenLearned => open_dashboard_panel(app, UserEvent::ShowLearned),
-        DashboardAction::OpenPrompts => open_dashboard_panel(app, UserEvent::ShowPrompts),
+        DashboardAction::OpenSetup => {
+            app.send_user_event(UserEvent::ShowOnboarding);
+            settings(true, "Opened.")
+        }
         DashboardAction::RetryFailedAudio(id) => start_failed_audio_retry(app, &id),
         DashboardAction::DeleteFailedAudio(id) => {
             delete_failed_audio(app, &failed_audio_store(), &id)
         }
+        DashboardAction::AddWord { heard, write } => saved_reply(
+            app,
+            "words",
+            app.teach_word(&heard, &write),
+            ["Added.", "Bolo already knows that word."],
+        ),
+        DashboardAction::RemoveWord(word) => saved_reply(
+            app,
+            "words",
+            app.forget_word(&word),
+            ["Removed.", "That word was already removed."],
+        ),
+        DashboardAction::BindApp {
+            bundle_id,
+            name,
+            profile,
+        } => saved_reply(
+            app,
+            "styles",
+            app.bind_app(&bundle_id, &name, profile).map(|()| true),
+            ["Saved.", ""],
+        ),
+        DashboardAction::UnbindApp { bundle_id, name } => saved_reply(
+            app,
+            "styles",
+            app.unbind_app(&bundle_id, &name),
+            ["Removed.", "That app already uses its automatic style."],
+        ),
+        DashboardAction::DownloadModel(model) => {
+            let started = match model {
+                OfflineModel::English => download_offline_model(app),
+                OfflineModel::Multilingual => download_qwen_model(app),
+            };
+            settings(started.is_ok(), started.unwrap_or_else(|reason| reason))
+        }
+        DashboardAction::FixAccessibility => {
+            fix_accessibility(app);
+            settings(
+                true,
+                "Checking Accessibility. A notification says what to do next.",
+            )
+        }
+        DashboardAction::CheckUpdates => {
+            check_for_updates(app);
+            settings(true, "Checking for updates.")
+        }
+        DashboardAction::HealthCheck => settings(true, &app.health_check()),
+        DashboardAction::OpenLog => match Command::new("/usr/bin/open").arg(LOG_FILE).status() {
+            Ok(status) if status.success() => settings(true, "Opened."),
+            Ok(_) => settings(false, "The log could not be opened."),
+            Err(error) => {
+                warn!("log open failed: {error}");
+                settings(false, "The log could not be opened.")
+            }
+        },
+        DashboardAction::ClearHistory => match app.clear_transcript_history() {
+            Ok(()) => settings(true, "Recent dictations cleared."),
+            Err(error) => {
+                warn!("history clear failed: {error}");
+                settings(false, "Recent dictations could not be cleared.")
+            }
+        },
     }
 }
 
-/// A reply about kept recordings. `scope` tells the window to show the
-/// message in Dictations, not in Settings.
-fn failed_audio_reply(app: &App, ok: bool, message: &str) -> serde_json::Value {
+/// A reply with fresh facts for the whole window. `scope` names the page that
+/// shows the message.
+fn dashboard_reply(app: &App, scope: &str, ok: bool, message: &str) -> serde_json::Value {
     let mut reply = serde_json::json!({
         "type": "dashboard_action_reply",
-        "scope": "failed_audio",
+        "scope": scope,
         "ok": ok,
         "message": message,
     });
@@ -11082,18 +11327,45 @@ fn failed_audio_reply(app: &App, ok: bool, message: &str) -> serde_json::Value {
     reply
 }
 
+/// The reply to a change in the user's files: done, nothing to do, or failed.
+fn saved_reply(
+    app: &App,
+    scope: &str,
+    outcome: Result<bool, AppError>,
+    [done, nothing_to_do]: [&str; 2],
+) -> serde_json::Value {
+    match outcome {
+        Ok(true) => dashboard_reply(app, scope, true, done),
+        Ok(false) => dashboard_reply(app, scope, false, nothing_to_do),
+        Err(error) => {
+            warn!("dashboard {scope} change failed: {error}");
+            dashboard_reply(app, scope, false, "Bolo could not save that. Try again.")
+        }
+    }
+}
+
 /// Start a retry on a worker thread and answer at once. The worker reports
-/// back through [`UserEvent::FailedAudioRetried`].
+/// back through [`UserEvent::DashboardNotice`].
 fn start_failed_audio_retry(app: &Arc<App>, id: &str) -> serde_json::Value {
     let store = failed_audio_store();
     if store.get(id).is_none() {
-        return failed_audio_reply(app, false, "That recording is no longer kept.");
+        return dashboard_reply(
+            app,
+            "failed_audio",
+            false,
+            "That recording is no longer kept.",
+        );
     }
     let claimed = app
         .lock_state()
         .is_ok_and(|mut state| state.retrying_audio.insert(id.to_owned()));
     if !claimed {
-        return failed_audio_reply(app, false, "This recording is already being retried.");
+        return dashboard_reply(
+            app,
+            "failed_audio",
+            false,
+            "This recording is already being retried.",
+        );
     }
     let worker = Arc::clone(app);
     let worker_id = id.to_owned();
@@ -11123,19 +11395,21 @@ fn start_failed_audio_retry(app: &Arc<App>, id: &str) -> serde_json::Value {
                 }
             };
             show_notification("Bolo", message);
-            worker.send_user_event(UserEvent::FailedAudioRetried {
-                ok,
-                message: message.to_owned(),
-            });
+            worker.send_dashboard_notice("failed_audio", ok, message);
         });
     if let Err(error) = spawned {
         warn!("failed audio retry thread failed to start: {error}");
         if let Ok(mut state) = app.lock_state() {
             let _was_retrying = state.retrying_audio.remove(id);
         }
-        return failed_audio_reply(app, false, "Bolo could not start the retry.");
+        return dashboard_reply(
+            app,
+            "failed_audio",
+            false,
+            "Bolo could not start the retry.",
+        );
     }
-    failed_audio_reply(app, true, "Retrying.")
+    dashboard_reply(app, "failed_audio", true, "Retrying.")
 }
 
 /// Delete one kept recording, unless a retry is working on it.
@@ -11144,27 +11418,22 @@ fn delete_failed_audio(app: &App, store: &FailedAudioStore, id: &str) -> serde_j
         .lock_state()
         .is_ok_and(|state| state.retrying_audio.contains(id));
     if retrying {
-        return failed_audio_reply(app, false, "Wait for the retry to finish.");
+        return dashboard_reply(app, "failed_audio", false, "Wait for the retry to finish.");
     }
     if store.remove(id) {
         info!(
             "[stt] failed_audio_deleted {}",
             serde_json::json!({"id": id})
         );
-        failed_audio_reply(app, true, "Deleted.")
+        dashboard_reply(app, "failed_audio", true, "Deleted.")
     } else {
-        failed_audio_reply(app, false, "That recording is no longer kept.")
+        dashboard_reply(
+            app,
+            "failed_audio",
+            false,
+            "That recording is no longer kept.",
+        )
     }
-}
-
-fn open_dashboard_panel(app: &App, event: UserEvent) -> serde_json::Value {
-    app.send_user_event(event);
-    serde_json::json!({
-        "type": "dashboard_action_reply",
-        "ok": true,
-        "message": "Opened.",
-        "restart_needed": false,
-    })
 }
 
 fn spawn_app_window(root_dir: &Path, payload: &str) -> Result<AppWindow, AppError> {
@@ -11192,13 +11461,13 @@ fn spawn_app_window(root_dir: &Path, payload: &str) -> Result<AppWindow, AppErro
         .stdout
         .take()
         .ok_or_else(|| AppError::MenuBar(String::from("app window stdout unavailable")))?;
-    let mut window = AppWindow {
+    let lines = WindowLines::start(stdin)?;
+    lines.send(WindowLine::Message(payload.to_owned()));
+    Ok(AppWindow {
         child,
-        stdin,
+        lines,
         stdout_reader: Some(stdout),
-    };
-    window.send_line(payload)?;
-    Ok(window)
+    })
 }
 
 /// Onboarding payload for the progressive wizard. The helper owns screen
@@ -11217,112 +11486,51 @@ fn onboarding_window_payload(
         AccessibilityTrust::Untrusted => "warn",
         AccessibilityTrust::Unavailable => "unavailable",
     };
-    let microphones = cached_input_device_names().len();
+    let catalog = cached_microphone_snapshot();
+    let microphones = catalog.ready.then_some(catalog.descriptors.len());
     let missing = app.config.missing_required_key().is_some();
     let payload = AppWindowPayload {
         mode: String::from("onboarding"),
         title: String::from("Set up Bolo"),
-        welcome: String::new(),
-        brand: Some(String::from("BOLO")),
-        rows: Vec::new(),
-        button: String::from("Continue"),
-        try_it_index: None,
-        try_it_hero: None,
-        key_entry: None,
         write_marker,
-        learning: None,
-        prompts: None,
-        wizard: Some(WizardSpec {
+        wizard: WizardSpec {
             key_missing: missing,
             accessibility_state: String::from(accessibility),
             microphones,
-            hotkey: app.config.hotkey.clone(),
+            hotkey: app.hotkey(),
             activate,
-        }),
+        },
     };
     serde_json::to_string(&payload).map_err(|error| AppError::MenuBar(error.to_string()))
 }
 
-fn status_window_payload(app: &App) -> Result<String, AppError> {
-    let update = app
-        .latest_release
-        .lock()
-        .ok()
-        .and_then(|guard| guard.as_ref().cloned());
-    let payload = AppWindowPayload {
-        mode: String::from("status"),
-        title: String::from("Bolo status"),
-        welcome: String::new(),
-        brand: Some(String::from("BOLO")),
-        rows: status_rows(
-            env!("CARGO_PKG_VERSION"),
-            &streaming_status_label(&app.config),
-            LOG_FILE,
-            update.as_ref(),
-        ),
-        button: String::from("Close"),
-        try_it_index: None,
-        try_it_hero: None,
-        key_entry: None,
-        write_marker: false,
-        learning: None,
-        prompts: None,
-        wizard: None,
-    };
-    serde_json::to_string(&payload).map_err(|error| AppError::MenuBar(error.to_string()))
+/// Learned corrections as the window shows them, from an explicit file.
+fn learning_spec(learned_path: &Path) -> LearningSpec {
+    let (pairs, error) = learned_pairs(learned_path);
+    LearningSpec {
+        file: learned_path.to_string_lossy().into_owned(),
+        confirmations: LEARNED_MIN_CONFIRMATIONS,
+        error,
+        pairs,
+    }
 }
 
-/// The learning window lists the user's learned corrections so they can be
-/// reviewed and removed; most recent pairs first, capped, with the empty
-/// state (and a plain error line) when the file is missing or unreadable.
-fn learning_window_payload() -> Result<String, AppError> {
-    learning_window_payload_at(&learned_vocabulary_path())
-}
-
-/// Testable form of [`learning_window_payload`] over an explicit file.
-fn learning_window_payload_at(learned_path: &Path) -> Result<String, AppError> {
-    let (pairs, error) = learning_window_pairs(learned_path);
-    let payload = AppWindowPayload {
-        mode: String::from("learning"),
-        title: String::from("Bolo Learned Words"),
-        welcome: String::new(),
-        brand: Some(String::from("BOLO")),
-        rows: Vec::new(),
-        button: String::from("Done"),
-        try_it_index: None,
-        try_it_hero: None,
-        key_entry: None,
-        write_marker: false,
-        wizard: None,
-        learning: Some(LearningWindowSpec {
-            file: learned_path.to_string_lossy().into_owned(),
-            confirmations: LEARNED_MIN_CONFIRMATIONS,
-            hint_welcome: String::from(LEARNING_HINT_WELCOME),
-            empty_welcome: String::from(LEARNING_EMPTY_WELCOME),
-            error,
-            pairs,
-        }),
-        prompts: None,
-    };
-    serde_json::to_string(&payload).map_err(|json_error| AppError::MenuBar(json_error.to_string()))
-}
-
-/// The learning window's pairs plus its error line. A missing file is the
+/// The learned pairs plus an error line. A missing file is the
 /// plain empty state; a file that exists but cannot be read or parsed keeps
 /// the empty state and adds one plain error line.
-fn learning_window_pairs(learned_path: &Path) -> (Vec<LearnedPairRow>, Option<String>) {
+fn learned_pairs(learned_path: &Path) -> (Vec<LearnedPairRow>, Option<String>) {
     let text = match fs::read_to_string(learned_path) {
         Ok(text) => text,
         Err(error) if error.kind() == ErrorKind::NotFound => return (Vec::new(), None),
         Err(error) => {
-            warn!("learning window could not read the learned file: {error}");
+            warn!("the window could not read the learned file: {error}");
             return (Vec::new(), Some(String::from(LEARNING_UNREADABLE_LINE)));
         }
     };
     let file = match serde_json::from_str::<LearnedVocabulary>(&text) {
         Ok(file) => file,
         Err(error) => {
-            warn!("learning window could not parse the learned file: {error}");
+            warn!("the window could not parse the learned file: {error}");
             return (Vec::new(), Some(String::from(LEARNING_UNREADABLE_LINE)));
         }
     };
@@ -11346,83 +11554,52 @@ fn learning_window_pairs(learned_path: &Path) -> (Vec<LearnedPairRow>, Option<St
             misheard,
             corrected: entry.corrected,
             active: entry.count >= LEARNED_MIN_CONFIRMATIONS,
+            count: entry.count,
         })
         .collect();
     (pairs, None)
 }
 
-fn prompts_window_payload() -> Result<String, AppError> {
-    prompts_window_payload_at(&cleanup_prompts_path())
-}
-
-/// Testable form of [`prompts_window_payload`] over an explicit file. The
-/// profiles carry the built-in text and the saved override (missing file or
-/// no override reads as built-in, exactly what the runtime would use); a
-/// file that exists but cannot be read or parsed keeps that behavior and
-/// adds one plain error line, mirroring the learning window.
-fn prompts_window_payload_at(prompts_path: &Path) -> Result<String, AppError> {
-    let (overrides, error) = prompts_window_overrides_for_display(prompts_path);
-    let profiles = PROMPT_EDITOR_PROFILES
-        .iter()
-        .map(|&(profile, label)| {
-            let r#override = overrides.get(&profile).cloned();
-            PromptEditorProfile {
-                key: String::from(cleanup_profile_label(profile)),
-                label: String::from(label),
-                builtin: String::from(cleanup_prompt(profile)),
-                r#override,
-            }
-        })
-        .collect();
-    let payload = AppWindowPayload {
-        mode: String::from("prompts"),
-        title: String::from("Bolo Cleanup Prompts"),
-        welcome: String::new(),
-        brand: Some(String::from("BOLO")),
-        rows: Vec::new(),
-        button: String::from("Done"),
-        try_it_index: None,
-        try_it_hero: None,
-        key_entry: None,
-        write_marker: false,
-        wizard: None,
-        learning: None,
-        prompts: Some(PromptsWindowSpec {
-            file: prompts_path.to_string_lossy().into_owned(),
-            cap: CLEANUP_PROMPT_CAP_CHARS,
-            note: String::from(PROMPTS_WINDOW_NOTE),
-            reset_line: String::from(PROMPTS_WINDOW_RESET_LINE),
-            error,
-            profiles,
-        }),
-    };
-    serde_json::to_string(&payload).map_err(|json_error| AppError::MenuBar(json_error.to_string()))
+/// Cleanup styles as the window shows them. A missing file or override reads
+/// as the built-in prompt, which is what the runtime uses; a file that cannot
+/// be read adds one plain error line.
+fn prompts_spec(prompts_path: &Path, bindings: &[PromptBinding]) -> PromptsSpec {
+    let (mut overrides, error) = prompt_overrides_for_display(prompts_path);
+    PromptsSpec {
+        file: prompts_path.to_string_lossy().into_owned(),
+        cap: CLEANUP_PROMPT_CAP_CHARS,
+        error,
+        profiles: STYLES
+            .iter()
+            .map(|&(profile, label)| StyleSpec {
+                key: cleanup_profile_label(profile),
+                label,
+                builtin: cleanup_prompt(profile),
+                r#override: overrides.remove(&profile),
+                apps: app_styles::apps_for(profile, bindings),
+            })
+            .collect(),
+    }
 }
 
 /// The overrides the editor should display, plus its error line. A missing
 /// file is the plain built-in state; a file that exists but cannot be read
 /// or parsed keeps the built-ins and adds the error line.
-fn prompts_window_overrides_for_display(
+fn prompt_overrides_for_display(
     prompts_path: &Path,
 ) -> (BTreeMap<CleanupProfile, String>, Option<String>) {
     match fs::read_to_string(prompts_path) {
         Ok(text) => match serde_json::from_str::<CleanupPromptFile>(&text) {
             Ok(file) => (cleanup_prompt_overrides(&file), None),
             Err(error) => {
-                warn!("prompts window could not parse the cleanup-prompts file: {error}");
-                (
-                    BTreeMap::new(),
-                    Some(String::from(PROMPTS_WINDOW_UNREADABLE_LINE)),
-                )
+                warn!("the window could not parse the cleanup-prompts file: {error}");
+                (BTreeMap::new(), Some(String::from(PROMPTS_UNREADABLE_LINE)))
             }
         },
         Err(error) if error.kind() == ErrorKind::NotFound => (BTreeMap::new(), None),
         Err(error) => {
-            warn!("prompts window could not read the cleanup-prompts file: {error}");
-            (
-                BTreeMap::new(),
-                Some(String::from(PROMPTS_WINDOW_UNREADABLE_LINE)),
-            )
+            warn!("the window could not read the cleanup-prompts file: {error}");
+            (BTreeMap::new(), Some(String::from(PROMPTS_UNREADABLE_LINE)))
         }
     }
 }
@@ -11483,11 +11660,10 @@ fn open_onboarding_window(
         .map_or(Ok(false), AppWindow::is_running)
         .unwrap_or(false);
     if already_running {
-        if activate
-            && let Some(window) = window_slot.as_mut()
-            && let Err(error) = window.send_line(&onboarding_activate_line(unix_time_ms()))
-        {
-            warn!("onboarding activate request failed: {error}");
+        if activate && let Some(window) = window_slot.as_mut() {
+            window.lines.send(WindowLine::Message(
+                onboarding_activate_line(unix_time_ms()),
+            ));
         }
         return;
     }
@@ -11536,11 +11712,8 @@ fn answer_window_request(app: &App, window_slot: &mut Option<AppWindow>, request
         AccessibilityTrust::Trusted
     );
     let reply = onboarding_trust_reply(trusted);
-    if let Err(error) = window.send_line(&reply.to_string()) {
-        warn!("window trust reply failed: {error}");
-    } else {
-        info!("answered onboarding trust request (trusted={trusted})");
-    }
+    window.lines.send(WindowLine::Message(reply.to_string()));
+    info!("answered onboarding trust request (trusted={trusted})");
 }
 
 /// The onboarding `trust_reply` line. `restart_needed` stays in the
@@ -11554,73 +11727,6 @@ fn onboarding_trust_reply(trusted: bool) -> serde_json::Value {
         "trusted": trusted,
         "restart_needed": false,
     })
-}
-
-fn open_status_window(app: &App, window_slot: &mut Option<AppWindow>) {
-    let already_running = window_slot
-        .as_mut()
-        .map_or(Ok(false), AppWindow::is_running)
-        .unwrap_or(false);
-    if already_running {
-        return;
-    }
-    drop(window_slot.take());
-    let result = status_window_payload(app)
-        .and_then(|payload| spawn_app_window(&app.config.root_dir, &payload));
-    match result {
-        Ok(window) => {
-            *window_slot = Some(window);
-            info!("status window shown");
-        }
-        Err(error) => error!("{error}"),
-    }
-}
-
-/// Open (or ignore when already open) the learned-words window. Deletions
-/// happen in the helper against the file itself; the runtime picks them up
-/// at the next recording start through the learned-file mtime check.
-fn open_learning_window(app: &App, window_slot: &mut Option<AppWindow>) {
-    let already_running = window_slot
-        .as_mut()
-        .map_or(Ok(false), AppWindow::is_running)
-        .unwrap_or(false);
-    if already_running {
-        return;
-    }
-    drop(window_slot.take());
-    let result = learning_window_payload()
-        .and_then(|payload| spawn_app_window(&app.config.root_dir, &payload));
-    match result {
-        Ok(window) => {
-            *window_slot = Some(window);
-            info!("learning window shown");
-        }
-        Err(error) => error!("{error}"),
-    }
-}
-
-/// Open (or ignore when already open) the cleanup-prompts editor. Saves and
-/// resets happen in the helper against the file itself; the runtime picks
-/// them up at the next cleanup call through the overrides-file mtime check,
-/// so edits never need a restart.
-fn open_prompts_window(app: &App, window_slot: &mut Option<AppWindow>) {
-    let already_running = window_slot
-        .as_mut()
-        .map_or(Ok(false), AppWindow::is_running)
-        .unwrap_or(false);
-    if already_running {
-        return;
-    }
-    drop(window_slot.take());
-    let result = prompts_window_payload()
-        .and_then(|payload| spawn_app_window(&app.config.root_dir, &payload));
-    match result {
-        Ok(window) => {
-            *window_slot = Some(window);
-            info!("prompts window shown");
-        }
-        Err(error) => error!("{error}"),
-    }
 }
 
 /// Turn the try-it row green once a dictation produced a transcript newer
@@ -11661,176 +11767,137 @@ fn mark_onboarding_try_it_complete(
         "insert_trusted": insert_trusted,
         "detail": onboarding_try_it_done_detail(),
     });
-    if let Err(error) = window.send_line(&update.to_string()) {
-        warn!("onboarding try-it update failed: {error}");
-        return;
-    }
+    window.lines.send(WindowLine::Message(update.to_string()));
     info!("onboarding try-it step complete");
 }
 
-// Bolo's menu bar icon: the brand "b" rasterized in Rust from the same
-// 100-unit control points as the host's bolo_brand.draw_mark path so
-// every surface uses the same silhouette. Drawn as a 44x44 RGBA mask
-// (scaled to 18pt by tray-icon 0.23.1) and registered as a template icon via
+// Bolo's menu bar icon: the brand letter rasterized in Rust from the same
+// outline as bolo_brand.MARK_LETTER, so every surface shares one shape.
+// Drawn as a 44x44 RGBA mask (scaled to 18pt by tray-icon 0.23.1) and
+// registered as a template icon via
 // tray_icon::TrayIconBuilder::with_icon_as_template(true), so macOS
 // tints it for the current menu bar appearance automatically and we
 // never call the deprecated NSImage template API by hand.
 
 const TRAY_ICON_PX: u32 = 44;
+/// Samples per pixel side; the letter's small gaps need soft edges.
+const TRAY_ICON_SAMPLES: u32 = 4;
 
-/// One cubic Bézier control point in the 100-unit brand grid.
-type BrandPoint = (f64, f64);
-/// A cubic Bézier segment: start, control 1, control 2, end.
-type BrandSegment = (BrandPoint, BrandPoint, BrandPoint, BrandPoint);
+/// Closed contours in a 100-unit top-down grid. Each entry is one quadratic
+/// curve (control x, control y, end x, end y); a contour starts at its last
+/// end point. Contours overlap, so fill with the nonzero rule.
+const MARK_LETTER: [&[[f64; 4]]; 5] = [
+    &[
+        [73.19, 19.9, 63.07, 19.9],
+        [63.07, 54.95, 63.07, 90.0],
+        [73.19, 90.0, 83.31, 90.0],
+        [83.31, 54.95, 83.31, 19.9],
+    ],
+    &[
+        [76.84, 24.99, 93.95, 24.99],
+        [93.41, 17.5, 92.88, 10.0],
+        [75.77, 10.0, 58.66, 10.0],
+        [59.2, 17.5, 59.74, 24.99],
+    ],
+    &[
+        [47.3, 24.99, 87.47, 24.99],
+        [86.96, 17.5, 86.45, 10.0],
+        [46.25, 10.0, 6.05, 10.0],
+        [6.59, 17.5, 7.12, 24.99],
+    ],
+    &[
+        [44.34, 60.42, 57.05, 74.03],
+        [60.36, 70.6, 63.67, 67.17],
+        [51.65, 54.08, 39.62, 40.99],
+        [35.62, 43.9, 31.62, 46.81],
+    ],
+    &[
+        [13.65, 71.76, 20.84, 78.15],
+        [28.04, 84.54, 41.08, 84.54],
+        [47.52, 84.54, 51.81, 83.0],
+        [56.11, 81.46, 58.65, 78.8],
+        [61.18, 76.14, 62.38, 72.77],
+        [63.38, 72.77, 64.38, 72.77],
+        [63.88, 66.42, 63.38, 60.07],
+        [62.15, 64.6, 58.02, 67.08],
+        [53.89, 69.57, 46.57, 69.57],
+        [39.88, 69.57, 36.48, 66.87],
+        [33.08, 64.18, 33.08, 58.35],
+        [33.08, 57.93, 33.08, 57.51],
+        [33.08, 51.83, 36.33, 49.05],
+        [39.58, 46.27, 46.34, 46.27],
+        [49.29, 46.27, 51.96, 46.53],
+        [54.63, 46.8, 57.2, 47.33],
+        [56.49, 40.35, 55.78, 33.38],
+        [52.51, 32.57, 49.11, 32.19],
+        [45.7, 31.82, 41.74, 31.82],
+        [28.05, 31.82, 20.85, 38.34],
+        [13.65, 44.86, 13.65, 57.65],
+        [13.65, 58.2, 13.65, 58.76],
+    ],
+];
 
-fn tray_icon_image() -> Result<Icon, AppError> {
-    let width = TRAY_ICON_PX;
-    let height = TRAY_ICON_PX;
-    let stride = usize::try_from(width).map_err(|error| {
-        AppError::MenuBar(format!("tray icon width {width} is out of range: {error}"))
-    })? * usize::try_from(height).map_err(|error| {
-        AppError::MenuBar(format!(
-            "tray icon height {height} is out of range: {error}"
-        ))
-    })? * 4;
-    let mut rgba = vec![0u8; stride];
-
-    // 100-unit grid -> pixel scale. The mark spans x 19..83, y 5..93;
-    // 14-unit stroke; rounded joins (lineCapStyle 1 = round).
-    let scale = f64::from(width) / 100.0;
-    let stroke = 14.0_f64 * scale;
-    let half = stroke / 2.0;
-
-    let segs: [BrandSegment; 5] = [
-        (
-            (26.0, 12.0),
-            (26.0, 28.333_333),
-            (26.0, 44.666_667),
-            (26.0, 61.0),
-        ),
-        ((26.0, 61.0), (26.0, 77.0), (35.0, 86.0), (49.0, 86.0)),
-        ((49.0, 86.0), (64.0, 86.0), (76.0, 75.0), (76.0, 60.0)),
-        ((76.0, 60.0), (76.0, 45.0), (65.0, 35.0), (50.0, 35.0)),
-        ((50.0, 35.0), (39.0, 35.0), (29.0, 41.0), (26.0, 48.0)),
-    ];
-    let segments: Vec<(f64, f64)> = segs
-        .iter()
-        .flat_map(|(p0, p1, p2, p3)| {
-            const STEPS: u32 = 28;
-            let mut points = Vec::with_capacity(STEPS as usize + 1);
-            for step in 0..=STEPS {
+/// The letter's outline as straight edges: start x, start y, end x, end y.
+fn mark_letter_edges() -> Vec<[f64; 4]> {
+    const STEPS: u32 = 8;
+    let mut edges = Vec::new();
+    for contour in MARK_LETTER {
+        let Some(&[_, _, mut from_x, mut from_y]) = contour.last() else {
+            continue;
+        };
+        for &[control_x, control_y, end_x, end_y] in contour {
+            let (start_x, start_y) = (from_x, from_y);
+            for step in 1..=STEPS {
                 let t = f64::from(step) / f64::from(STEPS);
                 let u = 1.0 - t;
-                let x = (t * t * t).mul_add(
-                    p3.0,
-                    (3.0 * u * t * t)
-                        .mul_add(p2.0, (u * u * u).mul_add(p0.0, 3.0 * u * u * t * p1.0)),
-                );
-                let y = (t * t * t).mul_add(
-                    p3.1,
-                    (3.0 * u * t * t)
-                        .mul_add(p2.1, (u * u * u).mul_add(p0.1, 3.0 * u * u * t * p1.1)),
-                );
-                // Convert from top-down grid to bottom-up image row space.
-                let px = x * scale;
-                let py = (100.0 - y) * scale;
-                points.push((px, py));
-            }
-            points
-        })
-        .collect();
-
-    for y in 0..height {
-        for x in 0..width {
-            let cx = f64::from(x) + 0.5;
-            let cy = f64::from(y) + 0.5;
-            let mut hit = false;
-
-            // Distance to the open stroked path, including the stem and
-            // four bowl curves copied from bolo_brand.draw_mark.
-            for window in segments.windows(2) {
-                let (ax, ay) = window[0];
-                let (bx, by) = window[1];
-                if point_segment_distance(cx, cy, ax, ay, bx, by) <= half {
-                    hit = true;
-                    break;
-                }
-            }
-
-            // Terminal block: a 14x14 rounded square at grid (68,13).
-            if !hit {
-                let bx = 68.0_f64 * scale;
-                let by = (100.0 - 27.0) * scale;
-                let bw = 14.0_f64 * scale;
-                let bh = 14.0_f64 * scale;
-                let radius = 3.0_f64 * scale;
-                if inside_rounded_rect(cx, cy, bx, by, bw, bh, radius) {
-                    hit = true;
-                }
-            }
-
-            if hit {
-                let flipped_y = height - 1 - y;
-                let idx = ((flipped_y * width + x) * 4) as usize;
-                rgba[idx + 3] = 255;
+                let bend = |a: f64, b: f64, c: f64| {
+                    (u * u).mul_add(a, (2.0 * u * t).mul_add(b, t * t * c))
+                };
+                let x = bend(start_x, control_x, end_x);
+                let y = bend(start_y, control_y, end_y);
+                edges.push([from_x, from_y, x, y]);
+                (from_x, from_y) = (x, y);
             }
         }
     }
-
-    Icon::from_rgba(rgba, width, height).map_err(|error| AppError::MenuBar(error.to_string()))
+    edges
 }
 
-fn point_segment_distance(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
-    let dx = bx - ax;
-    let dy = by - ay;
-    let len2 = dx.mul_add(dx, dy * dy);
-    if len2 <= 0.0 {
-        let ex = px - ax;
-        let ey = py - ay;
-        return ex.hypot(ey);
-    }
-    let mut t = (px - ax).mul_add(dx, (py - ay) * dy) / len2;
-    t = t.clamp(0.0, 1.0);
-    let qx = t.mul_add(dx, ax);
-    let qy = t.mul_add(dy, ay);
-    let ex = px - qx;
-    let ey = py - qy;
-    ex.hypot(ey)
-}
-
-fn inside_rounded_rect(
-    px: f64,
-    py: f64,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-    radius: f64,
-) -> bool {
-    if px < x || px >= x + width || py < y || py >= y + height {
-        return false;
-    }
-    let r = radius.min(width / 2.0).min(height / 2.0);
-    let corners = [
-        (x + r, y + r),
-        (x + width - r, y + r),
-        (x + r, y + height - r),
-        (x + width - r, y + height - r),
-    ];
-    for (cx, cy) in corners {
-        let on_left = cx <= x + width / 2.0;
-        let on_top = cy <= y + height / 2.0;
-        let in_corner_x = (on_left && px < cx) || (!on_left && px > cx);
-        let in_corner_y = (on_top && py < cy) || (!on_top && py > cy);
-        if in_corner_x && in_corner_y {
-            let dx = px - cx;
-            let dy = py - cy;
-            if dx.mul_add(dx, dy * dy) > r * r {
-                return false;
-            }
+/// Nonzero winding test for one point against closed contours.
+fn inside_edges(edges: &[[f64; 4]], x: f64, y: f64) -> bool {
+    let mut winding = 0_i32;
+    for &[ax, ay, bx, by] in edges {
+        if (ay <= y) != (by <= y) && ((y - ay) / (by - ay)).mul_add(bx - ax, ax) > x {
+            winding += if by > ay { 1 } else { -1 };
         }
     }
-    true
+    winding != 0
+}
+
+fn tray_icon_rgba() -> Vec<u8> {
+    let edges = mark_letter_edges();
+    let grid = 100.0 / f64::from(TRAY_ICON_PX * TRAY_ICON_SAMPLES);
+    let mut rgba = Vec::new();
+    for y in 0..TRAY_ICON_PX {
+        for x in 0..TRAY_ICON_PX {
+            let mut hits = 0_u32;
+            for sub_y in 0..TRAY_ICON_SAMPLES {
+                for sub_x in 0..TRAY_ICON_SAMPLES {
+                    let at_x = (f64::from(x * TRAY_ICON_SAMPLES + sub_x) + 0.5) * grid;
+                    let at_y = (f64::from(y * TRAY_ICON_SAMPLES + sub_y) + 0.5) * grid;
+                    hits += u32::from(inside_edges(&edges, at_x, at_y));
+                }
+            }
+            let alpha = hits * 255 / (TRAY_ICON_SAMPLES * TRAY_ICON_SAMPLES);
+            rgba.extend([0, 0, 0, u8::try_from(alpha).unwrap_or(u8::MAX)]);
+        }
+    }
+    rgba
+}
+
+fn tray_icon_image() -> Result<Icon, AppError> {
+    Icon::from_rgba(tray_icon_rgba(), TRAY_ICON_PX, TRAY_ICON_PX)
+        .map_err(|error| AppError::MenuBar(error.to_string()))
 }
 
 fn build_stream<T>(
@@ -11838,6 +11905,7 @@ fn build_stream<T>(
     config: &StreamConfig,
     channels: usize,
     samples: Arc<Mutex<Vec<i16>>>,
+    waiting: Arc<Mutex<Vec<i16>>>,
     hub: Arc<AudioHub>,
     conditioner: Option<Arc<Mutex<AudioConditioner>>>,
 ) -> Result<Stream, AppError>
@@ -11894,9 +11962,7 @@ where
                         // stream never drops samples.
                         None => &mono,
                     };
-                if let Ok(mut guard) = samples.try_lock() {
-                    guard.extend_from_slice(processed);
-                }
+                store_captured(&samples, &waiting, processed);
                 hub.on_audio(processed);
             },
             |error| {
@@ -11905,6 +11971,28 @@ where
             None,
         )
         .map_err(|error| AppError::AudioStream(error.to_string()))
+}
+
+/// Add captured samples to the master buffer without waiting for a reader of
+/// it. Samples that meet a busy buffer go to `waiting` and are added, in
+/// order, with the next callback or by [`settle_captured`] when none comes.
+fn store_captured(samples: &Mutex<Vec<i16>>, waiting: &Mutex<Vec<i16>>, processed: &[i16]) {
+    let Ok(mut waiting) = waiting.lock() else {
+        return;
+    };
+    if let Ok(mut guard) = samples.try_lock() {
+        guard.append(&mut waiting);
+        guard.extend_from_slice(processed);
+    } else {
+        waiting.extend_from_slice(processed);
+    }
+}
+
+/// Add what is still waiting to the master buffer, once its reader is done.
+fn settle_captured(samples: &Mutex<Vec<i16>>, waiting: &Mutex<Vec<i16>>) {
+    if let (Ok(mut samples), Ok(mut waiting)) = (samples.lock(), waiting.lock()) {
+        samples.append(&mut waiting);
+    }
 }
 
 struct StreamingAudioChunker {
@@ -14009,11 +14097,16 @@ fn transcript_log_value(enabled: bool, text: &str) -> serde_json::Value {
     })
 }
 
-fn cleanup_decision(config: &Config, transcript: &str) -> (bool, &'static str) {
+/// Record where a rewrite or a background cleanup stands.
+fn log_cleanup_status(status: &str) {
+    info!("[cleanup] status {status}");
+}
+
+fn cleanup_decision(config: &Config, mode: CleanupMode, transcript: &str) -> (bool, &'static str) {
     if config.local_stt == LocalSttMode::On {
         return (false, "offline");
     }
-    match config.llm_cleanup {
+    match mode {
         CleanupMode::Off => (false, "mode_off"),
         CleanupMode::Grammar => (false, "local_grammar"),
         CleanupMode::On => (true, "mode_on"),
@@ -14933,7 +15026,11 @@ fn strip_reasoning_tags(text: &str) -> String {
 /// Path of the learned-corrections file. User data under ~/.bolo, never in
 /// the repo.
 fn learned_vocabulary_path() -> PathBuf {
-    home_path(".bolo/learned_vocabulary.json")
+    learned_vocabulary_path_in(&home_path(""))
+}
+
+fn learned_vocabulary_path_in(home: &Path) -> PathBuf {
+    home.join(".bolo/learned_vocabulary.json")
 }
 
 /// The learned-corrections file: `{"corrections": {"<misheard-lowercase>":
@@ -15258,7 +15355,11 @@ fn contains_word_verbatim(text: &str, phrase: &str) -> bool {
 /// Path of the cleanup-prompt overrides file. User data under ~/.bolo, never
 /// in the repo.
 fn cleanup_prompts_path() -> PathBuf {
-    home_path(".bolo/cleanup_prompts.json")
+    cleanup_prompts_path_in(&home_path(""))
+}
+
+fn cleanup_prompts_path_in(home: &Path) -> PathBuf {
+    home.join(".bolo/cleanup_prompts.json")
 }
 
 /// The cleanup-prompt overrides file. A `BTreeMap` keeps the serialized
@@ -15865,16 +15966,16 @@ fn is_trivial_word_variant(old_word: &str, new_word: &str) -> bool {
         || new_normalized.ends_with(&old_normalized)
 }
 
-fn load_vocabulary(root_dir: &Path) -> LoadedVocabulary {
-    load_vocabulary_with_learned(root_dir, &learned_vocabulary_path())
-}
-
-fn load_vocabulary_with_learned(root_dir: &Path, learned_path: &Path) -> LoadedVocabulary {
+fn load_vocabulary_with_learned(
+    root_dir: &Path,
+    home: &Path,
+    learned_path: &Path,
+) -> LoadedVocabulary {
     let mut loaded = LoadedVocabulary::default();
     let mut seen = Vec::<String>::new();
     for path in [
         root_dir.join("vocabulary.json"),
-        home_path(".bolo_vocabulary.json"),
+        taught_words::vocabulary_file(home),
     ] {
         if let Some(file) = read_vocabulary_file(&path) {
             for term in file.terms {
@@ -15954,77 +16055,6 @@ fn read_vocabulary_file(path: &Path) -> Option<LoadedVocabulary> {
     Some(loaded)
 }
 
-fn add_personal_vocabulary_term(term: &str) -> Result<bool, AppError> {
-    let term = term.trim();
-    if term.is_empty() {
-        return Ok(false);
-    }
-    let path = home_path(".bolo_vocabulary.json");
-    let mut terms = read_vocabulary_values(&path)?;
-    let key = term.to_ascii_lowercase();
-    if terms
-        .iter()
-        .filter_map(vocabulary_value_term)
-        .any(|existing| existing.to_ascii_lowercase() == key)
-    {
-        return Ok(false);
-    }
-    terms.push(serde_json::Value::String(term.to_owned()));
-    save_vocabulary_values(&path, &terms)?;
-    Ok(true)
-}
-
-fn add_personal_vocabulary_alias(term: &str, alias: &str) -> Result<bool, AppError> {
-    let term = term.trim();
-    let alias = alias.trim();
-    if term.is_empty() || alias.is_empty() {
-        return Ok(false);
-    }
-    let path = home_path(".bolo_vocabulary.json");
-    let mut values = read_vocabulary_values(&path)?;
-    let term_key = term.to_ascii_lowercase();
-    let alias_key = alias.to_ascii_lowercase();
-    for value in &mut values {
-        let Some(existing) = vocabulary_value_term(value) else {
-            continue;
-        };
-        if existing.to_ascii_lowercase() != term_key {
-            continue;
-        }
-        // Normalize the only other accepted shape (a plain string term)
-        // into an object, then refine; the writers only ever produce these
-        // two shapes, so the refinement cannot fail on our own files.
-        if value.is_string() {
-            *value = serde_json::json!({ "text": existing, "aliases": [] });
-        }
-        let Some(object) = value.as_object_mut() else {
-            return Ok(false);
-        };
-        let aliases = object
-            .entry(String::from("aliases"))
-            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
-        let Some(alias_values) = aliases.as_array_mut() else {
-            return Ok(false);
-        };
-        if alias_values
-            .iter()
-            .filter_map(serde_json::Value::as_str)
-            .any(|candidate| candidate.trim().to_ascii_lowercase() == alias_key)
-        {
-            return Ok(false);
-        }
-        alias_values.push(serde_json::Value::String(alias.to_owned()));
-        save_vocabulary_values(&path, &values)?;
-        return Ok(true);
-    }
-    values.push(serde_json::json!({
-        "text": term,
-        "aliases": [alias],
-    }));
-    save_vocabulary_values(&path, &values)?;
-    Ok(true)
-}
-
 fn read_vocabulary_values(path: &Path) -> Result<Vec<serde_json::Value>, AppError> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
@@ -16094,8 +16124,8 @@ fn save_vocabulary_values(path: &Path, values: &[serde_json::Value]) -> Result<(
     Ok(())
 }
 
-fn load_prompt_bindings() -> Vec<PromptBinding> {
-    match read_prompt_bindings_file(&prompt_bindings_path()) {
+fn load_prompt_bindings(path: &Path) -> Vec<PromptBinding> {
+    match read_prompt_bindings_file(path) {
         Ok(bindings) => bindings,
         Err(AppError::Io(error)) if error.kind() == ErrorKind::NotFound => Vec::new(),
         Err(error) => {
@@ -16140,8 +16170,7 @@ fn upsert_prompt_binding(bindings: &mut Vec<PromptBinding>, binding: PromptBindi
     bindings.push(binding);
 }
 
-fn save_prompt_bindings(bindings: &[PromptBinding]) -> Result<(), AppError> {
-    let path = prompt_bindings_path();
+fn save_prompt_bindings(path: &Path, bindings: &[PromptBinding]) -> Result<(), AppError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -16154,8 +16183,8 @@ fn save_prompt_bindings(bindings: &[PromptBinding]) -> Result<(), AppError> {
     Ok(())
 }
 
-fn prompt_bindings_path() -> PathBuf {
-    home_path(".bolo/prompt_bindings.json")
+fn prompt_bindings_path(home: &Path) -> PathBuf {
+    home.join(".bolo/prompt_bindings.json")
 }
 
 fn load_vocabulary_usage(path: &Path) -> HashMap<String, u64> {
@@ -16187,12 +16216,9 @@ fn write_vocabulary_usage_file(path: &Path, usage: &HashMap<String, u64>) -> Res
     Ok(())
 }
 
-fn load_replacements() -> Vec<TextReplacement> {
+fn load_replacements(home: &Path) -> Vec<TextReplacement> {
     let mut replacements = Vec::new();
-    for path in [
-        home_path(".bolo/replacements.json"),
-        home_path(".bolo_snippets.json"),
-    ] {
+    for path in taught_words::replacement_files(home) {
         match read_replacements_file(&path) {
             Ok(loaded) => {
                 for replacement in loaded {
@@ -16267,13 +16293,13 @@ fn remove_bolo_env_value_at(path: &Path, name: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-fn add_text_replacement(spoken: &str, replacement: &str) -> Result<bool, AppError> {
+fn add_text_replacement(home: &Path, spoken: &str, replacement: &str) -> Result<bool, AppError> {
     let spoken = spoken.trim();
     let replacement = replacement.trim();
     if spoken.is_empty() || replacement.is_empty() {
         return Ok(false);
     }
-    let path = home_path(".bolo/replacements.json");
+    let [path, _] = taught_words::replacement_files(home);
     let mut replacements = match read_replacements_file(&path) {
         Ok(values) => values,
         Err(AppError::Io(error)) if error.kind() == ErrorKind::NotFound => Vec::new(),
@@ -17514,16 +17540,12 @@ fn recover_after_trust_grant(root_dir: &Path) {
     }
 }
 
-/// Menu label of the Fix Accessibility Permission action (under More...).
-/// The untrusted notification names it, so both read from here.
-const FIX_ACCESSIBILITY_MENU_TITLE: &str = "Fix Accessibility Permission...";
-
-/// The menu's Fix Accessibility Permission action, off the event loop: one
+/// The window's Accessibility repair, off the event loop: one
 /// fresh trust reading decides the plan (a trusted Bolo is never reset),
 /// bundle mode resets only Bolo's own record and opens the pane, and a
 /// two-line notification says what to do next. The trust watch is armed so
 /// the re-added grant is picked up without a restart.
-fn fix_accessibility_from_menu(app: &App) {
+fn fix_accessibility(app: &App) {
     let root_dir = app.config.root_dir.clone();
     if let Err(error) = std::thread::Builder::new()
         .name(String::from("bolo-fix-accessibility"))
@@ -18091,62 +18113,80 @@ mod tests {
     use super::{
         ACCESS_DAEMON_ACTION_TIMEOUT, ACCESS_DAEMON_QUERY_TIMEOUT, ACCESS_DAEMON_STARTUP_TIMEOUT,
         AccessDaemonFailure, AccessDaemonRequest, AccessibilityContext, AccessibilityTrust, App,
-        AppError, AppLock, AppState, AppWindowPayload, Arbitration, AudioHub, BatchEcho,
-        BatchRetry, CLEANUP_PROMPT_CAP_CHARS, CleanupMode, CleanupProfile, CleanupPromptCache,
-        CleanupPromptEntry, CleanupPromptFile, Config, CorrectionOutcome, DashboardAction,
-        DashboardRequestLine, DictationCommandKind, DictationWarmup, EMPTY_RETRY_MIN_DURATION_MS,
-        EchoVerdict, EscapeHotkey, InsertMethod, KeyEntrySpec, LEARNING_UNREADABLE_LINE,
-        LaunchRequestAction, LearnedPair, LearnedVocabulary, LocalSttMode, LocalWhisperHandle,
-        LockMeta, MicrophoneDescriptor, MicrophoneSelection, ONBOARDING_MARKER_VERSION,
-        OnboardingStatus, OverlayPhase, PauseGate, PreparedText, PromptBinding, RecordingCommand,
-        RecordingEvent, RecordingFsm, STREAMING_DRAIN_MIN, STREAMING_SAMPLE_RATE,
-        STT_RETRY_SAMPLE_RATE, StreamingConnectionState, StreamingProvider, StreamingRecording,
-        StreamingTranscript, SttFallback, SttResult, TRANSCRIPT_HISTORY_LIMIT, TextReplacement,
-        TranscriptHistoryEntry, UpdateNotice, UpdateOutcome, UsageCounters, WindowRow, WizardSpec,
-        accessibility_fix_detail, aligned_span_score, apply_text_replacements,
+        AppError, AppLock, AppState, AppWindowPayload, Arbitration, AudioHub, BOLO_BUNDLE_ID,
+        BatchEcho, BatchRetry, CLEANUP_PROMPT_CAP_CHARS, CleanupMode, CleanupProfile,
+        CleanupPromptCache, CleanupPromptEntry, CleanupPromptFile, Config, CorrectionOutcome,
+        DASHBOARD_TEXT_LIMIT, DIAGNOSTICS_LIMIT, DashboardAction, DictationCommandKind,
+        DictationWarmup, EMPTY_RETRY_MIN_DURATION_MS, EchoVerdict, EscapeHotkey, FrontApp,
+        FrontAppReads, HotkeyAction, HotkeyHelper, InsertMethod, LANGUAGES,
+        LEARNING_UNREADABLE_LINE, LaunchRequestAction, LearnedPair, LearnedVocabulary,
+        LiveSettings, LocalSttMode, LocalWhisperHandle, LockMeta, MENU_CLEAR_HISTORY,
+        MENU_COPY_LAST, MENU_LANGUAGE, MENU_MICROPHONE, MENU_OPEN, MENU_QUIT, MENU_RECENT,
+        MENU_REWRITE, MENU_STYLE, MENU_STYLE_AUTOMATIC, MENU_UPDATES, MicrophoneDescriptor,
+        MicrophoneSelection, ONBOARDING_MARKER_VERSION, OfflineModel, OnboardingStatus,
+        OverlayPhase, PYTHON_BUNDLE_ID, PauseGate, PreparedText, PromptBinding, RECENT_MENU_LIMIT,
+        RecordingCommand, RecordingEvent, RecordingFsm, STREAMING_DRAIN_MIN, STREAMING_SAMPLE_RATE,
+        STT_RETRY_SAMPLE_RATE, STYLES, SettingsChange, StreamingConnectionState, StreamingProvider,
+        StreamingRecording, StreamingTranscript, SttFallback, SttResult, TRANSCRIPT_HISTORY_LIMIT,
+        TaughtKind, TaughtWord, TextReplacement, TranscriptHistoryEntry, UpdateNotice,
+        UpdateOutcome, UsageCounters, WindowLine, WindowLines, WizardSpec,
+        accessibility_fix_detail, aligned_span_score, app_context, apply_text_replacements,
         apply_vocabulary_corrections_with_matches, arbitrate, batch_retry_plan,
         batch_transcript_after_echo, build_cleanup_user_content, build_rewrite_user_content,
-        build_stt_prompt, canonicalize_known_terms, chunk_samples_for, cleanup_decision,
-        cleanup_max_tokens, cleanup_profile, cleanup_prompt, cleanup_prompt_overrides,
-        cleanup_prompts_path, consume_open_dashboard_request_at, contains_word_verbatim,
-        content_words, dashboard_accessibility_state, dashboard_cleanup_mode, dashboard_payload,
+        build_stt_prompt, canonicalize_known_terms, change_overlay_phase, chunk_samples_for,
+        cleanup_decision, cleanup_max_tokens, cleanup_profile, cleanup_prompt,
+        cleanup_prompt_overrides, cleanup_prompts_path, consume_open_dashboard_request_at,
+        contains_word_verbatim, content_words, dashboard_accessibility_state,
+        dashboard_action_scope, dashboard_cleanup_mode, dashboard_payload,
         dashboard_provider_label, derive_word_correction, downsample_wav_16k_mono, edit_distance,
         edit_learning_text_diverged, empty_retry_engages, empty_transcript_error,
         enforce_learned_vocabulary_cap, escape_hotkey_line, fallback_reason_after_trust_recheck,
         final_refine_choice, final_streaming_result_is_ready_elapsed,
-        finalize_accessibility_context, format_transcript_style, handle_dashboard_action,
-        handle_launch_request_for_state, handshake_with_deadline, insert_fallback_reason,
-        is_blocklisted_correction, is_known_no_speech_transcript, is_supported_hotkey,
-        learning_window_payload_at, load_cleanup_prompt_file, load_learned_vocabulary,
-        load_usage_counters_at, load_vocabulary_usage, load_vocabulary_with_learned,
-        long_pause_duration, mark_stream_died_mid_session, microphone_labels, non_empty_transcript,
-        normalize_microphone_value, offline_preview_enabled, onboarding_activate_line,
-        onboarding_status_at, onboarding_trust_reply, overlay_accepts_preview,
-        override_or_builtin_prompt_from, parse_accessibility_trust, parse_command,
-        parse_daemon_context_reply, parse_daemon_paste_outcome, parse_daemon_paste_reply,
-        parse_daemon_select_reply, parse_daemon_trust_reply, parse_daemon_type_reply,
-        parse_insert_method, parse_latest_release, parse_popup_copy_text, parse_release_version,
+        finalize_accessibility_context, format_transcript_style, front_app_from, front_app_style,
+        handle_dashboard_action, handle_launch_request_for_state, handshake_with_deadline,
+        insert_fallback_reason, is_blocklisted_correction, is_bolo_window,
+        is_known_no_speech_transcript, is_supported_hotkey, learning_spec,
+        load_cleanup_prompt_file, load_learned_vocabulary, load_usage_counters_at,
+        load_vocabulary_usage, load_vocabulary_with_learned, long_pause_duration,
+        mark_stream_died_mid_session, megabytes, menu_title, microphone_labels,
+        non_empty_transcript, normalize_microphone_value, offline_preview_enabled,
+        onboarding_activate_line, onboarding_status_at, onboarding_trust_reply,
+        overlay_accepts_preview, override_or_builtin_prompt_from, parse_accessibility_trust,
+        parse_command, parse_daemon_context_reply, parse_daemon_paste_outcome,
+        parse_daemon_paste_reply, parse_daemon_select_reply, parse_daemon_trust_reply,
+        parse_daemon_type_reply, parse_dashboard_request_line, parse_insert_method,
+        parse_latest_release, parse_popup_copy_text, parse_release_version,
         parse_replacements_json, parse_stt_fallbacks, parse_u64_env_value, parse_update_outcome,
         paste_intact_in_context, preview_text_is_new, preview_trailing_window,
-        preview_trailing_window_samples, prompts_window_payload_at, read_vocabulary_file,
-        read_vocabulary_usage_file, record_learned_correction, reload_is_busy,
+        preview_trailing_window_samples, prompts_spec, read_vocabulary_file,
+        read_vocabulary_usage_file, recent_menu_labels, record_learned_correction, reload_is_busy,
         remove_bolo_env_value_at, remove_fillers, request_accessibility_daemon,
         resolve_microphone_selection, retry_failed_primary, sanitize_transcript_history,
-        save_usage_counters_at, set_streaming_connection, set_streaming_error,
+        save_usage_counters_at, set_streaming_connection, set_streaming_error, settle_captured,
         should_exit_for_key_reload, speech_stats, stable_streaming_best_is_ready_elapsed,
-        status_rows, streaming_batch_fallback_reason, streaming_connection, streaming_preview_tail,
-        streaming_provider_from_config, streaming_status_label, strip_final_submit_sentence,
-        strip_reasoning_tags, strip_vocabulary_echo, stt_language_for_model, stt_model_config,
+        store_captured, streaming_batch_fallback_reason, streaming_connection,
+        streaming_preview_tail, streaming_provider_from_config, streaming_status_label,
+        strip_final_submit_sentence, strip_reasoning_tags, strip_vocabulary_echo,
+        stt_language_for_model, stt_model_config, style_menu_title,
         telnyx_stream_engine_model_with, telnyx_stream_query, telnyx_stream_query_with,
         transcript_log_value, transcript_menu_preview, typed_dashboard_action, typing_rung_allowed,
         upsert_learned_correction, upsert_replacement, verbatim_word_mismatch, version_is_newer,
-        wait_for_daemon_reply, wav_bytes, write_bolo_env_value_at, write_learned_vocabulary_file,
+        wait_for_daemon_reply, wav_bytes, window_phase, write_bolo_env_value_at,
+        write_learned_vocabulary_file, write_open_dashboard_request_at,
     };
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
     use std::{env, fs, process};
+
+    /// A home folder of its own for one test, so no test reads or writes the
+    /// real one. It is made on the first write.
+    fn temp_home() -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        env::temp_dir().join(format!("bolo-home-{}-{id}", process::id()))
+    }
 
     #[test]
     fn onboarding_activate_line_names_the_type_and_send_time() -> Result<(), AppError> {
@@ -18466,8 +18506,9 @@ mod tests {
         assert!(!live.contains("restart.sh"));
         assert!(!live.contains("quit"), "the grant is picked up live");
         // The stale entry from an older build looks on in Settings, so the
-        // text points at the menu action that clears it.
-        assert!(live.contains("More > Fix Accessibility Permission in the Bolo menu"));
+        // text points at the setting that clears it.
+        assert!(live.contains("Open Bolo, go to Settings and allow Accessibility there"));
+        assert!(!live.contains("menu"));
         let restart = accessibility_fix_detail(true, python, false);
         assert!(restart.contains("quit Bolo"));
         assert!(restart.contains("could not start its permission check"));
@@ -18507,39 +18548,6 @@ mod tests {
         assert_eq!(
             fallback_reason_after_trust_recheck(Some("not_writable"), || true),
             None
-        );
-    }
-
-    #[test]
-    fn window_rows_serialize_the_action_only_when_present() -> Result<(), serde_json::Error> {
-        let plain = serde_json::to_string(&WindowRow::new(
-            "Accessibility",
-            String::from("Bolo needs Accessibility to type for you."),
-            "ok",
-        ))?;
-        assert!(!plain.contains("action"));
-
-        let button = serde_json::to_string(&WindowRow::new(
-            "Accessibility",
-            String::from("Enable Bolo."),
-            "warn",
-        ))?;
-        assert!(!button.contains("action"));
-        Ok(())
-    }
-
-    #[test]
-    fn status_rows_append_the_update_row_when_a_newer_release_exists() {
-        let notice = UpdateNotice {
-            version: String::from("1.7.0"),
-            url: String::from("https://github.com/a692570/bolo/releases/tag/v1.7.0"),
-        };
-        let rows = status_rows("1.6.0", "Batch STT", "/tmp/bolo.log", Some(&notice));
-        assert_eq!(rows.len(), 4);
-        assert_eq!(rows[3].label, "Update");
-        assert_eq!(
-            rows[3].detail,
-            "Update available: v1.7.0. Download at https://github.com/a692570/bolo/releases/tag/v1.7.0"
         );
     }
 
@@ -18585,66 +18593,18 @@ mod tests {
     }
 
     #[test]
-    fn app_window_payload_serializes_key_entry_only_when_present()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let rows = vec![WindowRow::new(
-            "Speech to text",
-            String::from("missing"),
-            "warn",
-        )];
-        let mut payload = AppWindowPayload {
-            mode: String::from("onboarding"),
-            title: String::from("Set up Bolo"),
-            welcome: String::new(),
-            brand: None,
-            rows,
-            button: String::from("Done"),
-            try_it_index: None,
-            try_it_hero: None,
-            key_entry: Some(KeyEntrySpec {
-                index: 2,
-                placeholder: String::from("Paste your Telnyx API key"),
-            }),
-            write_marker: true,
-            learning: None,
-            prompts: None,
-            wizard: None,
-        };
-        let json = serde_json::to_string(&payload)?;
-        assert!(json.contains("\"key_entry\":{\"index\":2"));
-        assert!(json.contains("\"write_marker\":true"));
-        assert!(!json.contains("\"try_it_index\""));
-        assert!(!json.contains("\"brand\""));
-        assert!(!json.contains("\"try_it_hero\""));
-
-        payload.key_entry = None;
-        let json_without_entry = serde_json::to_string(&payload)?;
-        assert!(!json_without_entry.contains("key_entry"));
-        Ok(())
-    }
-
-    #[test]
     fn onboarding_wizard_payload_reports_runtime_facts() -> Result<(), Box<dyn std::error::Error>> {
         let payload = AppWindowPayload {
             mode: String::from("onboarding"),
             title: String::from("Set up Bolo"),
-            welcome: String::new(),
-            brand: Some(String::from("BOLO")),
-            rows: Vec::new(),
-            button: String::from("Continue"),
-            try_it_index: None,
-            try_it_hero: None,
-            key_entry: None,
             write_marker: true,
-            learning: None,
-            prompts: None,
-            wizard: Some(WizardSpec {
+            wizard: WizardSpec {
                 key_missing: true,
                 accessibility_state: String::from("warn"),
-                microphones: 2,
+                microphones: Some(2),
                 hotkey: String::from("left_option"),
                 activate: false,
-            }),
+            },
         };
         let json = serde_json::to_string(&payload)?;
         assert!(json.contains("\"wizard\":{\"key_missing\":true"));
@@ -18653,14 +18613,6 @@ mod tests {
         assert!(json.contains("\"accessibility_state\":\"warn\""));
         assert!(json.contains("\"microphones\":2"));
         assert!(json.contains("\"write_marker\":true"));
-        // The helper renders every wizard screen from the wizard facts, so
-        // the payload carries no pre-rendered rows.
-        let parsed: serde_json::Value = serde_json::from_str(&json)?;
-        let rows = parsed
-            .get("rows")
-            .and_then(serde_json::Value::as_array)
-            .ok_or("rows array")?;
-        assert!(rows.is_empty());
         Ok(())
     }
 
@@ -18701,23 +18653,6 @@ mod tests {
             "the removed direct-AssemblyAI surface must not come back"
         );
         Ok(())
-    }
-
-    #[test]
-    fn status_rows_list_version_streaming_and_log_path() {
-        let rows = status_rows(
-            "1.6.0",
-            "Deepgram streaming via Telnyx",
-            "/tmp/bolo.log",
-            None,
-        );
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].label, "Version");
-        assert_eq!(rows[0].detail, "1.6.0");
-        assert_eq!(rows[1].label, "Speech to text");
-        assert_eq!(rows[1].detail, "Deepgram streaming via Telnyx");
-        assert_eq!(rows[2].label, "Log");
-        assert_eq!(rows[2].detail, "/tmp/bolo.log");
     }
 
     #[test]
@@ -20255,11 +20190,19 @@ mod tests {
             final_refine_model: String::from("deepgram/nova-3"),
         };
 
-        assert!(!cleanup_decision(&config, "got it thanks").0);
-        assert!(cleanup_decision(&config, "got it thanks ill take look and get back to you").0);
+        assert!(!cleanup_decision(&config, config.llm_cleanup, "got it thanks").0);
         assert!(
             cleanup_decision(
                 &config,
+                config.llm_cleanup,
+                "got it thanks ill take look and get back to you"
+            )
+            .0
+        );
+        assert!(
+            cleanup_decision(
+                &config,
+                config.llm_cleanup,
                 "This is a longer dictated sentence that should probably get grammar cleanup before insertion."
             )
             .0
@@ -20297,8 +20240,8 @@ mod tests {
             final_refine_model: String::from("deepgram/nova-3"),
         };
 
-        assert!(cleanup_decision(&config, "got it thanks let me know").0);
-        assert!(!cleanup_decision(&config, "got it thanks!").0);
+        assert!(cleanup_decision(&config, config.llm_cleanup, "got it thanks let me know").0);
+        assert!(!cleanup_decision(&config, config.llm_cleanup, "got it thanks!").0);
     }
 
     #[test]
@@ -20771,7 +20714,14 @@ mod tests {
         config.litellm_base = Some(String::from("http://localhost:4000"));
         assert!(config.active_streaming_provider().is_none());
         assert!(config.llm_endpoint().is_none());
-        assert!(!cleanup_decision(&config, "please clean up this transcript now").0);
+        assert!(
+            !cleanup_decision(
+                &config,
+                config.llm_cleanup,
+                "please clean up this transcript now"
+            )
+            .0
+        );
     }
 
     #[test]
@@ -21940,7 +21890,8 @@ mod tests {
             vocabulary_usage_path: usage_path.clone(),
             state: Mutex::new(AppState::default()),
             usage: Mutex::new(UsageCounters::default()),
-            dashboard_restart_pending: Mutex::new(false),
+            live: LiveSettings::default(),
+            home: temp_home(),
             event_proxy: Mutex::new(None),
             local_whisper: LocalWhisperHandle::default(),
         };
@@ -21992,7 +21943,8 @@ mod tests {
             vocabulary_usage_path: temp_vocabulary_usage_path(),
             state: Mutex::new(AppState::default()),
             usage: Mutex::new(UsageCounters::default()),
-            dashboard_restart_pending: Mutex::new(false),
+            live: LiveSettings::default(),
+            home: temp_home(),
             event_proxy: Mutex::new(None),
             local_whisper: LocalWhisperHandle::default(),
         };
@@ -22050,7 +22002,8 @@ mod tests {
             vocabulary_usage_path: temp_vocabulary_usage_path(),
             state: Mutex::new(AppState::default()),
             usage: Mutex::new(UsageCounters::default()),
-            dashboard_restart_pending: Mutex::new(false),
+            live: LiveSettings::default(),
+            home: temp_home(),
             event_proxy: Mutex::new(None),
             local_whisper: LocalWhisperHandle::default(),
         };
@@ -22128,7 +22081,8 @@ mod tests {
             vocabulary_usage_path: temp_vocabulary_usage_path(),
             state: Mutex::new(AppState::default()),
             usage: Mutex::new(UsageCounters::default()),
-            dashboard_restart_pending: Mutex::new(false),
+            live: LiveSettings::default(),
+            home: temp_home(),
             event_proxy: Mutex::new(None),
             local_whisper: LocalWhisperHandle::default(),
         };
@@ -22191,7 +22145,8 @@ mod tests {
             vocabulary_usage_path: temp_vocabulary_usage_path(),
             state: Mutex::new(AppState::default()),
             usage: Mutex::new(UsageCounters::default()),
-            dashboard_restart_pending: Mutex::new(false),
+            live: LiveSettings::default(),
+            home: temp_home(),
             event_proxy: Mutex::new(None),
             local_whisper: LocalWhisperHandle::default(),
         };
@@ -22267,7 +22222,8 @@ mod tests {
             vocabulary_usage_path: temp_vocabulary_usage_path(),
             state: Mutex::new(AppState::default()),
             usage: Mutex::new(UsageCounters::default()),
-            dashboard_restart_pending: Mutex::new(false),
+            live: LiveSettings::default(),
+            home: temp_home(),
             event_proxy: Mutex::new(None),
             local_whisper: LocalWhisperHandle::default(),
         }
@@ -22275,10 +22231,14 @@ mod tests {
 
     /// Runs name repair against a local server and returns the request it
     /// received, or `None` when repair finished without connecting.
-    fn repair_request(mode: CleanupMode) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    fn repair_request(
+        mode: CleanupMode,
+        picked: Option<CleanupMode>,
+    ) -> Result<Option<String>, Box<dyn std::error::Error>> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let mut app = provider_cleanup_test_app(mode);
+        app.live_values().cleanup_mode = picked;
         app.config.litellm_base = Some(format!("http://{}", listener.local_addr()?));
         // A proxy set in the environment must not swallow the local request.
         app.http = reqwest::blocking::Client::builder().no_proxy().build()?;
@@ -22324,11 +22284,14 @@ mod tests {
     fn cleanup_off_and_grammar_send_no_name_repair_request()
     -> Result<(), Box<dyn std::error::Error>> {
         // Auto proves the server sees a request when one is made.
-        let sent = repair_request(CleanupMode::Auto)?.unwrap_or_default();
+        let sent = repair_request(CleanupMode::Auto, None)?.unwrap_or_default();
         assert!(sent.contains("ask Ormis about it"));
         assert!(sent.contains("private draft"));
-        assert_eq!(repair_request(CleanupMode::Off)?, None);
-        assert_eq!(repair_request(CleanupMode::Grammar)?, None);
+        assert_eq!(repair_request(CleanupMode::Off, None)?, None);
+        assert_eq!(repair_request(CleanupMode::Grammar, None)?, None);
+        // Turned off in the window after Bolo started: it applies at once.
+        let off = Some(CleanupMode::Off);
+        assert_eq!(repair_request(CleanupMode::Auto, off)?, None);
         Ok(())
     }
 
@@ -22610,7 +22573,7 @@ mod tests {
         app.lock_state()?
             .finish_background(1, "updated", Duration::from_secs(4));
         let rows = app.lock_state()?.diagnostics.clone();
-        assert_eq!(rows.len(), TRANSCRIPT_HISTORY_LIMIT);
+        assert_eq!(rows.len(), DIAGNOSTICS_LIMIT);
         assert_eq!(rows[0].generation, 11);
         assert_eq!(rows[0].outcome, "stt_failed");
         assert_eq!(rows[0].stt_ms, Some(rows[0].total_ms - 123));
@@ -22663,6 +22626,13 @@ mod tests {
             "learned_words_count",
             "usage",
             "failed_audio",
+            "language",
+            "phase",
+            "key_present",
+            "learning",
+            "taught",
+            "prompts",
+            "offline_models",
         ] {
             assert!(dashboard.get(key).is_some(), "missing contract key {key}");
         }
@@ -22678,142 +22648,674 @@ mod tests {
         for key in ["dictations", "words", "recording_ms", "started_at_ms"] {
             assert!(dashboard["usage"].get(key).is_some(), "usage missing {key}");
         }
-        // No paths or secrets anywhere in the wire form.
+        assert_eq!(dashboard["language"], "en-US");
+        assert_eq!(dashboard["phase"], "idle");
+        assert_eq!(dashboard["taught"], serde_json::json!([]));
+        assert!(dashboard["key_present"].is_boolean());
+        assert_eq!(dashboard["offline_models"][0]["id"], "english");
+        assert_eq!(dashboard["offline_models"][1]["id"], "multilingual");
+        // No newer release is known, so there is nothing to show.
+        assert!(dashboard.get("update").is_none());
+        // No paths of the user or secrets anywhere in the wire form: the two
+        // files the window edits sit in this test's own home.
         let payload_text = payload.as_str();
         assert!(!payload_text.contains("/Users/"));
         assert!(!payload_text.contains("API_KEY"));
         Ok(())
     }
 
+    /// Check one request line the way the runtime does.
+    fn dashboard_request(line: &serde_json::Value) -> Result<DashboardAction, String> {
+        let mut line = line.clone();
+        line["type"] = serde_json::json!("dashboard_action");
+        let request = parse_dashboard_request_line(&line.to_string())
+            .ok_or_else(|| String::from("not a request"))?;
+        typed_dashboard_action(&request, &[String::from("MacBook Pro Microphone")])
+    }
+
     #[test]
-    fn dashboard_rejects_invalid_settings_and_keeps_untrusted_state_warn()
-    -> Result<(), Box<dyn std::error::Error>> {
-        // Invalid hotkey, unknown microphone, and bad cleanup mode are all
-        // rejected by typed validation BEFORE any persistence; an unknown
-        // action is refused the same way.
-        let microphones = vec![String::from("MacBook Pro Microphone")];
-        let raw = |line: &str| -> Result<DashboardRequestLine, serde_json::Error> {
-            let value: serde_json::Value = serde_json::from_str(line)?;
-            Ok(DashboardRequestLine {
-                action: value["action"].as_str().unwrap_or_default().to_owned(),
-                hotkey: value
-                    .get("hotkey")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned),
-                microphone: value
-                    .get("microphone")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned),
-                cleanup_mode: value
-                    .get("cleanup_mode")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned),
-                id: None,
-            })
+    fn dashboard_requests_are_checked_before_anything_is_saved() {
+        use serde_json::json;
+
+        let long = "a".repeat(DASHBOARD_TEXT_LIMIT + 1);
+        for bad in [
+            json!({"action": "teleport"}),
+            json!({"action": "save_settings", "hotkey": "right_meta"}),
+            json!({"action": "save_settings", "hotkey": 4}),
+            json!({"action": "save_settings", "microphone": "ghost mic"}),
+            json!({"action": "save_settings", "microphone": "uid:"}),
+            json!({"action": "save_settings", "cleanup_mode": "sometimes"}),
+            json!({"action": "save_settings", "language": "fr-FR"}),
+            // One bad value refuses the good one next to it too.
+            json!({"action": "save_settings", "hotkey": "left_option", "language": "xx"}),
+            json!({"action": "add_word"}),
+            json!({"action": "add_word", "write": "  "}),
+            json!({"action": "add_word", "write": "two\nlines"}),
+            json!({"action": "add_word", "write": long}),
+            json!({"action": "add_word", "write": "Bolo", "heard": ["bolu"]}),
+            json!({"action": "remove_word", "kind": "learned", "heard": "a", "write": "b"}),
+            json!({"action": "remove_word", "kind": "alias", "write": "b"}),
+            json!({"action": "remove_word", "kind": "term", "heard": ""}),
+            json!({"action": "bind_app", "bundle_id": "nodots", "name": "X", "profile": "chat"}),
+            json!({"action": "bind_app", "bundle_id": "com.x/..", "name": "X", "profile": "chat"}),
+            json!({"action": "bind_app", "bundle_id": "com.x.y", "name": "X", "profile": "loud"}),
+            json!({"action": "unbind_app"}),
+            json!({"action": "download_model", "model": "huge"}),
+            json!({"action": "download_model"}),
+            json!({"action": "retry_failed_audio", "id": "../../etc/passwd"}),
+            json!({"action": "delete_failed_audio"}),
+        ] {
+            assert!(dashboard_request(&bad).is_err(), "accepted {bad}");
+        }
+        assert!(parse_dashboard_request_line(r#"{"type":"other","action":"refresh"}"#).is_none());
+        assert!(parse_dashboard_request_line("[]").is_none());
+        assert!(parse_dashboard_request_line("refresh").is_none());
+    }
+
+    #[test]
+    fn dashboard_requests_become_typed_actions() {
+        use serde_json::json;
+
+        let word = |heard: &str, write: &str| DashboardAction::AddWord {
+            heard: heard.to_owned(),
+            write: write.to_owned(),
         };
-        let bad_hotkey =
-            raw(r#"{"type":"dashboard_action","action":"save_settings","hotkey":"right_meta"}"#)?;
-        assert!(typed_dashboard_action(&bad_hotkey, &microphones).is_err());
-        let bad_mic = raw(
-            r#"{"type":"dashboard_action","action":"save_settings","microphone":"ghost mic"}"#,
-        )?;
-        assert!(typed_dashboard_action(&bad_mic, &microphones).is_err());
-        let bad_mode = raw(
-            r#"{"type":"dashboard_action","action":"save_settings","cleanup_mode":"sometimes"}"#,
-        )?;
-        assert!(typed_dashboard_action(&bad_mode, &microphones).is_err());
-        let grammar = raw(
-            r#"{"type":"dashboard_action","action":"save_settings","cleanup_mode":"grammar"}"#,
-        )?;
-        assert!(typed_dashboard_action(&grammar, &microphones).is_ok());
-        let unknown = raw(r#"{"type":"dashboard_action","action":"teleport"}"#)?;
-        assert!(typed_dashboard_action(&unknown, &microphones).is_err());
-        // The sentinel "default" is a valid microphone choice.
-        let default_mic =
-            raw(r#"{"type":"dashboard_action","action":"save_settings","microphone":"default"}"#)?;
-        assert!(typed_dashboard_action(&default_mic, &microphones).is_ok());
-        // Accessibility trust never upgrades from a helper reply: the mapping
-        // keeps warn and unavailable distinct.
-        assert_eq!(
-            dashboard_accessibility_state(AccessibilityTrust::Trusted),
-            "ok"
-        );
-        assert_eq!(
-            dashboard_accessibility_state(AccessibilityTrust::Untrusted),
-            "warn"
-        );
-        assert_eq!(
-            dashboard_accessibility_state(AccessibilityTrust::Unavailable),
-            "unavailable"
-        );
-        Ok(())
+        for (line, action) in [
+            (json!({"action": "refresh"}), DashboardAction::Refresh),
+            (json!({"action": "restart"}), DashboardAction::Restart),
+            (json!({"action": "open_setup"}), DashboardAction::OpenSetup),
+            (
+                json!({"action": "fix_accessibility"}),
+                DashboardAction::FixAccessibility,
+            ),
+            (
+                json!({"action": "check_updates"}),
+                DashboardAction::CheckUpdates,
+            ),
+            (
+                json!({"action": "health_check"}),
+                DashboardAction::HealthCheck,
+            ),
+            (json!({"action": "open_log"}), DashboardAction::OpenLog),
+            (
+                json!({"action": "clear_history"}),
+                DashboardAction::ClearHistory,
+            ),
+            (
+                json!({"action": "save_settings", "hotkey": "left_option", "microphone": "default",
+                    "cleanup_mode": "grammar", "language": "en-IN"}),
+                DashboardAction::SaveSettings(SettingsChange {
+                    hotkey: Some(String::from("left_option")),
+                    microphone: Some(String::from("default")),
+                    cleanup_mode: Some(CleanupMode::Grammar),
+                    language: Some(String::from("en-IN")),
+                }),
+            ),
+            (
+                json!({"action": "save_settings", "cleanup_mode": "off"}),
+                DashboardAction::SaveSettings(SettingsChange {
+                    cleanup_mode: Some(CleanupMode::Off),
+                    ..SettingsChange::default()
+                }),
+            ),
+            (
+                json!({"action": "add_word", "write": " Sinead "}),
+                word("", "Sinead"),
+            ),
+            (
+                json!({"action": "add_word", "heard": "shunade", "write": "Sinead"}),
+                word("shunade", "Sinead"),
+            ),
+            // Heard and written differ only by case: a plain word.
+            (
+                json!({"action": "add_word", "heard": "bolo", "write": "Bolo"}),
+                word("", "Bolo"),
+            ),
+            (
+                json!({"action": "remove_word", "kind": "replacement", "heard": "sig", "write": ""}),
+                DashboardAction::RemoveWord(TaughtWord {
+                    kind: TaughtKind::Replacement,
+                    heard: String::from("sig"),
+                    write: String::new(),
+                }),
+            ),
+            (
+                json!({"action": "bind_app", "bundle_id": "com.apple.mail", "name": "Mail",
+                    "profile": "notes"}),
+                DashboardAction::BindApp {
+                    bundle_id: String::from("com.apple.mail"),
+                    name: String::from("Mail"),
+                    profile: CleanupProfile::Notes,
+                },
+            ),
+            (
+                json!({"action": "download_model", "model": "english"}),
+                DashboardAction::DownloadModel(OfflineModel::English),
+            ),
+            (
+                json!({"action": "download_model", "model": "multilingual"}),
+                DashboardAction::DownloadModel(OfflineModel::Multilingual),
+            ),
+        ] {
+            assert_eq!(dashboard_request(&line), Ok(action), "{line}");
+        }
+        // Every language the menu offers can be saved from the window.
+        for (language, _) in LANGUAGES {
+            assert!(
+                dashboard_request(&json!({"action": "save_settings", "language": language}))
+                    .is_ok()
+            );
+        }
+        assert_eq!(dashboard_action_scope("add_word"), "words");
+        assert_eq!(dashboard_action_scope("remove_word"), "words");
+        assert_eq!(dashboard_action_scope("bind_app"), "styles");
+        assert_eq!(dashboard_action_scope("unbind_app"), "styles");
+        assert_eq!(dashboard_action_scope("retry_failed_audio"), "failed_audio");
+        assert_eq!(dashboard_action_scope("save_settings"), "settings");
     }
 
     #[test]
-    fn dashboard_save_of_unchanged_settings_needs_no_restart()
-    -> Result<(), Box<dyn std::error::Error>> {
-        // Saving the values the runtime is already running with must not
-        // claim a restart and must not flip the sticky pending flag.
-        let app = Arc::new(plain_test_app());
-        let unchanged = app.apply_dashboard_settings(
-            Some(&app.config.hotkey),
-            None,
-            Some(dashboard_cleanup_mode(app.config.llm_cleanup)),
-        )?;
-        assert!(!unchanged, "identical save must not require a restart");
-        let reply = handle_dashboard_action(
-            &app,
-            DashboardAction::SaveSettings {
-                hotkey: Some(app.config.hotkey.clone()),
-                microphone: None,
-                cleanup_mode: Some(String::from(dashboard_cleanup_mode(app.config.llm_cleanup))),
-            },
-        );
-        assert_eq!(reply["ok"], true);
-        assert_eq!(reply["restart_needed"], false);
-        let pending = app
-            .dashboard_restart_pending
-            .lock()
-            .is_ok_and(|pending| *pending);
-        assert!(!pending, "unchanged save must not set pending restart");
-        Ok(())
+    fn dashboard_accessibility_states_stay_distinct() {
+        for (trust, state) in [
+            (AccessibilityTrust::Trusted, "ok"),
+            (AccessibilityTrust::Untrusted, "warn"),
+            (AccessibilityTrust::Unavailable, "unavailable"),
+        ] {
+            assert_eq!(dashboard_accessibility_state(trust), state);
+        }
     }
 
     #[test]
-    fn dashboard_pending_restart_is_sticky_across_refresh() {
-        // A changed hotkey save flags the pending restart, and a plain
-        // refresh afterward must keep the flag rather than silently clear it;
-        // a second identical save must also keep it.
+    fn saved_settings_are_in_use_at_once() -> Result<(), AppError> {
         let app = Arc::new(plain_test_app());
+        assert_eq!(app.hotkey(), "right_option");
+        assert_eq!(app.cleanup_mode(), CleanupMode::Auto);
         let reply = handle_dashboard_action(
             &app,
-            DashboardAction::SaveSettings {
+            DashboardAction::SaveSettings(SettingsChange {
                 hotkey: Some(String::from("left_option")),
                 microphone: None,
-                cleanup_mode: None,
-            },
+                cleanup_mode: Some(CleanupMode::Off),
+                language: Some(String::from("en-IN")),
+            }),
         );
         assert_eq!(reply["ok"], true);
-        assert_eq!(
-            reply["restart_needed"], true,
-            "changed hotkey needs restart"
+        assert_eq!(reply["scope"], "settings");
+        assert_eq!(reply["message"], "Updated.");
+        assert_eq!(reply["dashboard"]["hotkey"], "left_option");
+        assert_eq!(reply["dashboard"]["cleanup_mode"], "off");
+        assert_eq!(reply["dashboard"]["language"], "en-IN");
+        assert!(reply.get("restart_needed").is_none());
+        assert_eq!(app.hotkey(), "left_option");
+        assert_eq!(menu_title(&app.hotkey()), "Hold left Option to talk");
+        // A dictation right after the save follows the new cleanup mode.
+        let prepared = app.prepare_text("they has it.", &DictationWarmup::default(), None)?;
+        assert_eq!(prepared.text, "They has it.");
+        // Saving one setting leaves the others alone.
+        let second = handle_dashboard_action(
+            &app,
+            DashboardAction::SaveSettings(SettingsChange {
+                cleanup_mode: Some(CleanupMode::Grammar),
+                ..SettingsChange::default()
+            }),
         );
+        assert_eq!(second["ok"], true);
+        assert_eq!(app.hotkey(), "left_option");
+        assert_eq!(app.stt_language()?, "en-IN");
+        assert_eq!(
+            app.prepare_text("they has it.", &DictationWarmup::default(), None)?
+                .text,
+            "They have it."
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn paste_last_yields_to_the_dictation_key_in_use() {
+        let mut app = plain_test_app();
+        app.config.paste_last_hotkey = Some(String::from("left_option"));
+        assert_eq!(
+            HotkeyAction::PasteLast.hotkey(&app).as_deref(),
+            Some("left_option")
+        );
+        app.live_values().hotkey = Some(String::from("left_option"));
+        assert_eq!(HotkeyAction::PasteLast.hotkey(&app), None);
+        assert_eq!(
+            HotkeyAction::Dictation.hotkey(&app).as_deref(),
+            Some("left_option")
+        );
+    }
+
+    #[test]
+    fn a_changed_key_stops_the_old_helper_only_when_idle() -> Result<(), AppError> {
+        let app = plain_test_app();
+        let child = process::Command::new("/bin/sleep").arg("30").spawn()?;
+        *app.hotkey_helper(HotkeyAction::Dictation) = Some(HotkeyHelper {
+            hotkey: app.hotkey(),
+            child,
+            retired: false,
+        });
+        let retired = || {
+            app.hotkey_helper(HotkeyAction::Dictation)
+                .as_ref()
+                .is_some_and(|helper| helper.retired)
+        };
+        app.retire_stale_hotkey_helpers();
+        assert!(!retired(), "an unchanged key keeps its helper");
+
+        app.live_values().hotkey = Some(String::from("left_option"));
+        // A dictation is being transcribed: the old key stays until it ends.
+        let press = app
+            .lock_state()?
+            .recording_fsm
+            .handle(RecordingEvent::Press);
+        assert_eq!(press, RecordingCommand::StartRecording);
+        app.retire_stale_hotkey_helpers();
+        assert!(!retired(), "a running dictation keeps its key");
+
+        app.lock_state()?.recording_fsm = RecordingFsm::default();
+        app.retire_stale_hotkey_helpers();
+        assert!(retired());
+        // A press the old helper had already written starts nothing.
+        app.handle_helper_press(HotkeyAction::Dictation, 0)?;
+        assert!(app.lock_state()?.active.is_none());
+        let helper = app.hotkey_helper(HotkeyAction::Dictation).take();
+        if let Some(mut helper) = helper {
+            assert!(!helper.child.wait()?.success(), "the helper was stopped");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn words_taught_in_the_window_work_from_the_next_dictation() -> Result<(), AppError> {
+        let app = Arc::new(plain_test_app());
+        let add = |heard: &str, write: &str| {
+            handle_dashboard_action(
+                &app,
+                DashboardAction::AddWord {
+                    heard: heard.to_owned(),
+                    write: write.to_owned(),
+                },
+            )
+        };
+        let reply = add("shunade", "Sinead");
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["scope"], "words");
+        assert_eq!(
+            reply["dashboard"]["taught"],
+            serde_json::json!([{"kind": "alias", "heard": "shunade", "write": "Sinead"}])
+        );
+        let spoken = "please call shunade";
+        let text = || -> Result<String, AppError> {
+            Ok(app
+                .prepare_text(spoken, &DictationWarmup::default(), None)?
+                .text)
+        };
+        assert!(text()?.contains("Sinead"));
+        // Saying it again changes nothing and says so.
+        let again = add("shunade", "Sinead");
+        assert_eq!(again["ok"], false);
+
+        let remove = || {
+            handle_dashboard_action(
+                &app,
+                DashboardAction::RemoveWord(TaughtWord {
+                    kind: TaughtKind::Alias,
+                    heard: String::from("shunade"),
+                    write: String::from("Sinead"),
+                }),
+            )
+        };
+        let removed = remove();
+        assert_eq!(removed["ok"], true, "{removed}");
+        assert_eq!(removed["dashboard"]["taught"], serde_json::json!([]));
+        assert!(!text()?.contains("Sinead"));
+        assert_eq!(remove()["ok"], false);
+        drop(fs::remove_dir_all(&app.home));
+        Ok(())
+    }
+
+    #[test]
+    fn a_removed_phrase_fix_stays_removed_without_a_restart() -> Result<(), AppError> {
+        let mut app = plain_test_app();
+        assert!(super::add_text_replacement(
+            &app.home,
+            "my sign off",
+            "Best, Sam"
+        )?);
+        // The copy read at launch.
+        app.config.replacements = super::load_replacements(&app.home);
+        assert_eq!(app.replacements_snapshot().len(), 1);
+        assert!(app.forget_word(&TaughtWord {
+            kind: TaughtKind::Replacement,
+            heard: String::from("my sign off"),
+            write: String::from("Best, Sam"),
+        })?);
+        assert!(app.replacements_snapshot().is_empty());
+        // Teaching it again brings it back.
+        assert!(super::add_text_replacement(
+            &app.home,
+            "my sign off",
+            "Cheers, Sam"
+        )?);
+        assert_eq!(app.replacements_snapshot()[0].replacement, "Cheers, Sam");
+        drop(fs::remove_dir_all(&app.home));
+        Ok(())
+    }
+
+    #[test]
+    fn a_style_picked_for_an_app_is_used_and_can_be_taken_back() {
+        let app = Arc::new(plain_test_app());
+        let mail = FrontApp {
+            bundle_id: String::from("com.apple.mail"),
+            name: String::from("Mail"),
+            pid: None,
+        };
+        // Automatic: nothing picked, and the match by name says Email.
+        assert_eq!(
+            front_app_style(&app, &mail),
+            (None, Some(CleanupProfile::Email))
+        );
+        let reply = handle_dashboard_action(
+            &app,
+            DashboardAction::BindApp {
+                bundle_id: mail.bundle_id.clone(),
+                name: mail.name.clone(),
+                profile: CleanupProfile::Notes,
+            },
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["scope"], "styles");
+        assert_eq!(
+            reply["dashboard"]["prompts"]["profiles"][3]["apps"][0],
+            serde_json::json!({"id": "com.apple.mail", "name": "Mail"})
+        );
+        assert_eq!(
+            front_app_style(&app, &mail),
+            (Some(CleanupProfile::Notes), Some(CleanupProfile::Notes))
+        );
+        // Saved, not only remembered.
+        let saved = super::load_prompt_bindings(&super::prompt_bindings_path(&app.home));
+        assert_eq!(saved.len(), 1);
+
+        let unbind = || {
+            handle_dashboard_action(
+                &app,
+                DashboardAction::UnbindApp {
+                    bundle_id: String::from("com.apple.mail"),
+                    name: String::new(),
+                },
+            )
+        };
+        assert_eq!(unbind()["ok"], true);
+        assert_eq!(
+            front_app_style(&app, &mail),
+            (None, Some(CleanupProfile::Email))
+        );
+        assert_eq!(unbind()["ok"], false);
+        drop(fs::remove_dir_all(&app.home));
+    }
+
+    #[test]
+    fn a_slow_window_never_holds_up_its_sender() -> Result<(), AppError> {
+        /// A pipe that takes nothing until the gate opens.
+        struct Slow {
+            gate: mpsc::Receiver<()>,
+            taken: mpsc::Sender<String>,
+        }
+        impl std::io::Write for Slow {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let _opened = self.gate.recv();
+                let _sent = self.taken.send(String::from_utf8_lossy(bytes).into_owned());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (gate, closed) = mpsc::channel();
+        let (taken, got) = mpsc::channel();
+        let lines = WindowLines::start(Slow {
+            gate: closed,
+            taken,
+        })?;
+        // Nothing is read yet, and none of these wait for it.
+        lines.send(WindowLine::Message(String::from("first")));
+        lines.send(WindowLine::Facts(String::from("old facts")));
+        lines.send(WindowLine::Message(String::from("reply")));
+        lines.send(WindowLine::Facts(String::from("new facts")));
+        lines.send(WindowLine::Message(String::from("phase")));
+        // Closing still delivers what is queued, then ends the pipe.
+        drop(lines);
+        drop(gate);
+        assert_eq!(
+            got.iter().collect::<String>(),
+            "first\nreply\nnew facts\nphase\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_slow_look_at_the_front_app_is_repeated_when_asked_again() {
+        let mut reads = FrontAppReads::default();
+        assert!(reads.ask(), "the first request starts the reader");
+        let slow = reads.asked;
+        assert!(!reads.ask(), "one reader at a time");
+        assert!(
+            !reads.finish(slow),
+            "an answer from before the switch is not used"
+        );
+        let newest = reads.asked;
+        assert!(reads.finish(newest));
+        assert!(reads.ask(), "the next request starts a new reader");
+    }
+
+    #[test]
+    fn everything_the_window_lists_can_be_named_back() {
+        use serde_json::json;
+
+        let long = format!("Best regards,\n{}", "Sam ".repeat(80));
+        for (heard, write) in [
+            ("my sign off", long.as_str()),
+            (long.as_str(), "x"),
+            ("um", ""),
+        ] {
+            assert_eq!(
+                dashboard_request(&json!({
+                    "action": "remove_word", "kind": "replacement", "heard": heard, "write": write
+                })),
+                Ok(DashboardAction::RemoveWord(TaughtWord {
+                    kind: TaughtKind::Replacement,
+                    heard: heard.to_owned(),
+                    write: write.to_owned(),
+                }))
+            );
+        }
+        for (bundle_id, name) in [("com.apple.mail", ""), ("", "Old App")] {
+            assert_eq!(
+                dashboard_request(&json!({
+                    "action": "unbind_app", "bundle_id": bundle_id, "name": name
+                })),
+                Ok(DashboardAction::UnbindApp {
+                    bundle_id: bundle_id.to_owned(),
+                    name: name.to_owned(),
+                })
+            );
+        }
+        assert!(dashboard_request(&json!({"action": "unbind_app", "name": " "})).is_err());
+    }
+
+    #[test]
+    fn window_replies_name_their_page_and_carry_fresh_facts() -> Result<(), AppError> {
+        let app = Arc::new(plain_test_app());
+        app.lock_state()?
+            .history
+            .push_front(TranscriptHistoryEntry::new("hello", "hello"));
         let refresh = handle_dashboard_action(&app, DashboardAction::Refresh);
+        assert_eq!(refresh["type"], "dashboard_action_reply");
+        assert_eq!(refresh["message"], "Updated.");
+        assert_eq!(refresh["dashboard"]["saved_dictations"], 1);
+
+        let cleared = handle_dashboard_action(&app, DashboardAction::ClearHistory);
+        assert_eq!(cleared["ok"], true, "{cleared}");
+        assert_eq!(cleared["dashboard"]["saved_dictations"], 0);
+        assert!(app.history_entries()?.is_empty());
+
+        let setup = handle_dashboard_action(&app, DashboardAction::OpenSetup);
+        assert_eq!(setup["message"], "Opened.");
+
+        let restart = handle_dashboard_action(&app, DashboardAction::Restart);
+        assert_eq!(restart["ok"], true);
+        app.lock_state()?.processing_jobs = 1;
+        let busy = handle_dashboard_action(&app, DashboardAction::Restart);
+        assert_eq!(busy["ok"], false);
+        assert_eq!(busy["scope"], "settings");
+        Ok(())
+    }
+
+    #[test]
+    fn a_known_release_reaches_the_window() -> Result<(), AppError> {
+        let app = plain_test_app();
+        if let Ok(mut known) = app.latest_release.lock() {
+            *known = Some(UpdateNotice {
+                version: String::from("9.9.9"),
+                url: String::from("https://example.com/9.9.9"),
+            });
+        }
+        let value: serde_json::Value = serde_json::from_str(&dashboard_payload(&app)?)?;
         assert_eq!(
-            refresh["restart_needed"], true,
-            "refresh must keep the pending restart"
+            value["dashboard"]["update"],
+            serde_json::json!({"version": "9.9.9", "url": "https://example.com/9.9.9"})
         );
-        let again = handle_dashboard_action(
-            &app,
-            DashboardAction::SaveSettings {
-                hotkey: Some(String::from("left_option")),
-                microphone: None,
-                cleanup_mode: Some(String::from("auto")),
-            },
-        );
+        assert_eq!(megabytes(487_601_967), "488 MB");
+        Ok(())
+    }
+
+    #[test]
+    fn windows_follow_what_the_pill_shows() -> Result<(), AppError> {
+        let app = plain_test_app();
+        let shown = || -> Result<serde_json::Value, AppError> {
+            let value: serde_json::Value = serde_json::from_str(&dashboard_payload(&app)?)?;
+            Ok(value["dashboard"]["phase"].clone())
+        };
+        for (phase, name) in [
+            (OverlayPhase::Dictating, "dictating"),
+            (OverlayPhase::Copied, "copied"),
+            // A copy the user asked for reads differently from typed text.
+            (OverlayPhase::Clipboard, "clipboard"),
+        ] {
+            change_overlay_phase(&app, [&mut None, &mut None], Some(phase));
+            assert_eq!(window_phase(app.overlay_phase()), name);
+            assert_eq!(shown()?, name);
+        }
+        change_overlay_phase(&app, [&mut None, &mut None], None);
+        assert_eq!(shown()?, "idle");
+        Ok(())
+    }
+
+    #[test]
+    fn a_restart_from_the_window_asks_for_the_window_back() -> Result<(), AppError> {
+        let home = temp_home();
+        let path = home.join(".bolo/open-dashboard.request");
+        write_open_dashboard_request_at(&path)?;
+        assert!(consume_open_dashboard_request_at(&path));
+        assert!(!consume_open_dashboard_request_at(&path));
+        drop(fs::remove_dir_all(&home));
+        Ok(())
+    }
+
+    #[test]
+    fn menu_labels_are_sentence_case_without_dots() {
+        assert_eq!(menu_title("right_option"), "Hold right Option to talk");
+        assert_eq!(style_menu_title(None), "Style in this app");
         assert_eq!(
-            again["restart_needed"], true,
-            "identical re-save must keep the pending restart"
+            style_menu_title(Some(CleanupProfile::Email)),
+            "Style in this app: Email"
+        );
+        let labels = [
+            MENU_COPY_LAST.1,
+            MENU_RECENT,
+            MENU_CLEAR_HISTORY.1,
+            MENU_REWRITE.1,
+            MENU_STYLE,
+            MENU_STYLE_AUTOMATIC.1,
+            MENU_MICROPHONE,
+            MENU_LANGUAGE,
+            MENU_OPEN.1,
+            MENU_UPDATES.1,
+            MENU_QUIT.1,
+        ];
+        assert_eq!(
+            labels,
+            [
+                "Copy last dictation",
+                "Recent dictations",
+                "Clear recent dictations",
+                "Rewrite selected text",
+                "Style in this app",
+                "Automatic",
+                "Microphone",
+                "Language",
+                "Open Bolo",
+                "Check for updates",
+                "Quit Bolo",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_style_menu_ignores_bolo_and_apps_it_cannot_name() {
+        let front = |bundle_id: &str, pid| FrontApp {
+            bundle_id: bundle_id.to_owned(),
+            name: String::new(),
+            pid,
+        };
+        assert!(is_bolo_window(&front(BOLO_BUNDLE_ID, None), &[]));
+        assert!(is_bolo_window(
+            &front("com.apple.mail", Some(41)),
+            &[40, 41]
+        ));
+        assert!(is_bolo_window(&front(PYTHON_BUNDLE_ID, None), &[41]));
+        // Another Python app is an app like any other while no Bolo window
+        // is open.
+        assert!(!is_bolo_window(&front(PYTHON_BUNDLE_ID, None), &[]));
+        assert!(!is_bolo_window(&front("com.apple.mail", Some(9)), &[41]));
+
+        assert_eq!(front_app_from(&app_context("", "Mystery")), None);
+        assert_eq!(
+            front_app_from(&app_context("com.apple.mail", " Mail ")),
+            Some(FrontApp {
+                bundle_id: String::from("com.apple.mail"),
+                name: String::from("Mail"),
+                pid: None,
+            })
+        );
+    }
+
+    #[test]
+    fn reading_the_level_never_costs_audio() {
+        let samples = Mutex::new(vec![1, 2]);
+        let waiting = Mutex::new(Vec::new());
+        {
+            // The level reader holds the lock while two callbacks arrive.
+            let _reader = samples.lock();
+            store_captured(&samples, &waiting, &[3, 4]);
+            store_captured(&samples, &waiting, &[5]);
+        }
+        assert!(waiting.lock().is_ok_and(|waiting| *waiting == [3, 4, 5]));
+        store_captured(&samples, &waiting, &[6]);
+        assert!(waiting.lock().is_ok_and(|waiting| waiting.is_empty()));
+        {
+            // This one meets a reader too, and the stream stops after it.
+            let _reader = samples.lock();
+            store_captured(&samples, &waiting, &[7]);
+        }
+        settle_captured(&samples, &waiting);
+        settle_captured(&samples, &waiting);
+        assert!(
+            samples
+                .lock()
+                .is_ok_and(|stored| *stored == [1, 2, 3, 4, 5, 6, 7])
         );
     }
 
@@ -23030,7 +23532,8 @@ mod tests {
             vocabulary_usage_path: temp_vocabulary_usage_path(),
             state: Mutex::new(AppState::default()),
             usage: Mutex::new(UsageCounters::default()),
-            dashboard_restart_pending: Mutex::new(false),
+            live: LiveSettings::default(),
+            home: temp_home(),
             event_proxy: Mutex::new(None),
             local_whisper: LocalWhisperHandle::default(),
         };
@@ -23096,7 +23599,8 @@ mod tests {
             vocabulary_usage_path: temp_vocabulary_usage_path(),
             state: Mutex::new(AppState::default()),
             usage: Mutex::new(UsageCounters::default()),
-            dashboard_restart_pending: Mutex::new(false),
+            live: LiveSettings::default(),
+            home: temp_home(),
             event_proxy: Mutex::new(None),
             local_whisper: LocalWhisperHandle::default(),
         });
@@ -23150,22 +23654,18 @@ mod tests {
 
     #[test]
     fn transcript_history_is_trimmed_and_limited() {
-        let history = sanitize_transcript_history(vec![
+        let mut entries = vec![
             TranscriptHistoryEntry::new(" first raw ", " first "),
             TranscriptHistoryEntry::new("", ""),
-            TranscriptHistoryEntry::new("second", "second"),
-            TranscriptHistoryEntry::new("third", "third"),
-            TranscriptHistoryEntry::new("fourth", "fourth"),
-            TranscriptHistoryEntry::new("fifth", "fifth"),
-            TranscriptHistoryEntry::new("sixth", "sixth"),
-            TranscriptHistoryEntry::new("seventh", "seventh"),
-            TranscriptHistoryEntry::new("eighth", "eighth"),
-            TranscriptHistoryEntry::new("ninth", "ninth"),
-            TranscriptHistoryEntry::new("tenth", "tenth"),
-            TranscriptHistoryEntry::new("eleventh", "eleventh"),
-        ]);
+        ];
+        entries.extend((2..=130).map(|index| {
+            let text = format!("dictation {index}");
+            TranscriptHistoryEntry::new(&text, &text)
+        }));
+        let history = sanitize_transcript_history(entries);
 
-        assert_eq!(history.len(), TRANSCRIPT_HISTORY_LIMIT);
+        assert_eq!(TRANSCRIPT_HISTORY_LIMIT, 100);
+        assert_eq!(history.len(), 100);
         assert_eq!(
             history.first().map(|entry| entry.text.as_str()),
             Some("first")
@@ -23176,8 +23676,14 @@ mod tests {
         );
         assert_eq!(
             history.last().map(|entry| entry.text.as_str()),
-            Some("tenth")
+            Some("dictation 100")
         );
+        // The menu shows only the newest ten, one line each.
+        let labels = recent_menu_labels(&history);
+        assert_eq!(RECENT_MENU_LIMIT, 10);
+        assert_eq!(labels.len(), 10);
+        assert_eq!(labels[0], "first");
+        assert_eq!(labels[9], "dictation 10");
     }
 
     #[test]
@@ -24690,7 +25196,8 @@ mod tests {
             vocabulary_usage_path: temp_vocabulary_usage_path(),
             state: Mutex::new(AppState::default()),
             usage: Mutex::new(UsageCounters::default()),
-            dashboard_restart_pending: Mutex::new(false),
+            live: LiveSettings::default(),
+            home: temp_home(),
             event_proxy: Mutex::new(None),
             local_whisper: LocalWhisperHandle::default(),
             latest_release: Mutex::new(None),
@@ -25625,7 +26132,7 @@ mod tests {
             "zzpendingterm",
         )?);
 
-        let loaded = load_vocabulary_with_learned(&root, &learned_path);
+        let loaded = load_vocabulary_with_learned(&root, &root, &learned_path);
         assert!(!loaded.terms.iter().any(|term| term == "zzpendingterm"));
         assert!(
             !loaded
@@ -25856,7 +26363,7 @@ mod tests {
             }]
         );
 
-        // The learning window deletes the pair by rewriting the file. A
+        // The Bolo window deletes the pair by rewriting the file. A
         // changed mtime is what production sees; forcing the cached mtime
         // to "never seen" stands in for it without depending on timestamp
         // granularity.
@@ -25905,7 +26412,7 @@ mod tests {
     }
 
     #[test]
-    fn learning_window_shows_all_pairs_and_confirmation_status() -> Result<(), AppError> {
+    fn learning_lists_all_pairs_newest_first_with_their_counts() -> Result<(), AppError> {
         let path = temp_learned_vocabulary_path();
         let mut file = LearnedVocabulary::default();
         for index in 0..25u64 {
@@ -25918,60 +26425,41 @@ mod tests {
         }
         upsert_learned_correction(&mut file, "zzmisheard24", "zzfix24", 1_025);
         write_learned_vocabulary_file(&path, &file)?;
-        let payload =
-            serde_json::from_str::<serde_json::Value>(&learning_window_payload_at(&path)?)?;
-        assert_eq!(payload["mode"], "learning");
-        assert_eq!(payload["title"], "Bolo Learned Words");
-        let learning = &payload["learning"];
-        assert_eq!(learning["error"], serde_json::Value::Null);
+        let learning = serde_json::to_value(learning_spec(&path))?;
+        assert_eq!(learning["file"], path.to_string_lossy().as_ref());
+        assert!(learning.get("error").is_none());
+        assert_eq!(learning["confirmations"], 2);
         let pairs = learning["pairs"]
             .as_array()
-            .ok_or(AppError::MenuBar(String::from(
-                "learning payload pairs are not a list",
-            )))?;
+            .ok_or_else(|| AppError::MenuBar(String::from("pairs are not a list")))?;
         assert_eq!(pairs.len(), 25);
-        assert_eq!(learning["confirmations"], 2);
-        assert_eq!(pairs[0]["active"], true);
-        assert_eq!(pairs[1]["active"], false);
-        assert_eq!(pairs[24]["misheard"], "zzmisheard00");
-        assert_eq!(pairs[0]["misheard"], "zzmisheard24");
-        assert_eq!(pairs[0]["corrected"], "zzfix24");
-        assert_eq!(pairs[19]["misheard"], "zzmisheard05");
-        assert!(
-            learning["empty_welcome"]
-                .as_str()
-                .is_some_and(|text| text.contains("Nothing learned yet."))
+        assert_eq!(
+            pairs[0],
+            serde_json::json!({
+                "misheard": "zzmisheard24", "corrected": "zzfix24", "active": true, "count": 2,
+            })
         );
+        assert_eq!(pairs[1]["active"], false);
+        assert_eq!(pairs[1]["count"], 1);
+        assert_eq!(pairs[19]["misheard"], "zzmisheard05");
+        assert_eq!(pairs[24]["misheard"], "zzmisheard00");
         Ok(())
     }
 
     #[test]
-    fn learning_window_payload_empty_state_and_unreadable_line() -> Result<(), AppError> {
+    fn learning_says_when_its_file_cannot_be_read() -> Result<(), AppError> {
         // A missing file is the plain empty state, with no error line.
-        let missing = temp_learned_vocabulary_path();
-        let payload =
-            serde_json::from_str::<serde_json::Value>(&learning_window_payload_at(&missing)?)?;
-        assert!(
-            payload["learning"]["pairs"]
-                .as_array()
-                .is_some_and(Vec::is_empty)
-        );
-        assert_eq!(payload["learning"]["error"], serde_json::Value::Null);
+        let path = temp_learned_vocabulary_path();
+        let missing = learning_spec(&path);
+        assert!(missing.pairs.is_empty());
+        assert_eq!(missing.error, None);
 
         // A file that exists but cannot be parsed keeps the empty state and
-        // appends one plain error line.
-        fs::write(&missing, "this is not json")?;
-        let unreadable =
-            serde_json::from_str::<serde_json::Value>(&learning_window_payload_at(&missing)?)?;
-        assert!(
-            unreadable["learning"]["pairs"]
-                .as_array()
-                .is_some_and(Vec::is_empty)
-        );
-        assert_eq!(
-            unreadable["learning"]["error"],
-            serde_json::json!(LEARNING_UNREADABLE_LINE)
-        );
+        // adds one plain error line.
+        fs::write(&path, "this is not json")?;
+        let unreadable = learning_spec(&path);
+        assert!(unreadable.pairs.is_empty());
+        assert_eq!(unreadable.error.as_deref(), Some(LEARNING_UNREADABLE_LINE));
         Ok(())
     }
 
@@ -26124,82 +26612,66 @@ mod tests {
     }
 
     #[test]
-    fn prompts_window_payload_lists_four_profiles_with_effective_prompts() -> Result<(), AppError> {
+    fn prompts_list_four_styles_with_their_overrides_and_apps() -> Result<(), AppError> {
         let path = temp_cleanup_prompts_path();
         write_cleanup_prompts(&path, &[("notes", "zz notes override")])?;
-        let payload =
-            serde_json::from_str::<serde_json::Value>(&prompts_window_payload_at(&path)?)?;
-        assert_eq!(payload["mode"], "prompts");
-        assert_eq!(payload["title"], "Bolo Cleanup Prompts");
-        let prompts = &payload["prompts"];
-        assert_eq!(prompts["error"], serde_json::Value::Null);
+        let bindings = [PromptBinding {
+            bundle_id: String::from("com.example.desk"),
+            app_name: String::from("Desk"),
+            profile: CleanupProfile::Chat,
+        }];
+        let prompts = serde_json::to_value(prompts_spec(&path, &bindings))?;
+        assert_eq!(prompts["file"], path.to_string_lossy().as_ref());
+        assert!(prompts.get("error").is_none());
         assert_eq!(prompts["cap"], serde_json::json!(CLEANUP_PROMPT_CAP_CHARS));
-        assert!(
-            prompts["note"]
-                .as_str()
-                .is_some_and(|text| text.contains("Changes apply from your next dictation."))
-        );
         let profiles = prompts["profiles"]
             .as_array()
-            .ok_or(AppError::MenuBar(String::from(
-                "prompts payload profiles are not a list",
-            )))?;
-        assert_eq!(profiles.len(), 4);
-        let keys: Vec<&str> = profiles
+            .ok_or_else(|| AppError::MenuBar(String::from("profiles are not a list")))?;
+        let names: Vec<(&str, &str)> = profiles
             .iter()
-            .filter_map(|profile| profile["key"].as_str())
+            .filter_map(|profile| Some((profile["key"].as_str()?, profile["label"].as_str()?)))
             .collect();
-        assert_eq!(keys, ["default", "email", "chat", "notes"]);
-        let labels: Vec<&str> = profiles
-            .iter()
-            .filter_map(|profile| profile["label"].as_str())
-            .collect();
-        assert_eq!(labels, ["Default", "Email", "Chat", "Notes"]);
-        // Every profile carries its built-in text; only the overridden one
-        // carries the override.
-        for profile in profiles {
-            assert_eq!(
-                profile["builtin"],
-                serde_json::json!(match profile["key"].as_str() {
-                    Some("email") => cleanup_prompt(CleanupProfile::Email),
-                    Some("chat") => cleanup_prompt(CleanupProfile::Chat),
-                    Some("notes") => cleanup_prompt(CleanupProfile::Notes),
-                    _ => cleanup_prompt(CleanupProfile::Default),
-                })
-            );
-        }
         assert_eq!(
-            profiles[3]["override"],
-            serde_json::json!("zz notes override")
+            names,
+            [
+                ("default", "Default"),
+                ("email", "Email"),
+                ("chat", "Chat"),
+                ("notes", "Notes"),
+            ]
         );
-        assert_eq!(profiles[0]["override"], serde_json::Value::Null);
+        // Every style carries its built-in text; only the overridden one
+        // carries the override.
+        for (profile, (style, _)) in profiles.iter().zip(STYLES) {
+            assert_eq!(profile["builtin"], cleanup_prompt(style));
+        }
+        assert_eq!(profiles[3]["override"], "zz notes override");
+        assert!(profiles[0].get("override").is_none());
+        // The user's own app comes first and is not marked as built in.
+        assert_eq!(
+            profiles[2]["apps"][0],
+            serde_json::json!({"id": "com.example.desk", "name": "Desk"})
+        );
+        assert_eq!(profiles[2]["apps"][1]["builtin"], true);
         Ok(())
     }
 
     #[test]
-    fn prompts_window_payload_unreadable_line_and_private_file() -> Result<(), AppError> {
+    fn prompts_keep_the_built_in_text_when_the_file_cannot_be_read() -> Result<(), AppError> {
         let path = temp_cleanup_prompts_path();
-        let payload =
-            serde_json::from_str::<serde_json::Value>(&prompts_window_payload_at(&path)?)?;
-        assert_eq!(payload["prompts"]["error"], serde_json::Value::Null);
+        assert_eq!(prompts_spec(&path, &[]).error, None);
 
         fs::write(&path, "not json at all")?;
-        let unreadable =
-            serde_json::from_str::<serde_json::Value>(&prompts_window_payload_at(&path)?)?;
+        let unreadable = serde_json::to_value(prompts_spec(&path, &[]))?;
         assert_eq!(
-            unreadable["prompts"]["error"],
-            serde_json::json!("Could not read the cleanup-prompts file.")
-        );
-        // Built-ins still render: the editor opens with the real fallback
-        // text even when the file is unreadable.
-        assert_eq!(
-            unreadable["prompts"]["profiles"][0]["builtin"],
-            serde_json::json!(cleanup_prompt(CleanupProfile::Default))
+            unreadable["error"],
+            "Could not read the cleanup-prompts file."
         );
         assert_eq!(
-            unreadable["prompts"]["profiles"][0]["override"],
-            serde_json::Value::Null
+            unreadable["profiles"][0]["builtin"],
+            cleanup_prompt(CleanupProfile::Default)
         );
+        assert!(unreadable["profiles"][0].get("override").is_none());
         Ok(())
     }
 
@@ -26861,9 +27333,8 @@ mod tests {
 
     #[test]
     fn failed_audio_actions_require_a_valid_id() -> Result<(), Box<dyn std::error::Error>> {
-        let raw = |line: &str| {
-            super::parse_dashboard_request_line(line).ok_or("request line did not parse")
-        };
+        let raw =
+            |line: &str| parse_dashboard_request_line(line).ok_or("request line did not parse");
         let retry = raw(
             r#"{"type":"dashboard_action","action":"retry_failed_audio","id":"1800000000000"}"#,
         )?;
