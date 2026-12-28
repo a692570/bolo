@@ -364,7 +364,7 @@ To force LLM cleanup for every dictation, set:
 export BOLO_LLM_CLEANUP="on"
 ```
 
-To disable LLM cleanup entirely, set `BOLO_LLM_CLEANUP="off"` or choose **Settings > Cleanup > Off**, save and restart Bolo. Name repair is off in this mode too, so Bolo sends no dictated or nearby text to an LLM on its own. Rewrites you ask for, such as **Rewrite Selected Text...** and "Bolo, polish that", still use one.
+To disable LLM cleanup entirely, set `BOLO_LLM_CLEANUP="off"` or choose **Settings > Cleanup > Off**, save and restart Bolo. If `BOLO_LLM_CLEANUP` is also exported in the environment Bolo starts from, that value wins over Settings, so remove it there. Name repair is off in this mode too, so Bolo sends no dictated or nearby text to an LLM on its own. Rewrites you ask for, such as **Rewrite Selected Text...** and "Bolo, polish that", still use one.
 
 Cloud cleanup and rewrites use `Qwen/Qwen3.8-27B` through the public Telnyx API by default. Setting `LITELLM_BASE` routes text operations to your own OpenAI-compatible endpoint instead, with `LITELLM_KEY` for authentication and `Kimi-K2.5` as its default model. Set `BOLO_LLM_MODEL` to override the model. Cloud text requests may include nearby text from your focused app. Name repair also sends vocabulary terms.
 

@@ -4563,6 +4563,7 @@ impl App {
                             let repair_text = prepared.text.clone();
                             let repair_context = warmup_context;
                             if run_repair
+                                && load_bool_env("BOLO_ENTITY_REPAIR", true)
                                 && let Err(error) = std::thread::Builder::new()
                                     .name(String::from("bolo-entity-repair"))
                                     .spawn(move || {
@@ -6108,8 +6109,7 @@ impl App {
         if matches!(
             self.config.llm_cleanup,
             CleanupMode::Off | CleanupMode::Grammar
-        ) || !load_bool_env("BOLO_ENTITY_REPAIR", true)
-            || pasted.split_whitespace().count() < 2
+        ) || pasted.split_whitespace().count() < 2
         {
             return;
         }
@@ -21924,6 +21924,8 @@ mod tests {
         listener.set_nonblocking(true)?;
         let mut app = provider_cleanup_test_app(mode);
         app.config.litellm_base = Some(format!("http://{}", listener.local_addr()?));
+        // A proxy set in the environment must not swallow the local request.
+        app.http = reqwest::blocking::Client::builder().no_proxy().build()?;
         let context = AccessibilityContext {
             text_before_cursor: String::from("private draft"),
             ..AccessibilityContext::default()
@@ -21958,7 +21960,7 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        repair.join().map_err(|_| "name repair panicked")?;
+        assert!(repair.join().is_ok(), "name repair panicked");
         Ok(request)
     }
 
