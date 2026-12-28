@@ -85,7 +85,8 @@ const DELIBERATE_PRESS: Duration = Duration::from_secs(1);
 /// Speech a quick press must hold to be transcribed. Accidental presses
 /// measured 120 and 220 ms (2026-12-23); "yes", "no", "okay", "hi", "done",
 /// "sure" and "stop" from three system voices, scaled to the quietest tenth
-/// of real dictations, measured 260 ms and up (2026-12-27).
+/// of real dictations, measured 240 ms and up in every frame alignment
+/// (2026-12-28).
 const QUICK_PRESS_MIN_SPEECH: Duration = Duration::from_millis(240);
 const RECORDING_WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_RECORDING_SECONDS: u64 = 180;
@@ -525,6 +526,13 @@ impl EditLearningWatch {
             popup_pid: None,
         }
     }
+
+    /// Whether a read comes from the process holding this paste. With no
+    /// known process every read is refused, since any app could be in front.
+    fn covers(&self, context: &AccessibilityContext) -> bool {
+        let holder = self.popup_pid.or(self.target_pid);
+        holder.is_some() && context.focused_pid == holder
+    }
 }
 
 /// The user's edit as the reads of one watch have shown it so far.
@@ -553,11 +561,6 @@ impl EditInProgress {
                 return None;
             }
         }
-        self.finish()
-    }
-
-    /// The last edited text, unless it was compared before.
-    fn finish(&mut self) -> Option<String> {
         if std::mem::replace(&mut self.compared, true) {
             return None;
         }
@@ -1607,8 +1610,18 @@ fn is_empty_stt_answer(answer: &Result<String, AppError>) -> bool {
 }
 
 /// Whether a press shorter than `DELIBERATE_PRESS` still holds a spoken word.
-const fn quick_press_has_word(speech: SpeechStats) -> bool {
-    let speech_ms = speech.speech_frame_count.saturating_mul(SPEECH_FRAME_MS);
+///
+/// A sound that starts or ends partway through a frame still fills that whole
+/// frame, which can add 20 ms. The lowest count over four frame alignments
+/// removes most of that, so the answer barely depends on when the key went down.
+fn quick_press_has_word(samples: &[i16], sample_rate: u32) -> bool {
+    let frame_len = frame_len_for(sample_rate);
+    let speech_frames = (0..4)
+        .filter_map(|quarter| samples.get(frame_len * quarter / 4..))
+        .map(|shifted| speech_stats(shifted, sample_rate).speech_frame_count)
+        .min()
+        .unwrap_or(0);
+    let speech_ms = speech_frames.saturating_mul(SPEECH_FRAME_MS);
     speech_ms as u128 >= QUICK_PRESS_MIN_SPEECH.as_millis()
 }
 
@@ -4122,7 +4135,7 @@ impl App {
             return Ok(());
         }
         let speech = speech_stats(&samples, recording.sample_rate);
-        if quick_press && !quick_press_has_word(speech) {
+        if quick_press && !quick_press_has_word(&samples, recording.sample_rate) {
             metrics.outcome = "too_short";
             info!("recording ignored because a quick press held no word");
             self.send_user_event(UserEvent::HideOverlay);
@@ -6828,7 +6841,8 @@ impl App {
     /// Follow one paste until its edit is learned, the window closes or the
     /// watch is cancelled. Two matching reads in a row mean the edit is done.
     /// A field that goes blank usually means the message was sent, so the
-    /// watch then compares the last text it saw instead of giving up.
+    /// watch then compares the last text it saw instead of giving up. An edit
+    /// still changing when the watch ends may be half typed, so it is dropped.
     #[cfg_attr(test, allow(dead_code))]
     fn run_edit_learning(&self) {
         let watch = || {
@@ -6857,39 +6871,35 @@ impl App {
                 }
             }
         };
-        let mut pasted_text = started.pasted_text.clone();
-        let cancelled = loop {
+        loop {
             std::thread::sleep(EDIT_LEARNING_PROBE_INTERVAL);
+            // Read the watch again each time: name repair may have swapped the
+            // pasted text, and the copy popup may have opened.
             let Some(current) = watch() else {
-                break true;
+                break;
             };
             if current.inserted_at != started.inserted_at
                 || current.inserted_at.elapsed() >= EDIT_LEARNING_WINDOW
             {
-                break false;
+                break;
             }
-            // Name repair may have swapped the pasted text since.
-            pasted_text = current.pasted_text;
-            let editor = current.popup_pid.or(current.target_pid);
             let context = read_accessibility_context(&self.config.root_dir)
-                .filter(|context| editor.is_none() || context.focused_pid == editor);
+                .filter(|context| current.covers(context));
             if context
                 .as_ref()
                 .is_some_and(|context| is_terminal_app(&context.bundle_id))
             {
                 info!("[learning] skipped terminal_app");
-                break true;
+                break;
             }
             let field = context
                 .as_ref()
                 .map(|context| context.text_before_cursor.as_str())
                 .filter(|text| !text.trim().is_empty());
-            if compare(&pasted_text, edit.observe(&pasted_text, field)) {
-                break true;
+            let settled = edit.observe(&current.pasted_text, field);
+            if compare(&current.pasted_text, settled) {
+                break;
             }
-        };
-        if !cancelled {
-            let _learned = compare(&pasted_text, edit.finish());
         }
         if let Some(reason) = skipped {
             info!("[learning] skipped {reason}");
@@ -14698,21 +14708,30 @@ fn read_accessibility_context(root_dir: &Path) -> Option<AccessibilityContext> {
         warn!("accessibility context helper exited with {}", output.status);
         return None;
     }
-    let context = match serde_json::from_slice::<AccessibilityContext>(&output.stdout) {
-        Ok(context) => context,
+    match parse_spawned_context(&output.stdout) {
+        Ok(context) => Some(context),
         Err(error) => {
             warn!("accessibility context helper returned invalid JSON: {error}");
-            return None;
+            None
         }
-    };
-    Some(finalize_accessibility_context(
-        &context.app_name,
-        &context.bundle_id,
-        &context.text_before_cursor,
-        &context.selected_text,
-        context.writable,
-        context.focused_pid,
-    ))
+    }
+}
+
+/// The context `accessibility_context.py` prints when run on its own.
+fn parse_spawned_context(output: &[u8]) -> Result<AccessibilityContext, serde_json::Error> {
+    let context: AccessibilityContext = serde_json::from_slice(output)?;
+    Ok(AccessibilityContext {
+        char_before_cursor: context.char_before_cursor,
+        input_idle_ms: context.input_idle_ms,
+        ..finalize_accessibility_context(
+            &context.app_name,
+            &context.bundle_id,
+            &context.text_before_cursor,
+            &context.selected_text,
+            context.writable,
+            context.focused_pid,
+        )
+    })
 }
 
 fn strip_reasoning_tags(text: &str) -> String {
@@ -18074,14 +18093,20 @@ mod tests {
 
     #[test]
     fn a_quick_press_needs_a_spoken_word() {
-        let holding = |speech_frame_count| super::SpeechStats {
-            frame_count: 40,
-            speech_frame_count,
-            peak_rms: 0.05,
+        // 16 samples per millisecond, with quiet around the sound.
+        let has_word = |quiet_before: usize, sound_ms: usize| {
+            let mut samples = vec![0_i16; quiet_before];
+            samples.extend(vec![1_000; sound_ms * 16]);
+            samples.extend(vec![0; 4_000]);
+            super::quick_press_has_word(&samples, 16_000)
         };
-        // The longest accidental press on record, then the shortest word.
-        assert!(!super::quick_press_has_word(holding(11)));
-        assert!(super::quick_press_has_word(holding(13)));
+        // Wherever the sound falls inside a 20 ms frame. Counted once, 210 ms
+        // touches 12 frames from some of these starts and would pass.
+        for quiet_before in (0..320).step_by(16) {
+            assert!(!has_word(quiet_before, 210), "{quiet_before}");
+            assert!(has_word(quiet_before, 240), "{quiet_before}");
+        }
+        assert!(!super::quick_press_has_word(&[], 16_000));
     }
 
     #[test]
@@ -19039,6 +19064,19 @@ mod tests {
         let hidden_context = parse_daemon_context_reply(&hidden).unwrap_or_default();
         assert_eq!(hidden_context.char_before_cursor, None);
         assert_eq!(hidden_context.input_idle_ms, None);
+    }
+
+    #[test]
+    fn spacing_works_without_the_daemon() -> Result<(), Box<dyn std::error::Error>> {
+        let output = br#"{"app_name": "Notes", "bundle_id": "com.apple.Notes",
+            "text_before_cursor": "Send it today.", "selected_text": "",
+            "writable": true, "focused_pid": 7,
+            "char_before_cursor": ".", "input_idle_ms": 1200}"#;
+        let context = super::parse_spawned_context(output)?;
+        assert_eq!(context.input_idle_ms, Some(1200));
+        let last = super::LastInsert::new("Send it today.", &context);
+        assert!(last.needs_space_before("Then", &context));
+        Ok(())
     }
 
     #[test]
@@ -25939,7 +25977,26 @@ mod tests {
         // The same text is never compared twice.
         assert_eq!(edit.observe(pasted, Some(done)), None);
         assert_eq!(edit.observe(pasted, None), None);
-        assert_eq!(edit.finish(), None);
+    }
+
+    #[test]
+    fn learning_reads_only_the_process_that_holds_the_paste() {
+        let from = |focused_pid| AccessibilityContext {
+            focused_pid,
+            ..AccessibilityContext::default()
+        };
+        let mut watch = super::EditLearningWatch::new("please call Shunade");
+        // Nobody knows where the text went, so no app may teach from it.
+        assert!(!watch.covers(&from(Some(7))));
+        assert!(!watch.covers(&from(None)));
+        watch.target_pid = Some(7);
+        assert!(watch.covers(&from(Some(7))));
+        assert!(!watch.covers(&from(Some(8))));
+        assert!(!watch.covers(&from(None)));
+        // The copy popup takes over from the app that never got the text.
+        watch.popup_pid = Some(9);
+        assert!(watch.covers(&from(Some(9))));
+        assert!(!watch.covers(&from(Some(7))));
     }
 
     #[test]
@@ -25968,7 +26025,7 @@ mod tests {
         let mut edit = super::EditInProgress::default();
         assert_eq!(edit.observe(pasted, Some("please call Sinead")), None);
         assert_eq!(edit.observe(pasted, Some(pasted)), None);
-        assert_eq!(edit.finish(), None);
+        assert_eq!(edit.observe(pasted, None), None);
     }
 
     #[test]

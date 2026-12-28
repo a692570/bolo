@@ -136,7 +136,9 @@ class PasteRestoreCoordinator:
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._generation = 0
+        # Doubles as the paste id. Counting from the pid keeps a question
+        # about a paste from before a restart from matching a newer one.
+        self._generation = os.getpid() << 32
         # The paste whose text may still be on the pasteboard, and how the
         # newest one ended.
         self._open_state = None

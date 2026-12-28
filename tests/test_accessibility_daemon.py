@@ -232,13 +232,13 @@ def _in_process_daemon():
 def _fresh_daemon(monkeypatch):
     """In-process daemon modules plus a pristine PasteRestoreCoordinator.
 
-    A fresh coordinator per test keeps worker thread names deterministic
-    (bolo-paste-restore-1, -2, ...) and the generation counter isolated.
+    A fresh coordinator per test, counting from zero, keeps worker thread
+    names and paste ids deterministic (bolo-paste-restore-1, -2, ...).
     """
     daemon_module, insert_module = _in_process_daemon()
-    monkeypatch.setattr(
-        daemon_module, "PASTE_RESTORE", daemon_module.PasteRestoreCoordinator()
-    )
+    coordinator = daemon_module.PasteRestoreCoordinator()
+    coordinator._generation = 0
+    monkeypatch.setattr(daemon_module, "PASTE_RESTORE", coordinator)
     return daemon_module, insert_module
 
 
@@ -325,6 +325,29 @@ def test_a_copy_made_while_waiting_wins_over_the_unread_paste(monkeypatch):
     assert fake.current_text() == "copied by the user"
 
 
+def test_a_paste_id_from_before_a_restart_never_matches_a_newer_paste(monkeypatch):
+    from test_insert_text import install_mock_paste
+
+    daemon_module, insert_module = _fresh_daemon(monkeypatch)
+    fake, _posted = install_mock_paste(
+        monkeypatch, initial_text="user data", restore_timeout=0.05
+    )
+    monkeypatch.setattr(insert_module, "READ_TIMEOUT", 0.1)
+
+    def paste_after_start(pid):
+        monkeypatch.setattr(daemon_module.os, "getpid", lambda: pid)
+        coordinator = daemon_module.PasteRestoreCoordinator()
+        monkeypatch.setattr(daemon_module, "PASTE_RESTORE", coordinator)
+        paste_id = daemon_module.handle_paste({"text": "dictated"})["paste_id"]
+        assert _wait_for_restore_worker(f"bolo-paste-restore-{paste_id}")
+        return paste_id
+
+    before = paste_after_start(4001)
+    after = paste_after_start(4002)
+    assert daemon_module.handle_paste_result({"paste_id": after})["outcome"] == "unread"
+    assert daemon_module.handle_paste_result({"paste_id": before})["outcome"] == "skipped"
+
+
 def test_two_quick_pastes_restore_the_clipboard_from_before_the_first(monkeypatch):
     """The newer paste wins, the stale finalize may not restore over it, and
     the first dictation never ends up as the user's clipboard."""
@@ -378,7 +401,7 @@ def slow(_request):
     subprocess.run([sys.executable, "-c", READER], timeout=5, check=True)
     time.sleep(1.0)
     subprocess.run([sys.executable, "-c", READER], timeout=5, check=True)
-    return daemon.handle_paste_result({{"paste_id": 1}})
+    return daemon.handle_paste_result({{"paste_id": (daemon.os.getpid() << 32) + 1}})
 
 daemon.HANDLERS["read_context"] = slow
 status = daemon.main()
@@ -396,11 +419,9 @@ raise SystemExit(status)
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    replies = [json.loads(line) for line in result.stdout.splitlines()]
-    assert replies == [
-        {"type": "paste_done", "ok": True, "paste_id": 1},
-        {"type": "paste_result", "outcome": "restored"},
-    ]
+    pasted, outcome = [json.loads(line) for line in result.stdout.splitlines()]
+    assert pasted["ok"] is True
+    assert outcome == {"type": "paste_result", "outcome": "restored"}
     lines = result.stderr.splitlines()
     assert lines.index("dictated words") < lines.index("user data")
 
@@ -451,7 +472,8 @@ def test_paste_reply_arrives_before_the_restore_window(monkeypatch):
             {"type": "paste", "text": "bolo daemon ax timing 8h7g6"}
         )
         elapsed = time.monotonic() - started
-        assert reply == {"type": "paste_done", "ok": True, "paste_id": 1}
+        assert reply["type"] == "paste_done"
+        assert reply["ok"] is True
         assert elapsed < 0.5, (
             f"paste reply took {elapsed:.3f}s; the restore wait still blocks the reply"
         )
