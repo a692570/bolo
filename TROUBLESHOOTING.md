@@ -4,6 +4,16 @@ Quick fixes for the problems real users hit. If nothing here helps, check the
 logs (`/tmp/bolo.log`, or About Bolo from the menu bar) and file an issue with
 the tail attached.
 
+## macOS will not open Bolo after you install the DMG
+
+**Cause:** preview builds are not notarized by Apple, so macOS blocks the first
+launch.
+**Fix:** Open Bolo once and close the warning. Then go to System Settings >
+Privacy & Security, scroll down to Security, click Open Anyway next to Bolo and
+click Open in the prompt that follows. macOS remembers the choice for that copy
+of Bolo. Only do this for a DMG from the
+[releases page](https://github.com/a692570/bolo/releases).
+
 ## Nothing pastes, or a notification says Bolo cannot paste
 
 **Cause:** macOS Accessibility is off for Bolo. This permission never shows a
@@ -53,6 +63,15 @@ https://dashboard.telnyx.com/. The key is validated before saving.
 **Fix:** Wait a moment and dictate again; Bolo falls back to batch
 transcription automatically.
 
+## A dictation is listed as Not transcribed
+
+**Cause:** every transcription route failed, or Bolo quit before the transcript
+arrived. Bolo kept the audio on your Mac so the words are not lost.
+**Fix:** Open Dictations and click Retry to transcribe it again, or Delete to
+remove the audio. If you never want failed audio kept, add
+`BOLO_SAVE_FAILED_AUDIO=off` to `~/.bolo/env` and restart Bolo, which also
+deletes the recordings it already kept.
+
 ## No live text in the overlay while recording
 
 **Cause:** live preview rides a streaming connection; when it is off or cannot
@@ -101,5 +120,9 @@ state; pressing it again usually works.
 
 - Logs: `/tmp/bolo.log` (also visible from About Bolo)
 - Settings and keys: `~/.bolo/env` (edit via the dashboard, not by hand)
+- Last ten transcripts: `~/.bolo/transcripts.json` (clear from the menu bar)
+- Audio of failed dictations: `~/.bolo/failed-audio` (retry or delete in
+  Dictations; Bolo keeps at most 20 recordings and 1 GB, and removes anything
+  older than 7 days at launch and after each new failure)
 - Learned corrections: `~/.bolo/learned_vocabulary.json` (manage via Learned Words)
 - Cleanup prompt overrides: `~/.bolo/cleanup_prompts.json` (manage via Cleanup prompts)

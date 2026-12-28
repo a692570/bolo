@@ -126,7 +126,8 @@
           <p>Yes. Install a local speech model and choose offline-only mode. Transcription runs on your Mac, and cloud cleanup and rewrites turn off. See the <a href="https://github.com/a692570/bolo#configuration">configuration guide</a> for model setup.</p>
         </details>
         <details><summary>Where do my words go? <svg class="icon i-plus" aria-hidden="true"><use href="assets/icons.svg#plus"/></svg></summary>
-          <p>By default Bolo streams audio to AssemblyAI through Telnyx. Optional cloud cleanup sends text to your configured model. Bolo keeps the last ten transcripts on your Mac by default. Clear them from the menu bar.</p>
+          <p>By default Bolo streams audio to AssemblyAI through Telnyx. Cleanup and name repair also send the text, and some of the text before your cursor, to your configured model. Set Cleanup to Off or Grammar (local) to stop both.</p>
+          <p>Bolo keeps the last ten transcripts on your Mac. Clear them from the menu bar. It also keeps the audio of a failed dictation so you can retry it. Delete it in Dictations, or <a href="https://github.com/a692570/bolo#faq">turn that off</a>.</p>
         </details>
         <details><summary>How does cleanup work? <svg class="icon i-plus" aria-hidden="true"><use href="assets/icons.svg#plus"/></svg></summary>
           <p>Local rules remove fillers and fix common English verb errors before paste. For example, “Did you spoke to them?” becomes “Did you speak to them?” In Auto mode a background model can also format the copy in history.</p>
@@ -146,7 +147,7 @@
         <p>macOS 12 or later &middot; Apple silicon and Intel</p>
         <a class="button primary" id="download" href="https://github.com/a692570/bolo/releases/download/v1.10.0/Bolo-1.10.0-preview.dmg"><svg class="icon i-apple" aria-hidden="true"><use href="assets/icons.svg#apple"/></svg> Download for Mac</a>
         <a id="release" href="https://github.com/a692570/bolo/releases/latest">v1.10.0 preview &middot; Release notes <svg class="icon i-arrow-up-right" aria-hidden="true"><use href="assets/icons.svg#arrow-up-right"/></svg></a>
-        <p class="setup">Drag Bolo into Applications. Open it, enter your Telnyx API key for cloud dictation, and grant Microphone and Accessibility access.</p>
+        <p class="setup">Drag Bolo into Applications and open it. macOS blocks the first launch. Go to System Settings &gt; Privacy &amp; Security, click Open Anyway, then Open. Enter your Telnyx API key for cloud dictation, and grant Microphone and Accessibility access.</p>
         <p class="note">Preview builds are not notarized. <a href="https://github.com/a692570/bolo/blob/main/TROUBLESHOOTING.md">Setup help</a></p>
         <details><summary>Install from source <svg class="icon i-plus" aria-hidden="true"><use href="assets/icons.svg#plus"/></svg></summary>
           <p>Requires Rust 1.88+ and Python 3.9+.</p>

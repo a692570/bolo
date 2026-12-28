@@ -24,9 +24,15 @@ git clone https://github.com/a692570/bolo.git && cd bolo && ./install.sh
 
 ## Install without a terminal (DMG)
 
-Download the DMG from the [latest GitHub release](https://github.com/a692570/bolo/releases/latest), drag Bolo into Applications and open it. The app includes Python for both Intel and Apple Silicon Macs. Enter your Telnyx API key in the setup window and grant Microphone and Accessibility access.
+Download the DMG from the [latest GitHub release](https://github.com/a692570/bolo/releases/latest), drag Bolo into Applications and open it. The app includes Python for both Intel and Apple Silicon Macs.
 
-Files named `Bolo-<version>-preview.dmg` are preview builds without Apple notarization. See the [build and signing guide](docs/RELEASING.md) for details.
+Files named `Bolo-<version>-preview.dmg` are not notarized by Apple, so macOS blocks the first launch. To open Bolo:
+
+1. Open Bolo from Applications once and close the warning.
+2. Go to **System Settings > Privacy & Security**, scroll down to Security and click **Open Anyway** next to Bolo.
+3. Click **Open** in the prompt that follows.
+
+Then enter your Telnyx API key in the setup window and grant Microphone and Accessibility access. The [build and signing guide](docs/RELEASING.md) explains how preview builds are signed.
 
 ## Build the DMG yourself
 
@@ -62,7 +68,7 @@ export BOLO_HOTKEY="right_control"
 
 Bolo needs two macOS permissions in **System Settings > Privacy & Security**:
 
-- **Microphone**: Records during dictation, including a short tail after release. Bolo does not save audio by default.
+- **Microphone**: Records during dictation, including a short tail after release. Bolo does not keep the audio of a dictation it transcribed. It does keep the audio of a failed dictation on your Mac so you can retry it. The [FAQ](#faq) lists the limits and how to turn that off.
 - **Accessibility**: Bolo's Python helper pastes text into other apps. Add this managed interpreter:
 
 ```bash
