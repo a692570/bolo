@@ -30,7 +30,7 @@ Download the DMG from the [latest GitHub release](https://github.com/a692570/bol
 Files named `Bolo-<version>-preview.dmg` are not notarized by Apple, so macOS blocks the first launch. To open Bolo:
 
 1. Open Bolo from Applications once and close the warning.
-2. Go to **System Settings > Privacy & Security**, scroll down to Security and click **Open Anyway** next to Bolo. On macOS 12, the button is in **System Preferences > Security & Privacy > General**.
+2. Go to **System Settings > Privacy & Security**, scroll down to Security and click **Open Anyway** next to Bolo. On macOS 12, the button is in **System Preferences > Security & Privacy > General**. If it is grayed out, click the padlock and enter your password first.
 3. Click **Open** in the prompt that follows.
 
 Then enter your Telnyx API key in the setup window and grant Microphone and Accessibility access. The [build and signing guide](docs/RELEASING.md) explains how preview builds are signed.

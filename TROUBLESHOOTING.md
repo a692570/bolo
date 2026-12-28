@@ -11,7 +11,8 @@ launch.
 **Fix:** Open Bolo once and close the warning. Then go to System Settings >
 Privacy & Security, scroll down to Security, click Open Anyway next to Bolo and
 click Open in the prompt that follows. On macOS 12, the button is in System
-Preferences > Security & Privacy > General. macOS remembers the choice for that copy
+Preferences > Security & Privacy > General. If it is grayed out, click the padlock
+and enter your password first. macOS remembers the choice for that copy
 of Bolo. Only do this for a DMG from the
 [releases page](https://github.com/a692570/bolo/releases).
 
